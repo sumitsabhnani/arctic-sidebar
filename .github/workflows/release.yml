@@ -1,0 +1,103 @@
+name: Publish GitHub Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'manifest.json'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  release:
+    name: Tag & Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check version & existing GitHub Release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./manifest.json').version")
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Preparing new GitHub Release ${TAG}..."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js
+        if: steps.check.outputs.should_release == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        if: steps.check.outputs.should_release == 'true'
+        run: npm ci
+
+      - name: Run tests, build, and package arctic-sidebar.zip
+        if: steps.check.outputs.should_release == 'true'
+        run: npm run zip
+
+      - name: Prepare release notes from merged PR
+        id: notes
+        if: steps.check.outputs.should_release == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let notes = '';
+
+            try {
+              const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                commit_sha: context.sha
+              });
+              const releasePr = prs.find((p) => p.merged_at && p.body && p.body.trim().length > 0);
+              if (releasePr && releasePr.body) {
+                notes = releasePr.body.replace(/\n###\s*Release Checklist[\s\S]*$/i, '').trim();
+              }
+            } catch (err) {
+              core.warning(`Could not read associated PR body: ${err.message}`);
+            }
+
+            if (notes) {
+              fs.writeFileSync('release-notes.md', notes + '\n', 'utf8');
+              core.setOutput('has_custom_notes', 'true');
+            } else {
+              core.setOutput('has_custom_notes', 'false');
+            }
+
+      - name: Create GitHub Release with arctic-sidebar.zip
+        if: steps.check.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.check.outputs.tag }}"
+          if [ "${{ steps.notes.outputs.has_custom_notes }}" = "true" ]; then
+            gh release create "${TAG}" arctic-sidebar.zip \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${TAG}" arctic-sidebar.zip \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi
