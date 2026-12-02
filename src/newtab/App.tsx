@@ -7,6 +7,7 @@ import {
   CornerDownLeft,
   X,
   Moon,
+  Sunset,
   Sun,
   Monitor,
   Palette,
@@ -46,6 +47,7 @@ import {
 import {
   COLOR_THEMES,
   applyThemeToDocument,
+  isComfortColorTheme,
   isValidColorTheme,
   isValidThemeMode,
   persistThemeBootstrap,
@@ -672,7 +674,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
 
   // Action commands registry
   const getActionCommands = useCallback((): SuggestionItem[] => {
-    const effectiveTheme = resolveEffectiveTheme(theme);
+    const effectiveTheme = resolveEffectiveTheme(theme, colorTheme);
 
     const cmds: SuggestionItem[] = [
       // 1. Open Arctic Settings
@@ -742,6 +744,20 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         }
       },
       {
+        id: 'cmd-theme-soft',
+        type: 'command',
+        title: 'Theme: Soft Mode (Low-Glare Mid-Tone)',
+        description: `Comfortable in-between appearance — neither stark light nor pitch dark${theme === 'soft' ? ' (Active)' : ''}`,
+        commandCategory: 'Theme',
+        icon: <Sunset className="w-4 h-4 text-rose-400" />,
+        action: async () => {
+          setTheme('soft');
+          persistThemeBootstrap({ theme: 'soft' });
+          await chrome?.storage?.local?.set({ theme: 'soft' });
+          showToast('Theme set to Soft Mode');
+        }
+      },
+      {
         id: 'cmd-theme-system',
         type: 'command',
         title: 'Theme: System (Auto Light/Dark)',
@@ -755,7 +771,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
           showToast('Theme set to System (auto light/dark)');
         }
       },
-      // 3. Color Themes (all themes including Aqua & multi-tone palettes)
+      // 3. Color Themes (all themes including Comfort mid-tones, Aqua & multi-tone palettes)
       ...COLOR_THEMES.map((t) => ({
         id: `cmd-palette-${t.id}`,
         type: 'command' as const,
@@ -765,8 +781,14 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         icon: <Palette className="w-4 h-4" style={{ color: t.accentColor }} />,
         action: async () => {
           setColorTheme(t.id);
-          persistThemeBootstrap({ colorTheme: t.id });
-          await chrome?.storage?.local?.set({ colorTheme: t.id });
+          if (isComfortColorTheme(t.id)) {
+            setTheme('soft');
+            persistThemeBootstrap({ theme: 'soft', colorTheme: t.id });
+            await chrome?.storage?.local?.set({ theme: 'soft', colorTheme: t.id });
+          } else {
+            persistThemeBootstrap({ colorTheme: t.id });
+            await chrome?.storage?.local?.set({ colorTheme: t.id });
+          }
           showToast(`Color palette set to ${t.name}`);
         }
       })),
@@ -2434,7 +2456,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
             borderColor: 'var(--theme-accent-border)',
             boxShadow: '0 20px 60px rgba(0, 0, 0, 0.25)'
           }}
-          className="w-full rounded-2xl bg-white/90 dark:bg-[#18181c]/90 backdrop-blur-2xl border transition-colors duration-200 overflow-hidden"
+          className="arctic-command-card w-full rounded-2xl bg-white/90 dark:bg-[#18181c]/90 backdrop-blur-2xl border transition-colors duration-200 overflow-hidden"
         >
           {/* Top Search Input Box */}
           <div className="flex items-center px-4 py-3.5 space-x-3 border-b border-zinc-200/80 dark:border-white/10">

@@ -22,6 +22,7 @@ import type {
 } from '../types';
 import {
   applyThemeToDocument,
+  isComfortColorTheme,
   isValidColorTheme,
   isValidThemeMode,
   persistThemeBootstrap,
@@ -67,6 +68,19 @@ function findAncestorFolderIdsForBookmark(
     }
   }
   return null;
+}
+
+function subtreeContainsNodeId(
+  node: chrome.bookmarks.BookmarkTreeNode,
+  targetId: string
+): boolean {
+  if (node.id === targetId) return true;
+  if (node.children) {
+    for (const child of node.children) {
+      if (subtreeContainsNodeId(child, targetId)) return true;
+    }
+  }
+  return false;
 }
 
 export const App: React.FC = () => {
@@ -198,6 +212,8 @@ export const App: React.FC = () => {
   const sidePanelWindowIdRef = React.useRef<number | null>(null);
   const isClosingPanelRef = React.useRef<boolean>(false);
   const mainScrollRef = React.useRef<HTMLDivElement>(null);
+  const quickAccessScrollRef = React.useRef<HTMLDivElement>(null);
+  const lastDockPointerCheckAtRef = React.useRef<number>(0);
   const [revealRequest, setRevealRequest] = useState<{
     tabId?: number;
     bookmarkId?: string;
@@ -450,13 +466,13 @@ export const App: React.FC = () => {
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
-      const currentEffective = resolveEffectiveTheme(prev);
+      const currentEffective = resolveEffectiveTheme(prev, colorTheme);
       const next: ThemeMode = currentEffective === 'dark' ? 'light' : 'dark';
       persistThemeBootstrap({ theme: next });
       chrome.storage.local.set({ theme: next } as LocalSettings);
       return next;
     });
-  }, []);
+  }, [colorTheme]);
 
   const handleSelectThemeMode = useCallback((mode: ThemeMode) => {
     setTheme(mode);
@@ -466,8 +482,14 @@ export const App: React.FC = () => {
 
   const handleSelectColorTheme = useCallback((newTheme: ColorThemeId) => {
     setColorTheme(newTheme);
-    persistThemeBootstrap({ colorTheme: newTheme });
-    chrome.storage.local.set({ colorTheme: newTheme } as LocalSettings);
+    if (isComfortColorTheme(newTheme)) {
+      setTheme('soft');
+      persistThemeBootstrap({ theme: 'soft', colorTheme: newTheme });
+      chrome.storage.local.set({ theme: 'soft', colorTheme: newTheme } as LocalSettings);
+    } else {
+      persistThemeBootstrap({ colorTheme: newTheme });
+      chrome.storage.local.set({ colorTheme: newTheme } as LocalSettings);
+    }
   }, []);
 
   const toggleSectionCollapse = useCallback((section: 'quickAccess' | 'workspace' | 'todayTabs') => {
@@ -956,13 +978,21 @@ export const App: React.FC = () => {
 
   // Multi-Selection State for Bookmarks & Today's Tabs
   const [selectedBookmarkIds, setSelectedBookmarkIds] = useState<Set<string>>(new Set());
-  const [lastSelectedBookmarkId, setLastSelectedBookmarkId] = useState<string | null>(null);
+  const selectedBookmarkIdsRef = React.useRef<Set<string>>(selectedBookmarkIds);
+  selectedBookmarkIdsRef.current = selectedBookmarkIds;
   const lastSelectedBookmarkIdRef = React.useRef<string | null>(null);
   const [selectedTabIds, setSelectedTabIds] = useState<Set<number>>(new Set());
-  const [lastSelectedTabId, setLastSelectedTabId] = useState<number | null>(null);
+  const selectedTabIdsRef = React.useRef<Set<number>>(selectedTabIds);
+  selectedTabIdsRef.current = selectedTabIds;
   const lastSelectedTabIdRef = React.useRef<number | null>(null);
   const bindingsByBookmarkIdRef = React.useRef<Record<string, TabBinding>>(bindingsByBookmarkId);
   bindingsByBookmarkIdRef.current = bindingsByBookmarkId;
+  const bookmarkIdByTabIdRef = React.useRef<Record<number, string>>(bookmarkIdByTabId);
+  bookmarkIdByTabIdRef.current = bookmarkIdByTabId;
+  const tabsByTabIdRef = React.useRef<Record<number, chrome.tabs.Tab>>(tabsByTabId);
+  tabsByTabIdRef.current = tabsByTabId;
+  const unpinnedTabsRef = React.useRef<chrome.tabs.Tab[]>(unpinnedTabs);
+  unpinnedTabsRef.current = unpinnedTabs;
   const bookmarkTreesSnapshotRef = React.useRef<chrome.bookmarks.BookmarkTreeNode[]>([]);
   bookmarkTreesSnapshotRef.current = [
     ...(quickAccessNode ? [quickAccessNode] : []),
@@ -1140,25 +1170,41 @@ export const App: React.FC = () => {
     }
 
     const targetBookmarkId = pendingBookmarkScrollIdRef.current;
-    if (!targetBookmarkId || !mainScrollRef.current) return;
+    if (!targetBookmarkId) return;
 
-    const rows = mainScrollRef.current.querySelectorAll<HTMLElement>('[data-bookmark-id]');
     let matchedRow: HTMLElement | null = null;
-    for (let i = 0; i < rows.length; i++) {
-      if (rows[i].dataset.bookmarkId === targetBookmarkId) {
-        matchedRow = rows[i];
-        break;
+    const containers = [mainScrollRef.current, quickAccessScrollRef.current];
+    for (const container of containers) {
+      if (!container) continue;
+      const rows = container.querySelectorAll<HTMLElement>('[data-bookmark-id]');
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].dataset.bookmarkId === targetBookmarkId) {
+          matchedRow = rows[i];
+          break;
+        }
       }
+      if (matchedRow) break;
     }
 
     if (matchedRow) {
       pendingBookmarkScrollIdRef.current = null;
       scrollElementIntoContainerView(matchedRow);
+      return;
+    }
+
+    // Clear pending target if it resolves to Quick Access (which renders tiles without data-bookmark-id)
+    // or if the bookmark no longer exists anywhere in the loaded tree so the ref never stays wedged.
+    if (
+      quickAccessBookmarks.some((b) => b.id === targetBookmarkId) ||
+      !bookmarkTreesSnapshotRef.current.some((root) => subtreeContainsNodeId(root, targetBookmarkId))
+    ) {
+      pendingBookmarkScrollIdRef.current = null;
     }
   }, [
     activeTabId,
     bookmarkIdByTabId,
     workspaceBookmarks,
+    quickAccessBookmarks,
     collapsedFolderIds,
     collapsedSections.workspace,
     isInitialTabsLoaded,
@@ -1184,6 +1230,7 @@ export const App: React.FC = () => {
   // Inline Space / Home Root Folder Renaming
   const [isRenamingWorkspace, setIsRenamingWorkspace] = useState(false);
   const [workspaceRenameTitle, setWorkspaceRenameTitle] = useState('');
+  const workspaceRenameCommittedRef = React.useRef(false);
 
   // Renaming coordination across both Active space and Today's tabs
   const [editingTarget, setEditingTarget] = useState<{
@@ -1192,6 +1239,38 @@ export const App: React.FC = () => {
     initialTitle: string;
     title: string;
   } | null>(null);
+  const editingTargetRef = React.useRef(editingTarget);
+  editingTargetRef.current = editingTarget;
+
+  const workspaceRenameStateRef = React.useRef({
+    isRenamingWorkspace,
+    workspaceNode,
+    workspaceRenameTitle,
+    spaceDisplayTitle
+  });
+  workspaceRenameStateRef.current = {
+    isRenamingWorkspace,
+    workspaceNode,
+    workspaceRenameTitle,
+    spaceDisplayTitle
+  };
+
+  const finishWorkspaceRename = useCallback(
+    (cancel: boolean) => {
+      if (workspaceRenameCommittedRef.current) return;
+      workspaceRenameCommittedRef.current = true;
+      const { workspaceNode: wsNode, workspaceRenameTitle: wsTitle, spaceDisplayTitle: displayTitle } =
+        workspaceRenameStateRef.current;
+      if (!cancel && wsNode) {
+        const trimmed = wsTitle.trim();
+        if (trimmed && trimmed !== displayTitle.trim()) {
+          renameBookmarkOrFolder(wsNode.id, trimmed);
+        }
+      }
+      setIsRenamingWorkspace(false);
+    },
+    [renameBookmarkOrFolder]
+  );
 
   const commitCurrentEdit = useCallback(
     (target: { type: 'openTab' | 'bookmark' | 'folder'; id: string | number; initialTitle: string; title: string }) => {
@@ -1210,16 +1289,13 @@ export const App: React.FC = () => {
 
   const handleStartRename = useCallback(
     (type: 'openTab' | 'bookmark' | 'folder', id: string | number, currentTitle: string) => {
-      if (editingTarget !== null && !(editingTarget.type === type && editingTarget.id === id)) {
+      const currentEditing = editingTargetRef.current;
+      if (currentEditing !== null && !(currentEditing.type === type && currentEditing.id === id)) {
         // Cancel (or save if changed) the previous one before opening the new one for editing
-        commitCurrentEdit(editingTarget);
+        commitCurrentEdit(currentEditing);
       }
-      if (isRenamingWorkspace && workspaceNode) {
-        const trimmed = workspaceRenameTitle.trim();
-        if (trimmed && trimmed !== spaceDisplayTitle) {
-          renameBookmarkOrFolder(workspaceNode.id, trimmed);
-        }
-        setIsRenamingWorkspace(false);
+      if (workspaceRenameStateRef.current.isRenamingWorkspace) {
+        finishWorkspaceRename(false);
       }
       setEditingTarget({
         type,
@@ -1228,7 +1304,7 @@ export const App: React.FC = () => {
         title: currentTitle || ''
       });
     },
-    [editingTarget, commitCurrentEdit, isRenamingWorkspace, workspaceNode, workspaceRenameTitle, spaceDisplayTitle, renameBookmarkOrFolder]
+    [commitCurrentEdit, finishWorkspaceRename]
   );
 
   const handleChangeEditTitle = useCallback((newTitle: string) => {
@@ -1236,17 +1312,19 @@ export const App: React.FC = () => {
   }, []);
 
   const handleSaveRename = useCallback(() => {
-    if (editingTarget) {
-      commitCurrentEdit(editingTarget);
+    const currentEditing = editingTargetRef.current;
+    if (currentEditing) {
+      commitCurrentEdit(currentEditing);
       setEditingTarget(null);
     }
-  }, [editingTarget, commitCurrentEdit]);
+  }, [commitCurrentEdit]);
 
   const handleCancelRename = useCallback(() => {
     setEditingTarget(null);
   }, []);
 
-  // When activeSpaceId actually changes, commit or cancel any active bookmark/folder rename from the previous space
+  // When activeSpaceId actually changes, commit or cancel any active bookmark/folder rename
+  // and clear multi-selection so selections never bleed invisibly across Spaces.
   const prevActiveSpaceIdRef = React.useRef(activeSpaceId);
   useEffect(() => {
     if (prevActiveSpaceIdRef.current !== activeSpaceId) {
@@ -1255,6 +1333,10 @@ export const App: React.FC = () => {
         commitCurrentEdit(editingTarget);
         setEditingTarget(null);
       }
+      setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
+      setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
+      lastSelectedBookmarkIdRef.current = null;
+      lastSelectedTabIdRef.current = null;
     }
   }, [activeSpaceId, editingTarget, commitCurrentEdit]);
 
@@ -1273,6 +1355,23 @@ export const App: React.FC = () => {
   const [isWorkspaceHeaderDragOver, setIsWorkspaceHeaderDragOver] = useState(false);
   const [isEmptyWorkspaceDragOver, setIsEmptyWorkspaceDragOver] = useState(false);
   const [isWorkspaceTailDragOver, setIsWorkspaceTailDragOver] = useState(false);
+
+  useEffect(() => {
+    if (!isWorkspaceHeaderDragOver && !isEmptyWorkspaceDragOver && !isWorkspaceTailDragOver) {
+      return;
+    }
+    const clearRootDragStates = () => {
+      setIsWorkspaceHeaderDragOver(false);
+      setIsEmptyWorkspaceDragOver(false);
+      setIsWorkspaceTailDragOver(false);
+    };
+    window.addEventListener('dragend', clearRootDragStates);
+    window.addEventListener('drop', clearRootDragStates);
+    return () => {
+      window.removeEventListener('dragend', clearRootDragStates);
+      window.removeEventListener('drop', clearRootDragStates);
+    };
+  }, [isWorkspaceHeaderDragOver, isEmptyWorkspaceDragOver, isWorkspaceTailDragOver]);
   const activeDrag = useActiveDrag();
   const workspaceListRef = React.useRef<HTMLDivElement>(null);
   const workspaceTreeRoots = useMemo(
@@ -1321,11 +1420,6 @@ export const App: React.FC = () => {
         reloadActiveTab(e.shiftKey);
         return;
       }
-      if (e.key === 'Escape') {
-        setSelectedBookmarkIds(new Set());
-        setSelectedTabIds(new Set());
-        return;
-      }
 
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) {
         return;
@@ -1341,6 +1435,14 @@ export const App: React.FC = () => {
         isRenamingWorkspace ||
         isCreatingRootFolder
       ) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
+        setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
+        lastSelectedBookmarkIdRef.current = null;
+        lastSelectedTabIdRef.current = null;
         return;
       }
 
@@ -1411,9 +1513,18 @@ export const App: React.FC = () => {
 
   const handleOpenContextMenu = useCallback((e: React.MouseEvent, items: ContextMenuItem[]) => {
     e.preventDefault();
+    let x = e.clientX;
+    let y = e.clientY;
+    if (x === 0 && y === 0 && e.currentTarget instanceof HTMLElement) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        x = Math.round(rect.left + Math.min(24, rect.width * 0.5));
+        y = Math.round(rect.bottom);
+      }
+    }
     setContextMenu({
-      x: e.clientX,
-      y: e.clientY,
+      x,
+      y,
       items
     });
   }, []);
@@ -1422,34 +1533,79 @@ export const App: React.FC = () => {
     setContextMenu(null);
   }, []);
 
+  const handleOpenReminderPopover = useCallback(
+    (
+      target: {
+        type: 'bookmark' | 'tab';
+        bookmarkId?: string;
+        tabId?: number;
+        url: string;
+        title: string;
+      },
+      anchorRect: DOMRect
+    ) => {
+      setActiveReminderTarget({ target, anchorRect });
+    },
+    []
+  );
+
   // Pin action handlers
-  const handlePinTabToQuickAccess = async (tab: chrome.tabs.Tab) => {
-    if (activeFolderIds.quickAccessId) {
-      await pinTab(tab, activeFolderIds.quickAccessId);
-    }
-  };
+  const handlePinTabToQuickAccess = useCallback(
+    async (tab: chrome.tabs.Tab) => {
+      if (activeFolderIds.quickAccessId) {
+        await pinTab(tab, activeFolderIds.quickAccessId);
+      }
+    },
+    [activeFolderIds.quickAccessId, pinTab]
+  );
 
-  const handlePinTabToWorkspace = async (tab: chrome.tabs.Tab) => {
-    if (activeFolderIds.workspaceId) {
-      await pinTab(tab, activeFolderIds.workspaceId);
-    }
-  };
+  const handlePinTabToWorkspace = useCallback(
+    async (tab: chrome.tabs.Tab) => {
+      if (activeFolderIds.workspaceId) {
+        await pinTab(tab, activeFolderIds.workspaceId);
+      }
+    },
+    [activeFolderIds.workspaceId, pinTab]
+  );
 
-  const handlePinTabToSpace = async (tab: chrome.tabs.Tab, targetSpaceFolderId: string) => {
-    if (targetSpaceFolderId) {
-      await pinTab(tab, targetSpaceFolderId);
-    }
-  };
+  const handlePinTabToSpace = useCallback(
+    async (tab: chrome.tabs.Tab, targetSpaceFolderId: string) => {
+      if (targetSpaceFolderId) {
+        await pinTab(tab, targetSpaceFolderId);
+      }
+    },
+    [pinTab]
+  );
 
-  const handleMoveBookmarkToQuickAccess = async (bookmark: chrome.bookmarks.BookmarkTreeNode) => {
-    if (!activeFolderIds.quickAccessId || !bookmark.url) return;
-    await chrome.bookmarks.move(bookmark.id, { parentId: activeFolderIds.quickAccessId });
-  };
+  const handleMoveBookmarkToQuickAccess = useCallback(
+    async (bookmark: chrome.bookmarks.BookmarkTreeNode) => {
+      if (!activeFolderIds.quickAccessId || !bookmark.url) return;
+      setSelectedBookmarkIds((prev) => {
+        if (!prev.has(bookmark.id)) return prev;
+        const next = new Set(prev);
+        next.delete(bookmark.id);
+        return next;
+      });
+      try {
+        await moveBookmarks([bookmark.id], activeFolderIds.quickAccessId);
+      } catch (err) {
+        console.warn('[Arctic] Could not move bookmark to Quick Access:', err);
+      }
+    },
+    [activeFolderIds.quickAccessId, moveBookmarks]
+  );
 
-  const handleMoveBookmarkToWorkspace = async (bookmark: chrome.bookmarks.BookmarkTreeNode) => {
-    if (!activeFolderIds.workspaceId || !bookmark.url) return;
-    await chrome.bookmarks.move(bookmark.id, { parentId: activeFolderIds.workspaceId });
-  };
+  const handleMoveBookmarkToWorkspace = useCallback(
+    async (bookmark: chrome.bookmarks.BookmarkTreeNode) => {
+      if (!activeFolderIds.workspaceId || !bookmark.url) return;
+      try {
+        await moveBookmarks([bookmark.id], activeFolderIds.workspaceId);
+      } catch (err) {
+        console.warn('[Arctic] Could not move bookmark to Workspace:', err);
+      }
+    },
+    [activeFolderIds.workspaceId, moveBookmarks]
+  );
 
   const handleConfirmCreateRootFolder = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -1460,6 +1616,51 @@ export const App: React.FC = () => {
     setIsCreatingRootFolder(false);
     setRootFolderTitle('');
   };
+
+  /**
+   * Merge a newly created tab binding into the latest session storage snapshot (avoiding stale
+   * render-closure overwrites) and evict any prior bookmark binding pointing to the same tabId.
+   */
+  const commitImmediateTabBinding = useCallback(async (newBinding: TabBinding) => {
+    let currentByBm: Record<string, TabBinding> = { ...bindingsByBookmarkIdRef.current };
+    let currentByTab: Record<number, string> = { ...bookmarkIdByTabIdRef.current };
+
+    if (chrome?.storage?.session?.get) {
+      try {
+        const fresh = await chrome.storage.session.get([
+          'bindingsByBookmarkId',
+          'bookmarkIdByTabId'
+        ]);
+        if (fresh?.bindingsByBookmarkId && typeof fresh.bindingsByBookmarkId === 'object') {
+          currentByBm = { ...(fresh.bindingsByBookmarkId as Record<string, TabBinding>) };
+        }
+        if (fresh?.bookmarkIdByTabId && typeof fresh.bookmarkIdByTabId === 'object') {
+          currentByTab = { ...(fresh.bookmarkIdByTabId as Record<number, string>) };
+        }
+      } catch {
+        // fall back to latest refs
+      }
+    }
+
+    const prevBmId = currentByTab[newBinding.tabId];
+    if (prevBmId && prevBmId !== newBinding.bookmarkId) {
+      delete currentByBm[prevBmId];
+    }
+    for (const [bmId, existing] of Object.entries(currentByBm)) {
+      if (bmId !== newBinding.bookmarkId && existing?.tabId === newBinding.tabId) {
+        delete currentByBm[bmId];
+      }
+    }
+
+    currentByBm[newBinding.bookmarkId] = newBinding;
+    currentByTab[newBinding.tabId] = newBinding.bookmarkId;
+
+    await chrome.storage.session.set({
+      bindingsByBookmarkId: currentByBm,
+      bookmarkIdByTabId: currentByTab
+    });
+    await upsertPersistedBindings({ [newBinding.bookmarkId]: newBinding });
+  }, []);
 
   /**
    * Bookmark currently focused page directly into a given folder
@@ -1488,18 +1689,14 @@ export const App: React.FC = () => {
               currentTitle: title,
               isNavigatedAway: false
             };
-            await chrome.storage.session.set({
-              bindingsByBookmarkId: { ...bindingsByBookmarkId, [newBookmark.id]: newBinding },
-              bookmarkIdByTabId: { ...bookmarkIdByTabId, [currentTab.id]: newBookmark.id }
-            });
-            await upsertPersistedBindings({ [newBookmark.id]: newBinding });
+            await commitImmediateTabBinding(newBinding);
           }
         }
       } catch (err) {
         console.warn('[Arctic] Could not bookmark current page:', err);
       }
     },
-    [bindingsByBookmarkId, bookmarkIdByTabId]
+    [commitImmediateTabBinding]
   );
 
   /**
@@ -1552,17 +1749,13 @@ export const App: React.FC = () => {
             currentTitle: docTitle,
             isNavigatedAway: false
           };
-          await chrome.storage.session.set({
-            bindingsByBookmarkId: { ...bindingsByBookmarkId, [newBookmark.id]: newBinding },
-            bookmarkIdByTabId: { ...bookmarkIdByTabId, [newTab.id]: newBookmark.id }
-          });
-          await upsertPersistedBindings({ [newBookmark.id]: newBinding });
+          await commitImmediateTabBinding(newBinding);
         }
       } catch (err) {
         console.warn('[Arctic] Could not create document bookmark:', err);
       }
     },
-    [bindingsByBookmarkId, bookmarkIdByTabId]
+    [commitImmediateTabBinding]
   );
 
   // Helper to collect all visible bookmark IDs under current space tree for range selection
@@ -1587,8 +1780,76 @@ export const App: React.FC = () => {
     [collapsedFolderIds]
   );
 
+  const visibleWorkspaceBookmarkIds = useMemo(
+    () => (collapsedSections.workspace ? [] : getVisibleBookmarkIds(workspaceBookmarks)),
+    [collapsedSections.workspace, getVisibleBookmarkIds, workspaceBookmarks]
+  );
+  const visibleWorkspaceBookmarkIdsRef = React.useRef<string[]>(visibleWorkspaceBookmarkIds);
+  visibleWorkspaceBookmarkIdsRef.current = visibleWorkspaceBookmarkIds;
+
+  const visibleUnpinnedTabsRef = React.useRef<chrome.tabs.Tab[]>(visibleUnpinnedTabs);
+  visibleUnpinnedTabsRef.current = visibleUnpinnedTabs;
+
+  // Prune stale bookmark selections when bookmarks are deleted, moved, unpinned, or hidden inside collapsed folders
+  useEffect(() => {
+    if (loading) return;
+    const visibleSet = new Set<string>(visibleWorkspaceBookmarkIds);
+    setSelectedBookmarkIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const bid of prev) {
+        if (visibleSet.has(bid)) {
+          next.add(bid);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (
+      lastSelectedBookmarkIdRef.current !== null &&
+      !visibleSet.has(lastSelectedBookmarkIdRef.current)
+    ) {
+      lastSelectedBookmarkIdRef.current = null;
+    }
+  }, [loading, visibleWorkspaceBookmarkIds]);
+
+  // Prune stale open-tab selections when tabs close externally, bind/pin to bookmarks, or move spaces
+  useEffect(() => {
+    if (!isInitialTabsLoaded) return;
+    const visibleSet = new Set<number>();
+    for (const tab of visibleUnpinnedTabs) {
+      if (typeof tab.id === 'number') {
+        visibleSet.add(tab.id);
+      }
+    }
+    setSelectedTabIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const tid of prev) {
+        if (visibleSet.has(tid)) {
+          next.add(tid);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    if (
+      lastSelectedTabIdRef.current !== null &&
+      !visibleSet.has(lastSelectedTabIdRef.current)
+    ) {
+      lastSelectedTabIdRef.current = null;
+    }
+  }, [isInitialTabsLoaded, visibleUnpinnedTabs]);
+
   const handleSelectBookmark = useCallback(
     (bookmark: chrome.bookmarks.BookmarkTreeNode, e: React.MouseEvent) => {
+      setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
+      lastSelectedTabIdRef.current = null;
+
       if (e.metaKey || e.ctrlKey) {
         setSelectedBookmarkIds((prev) => {
           const next = new Set(prev);
@@ -1599,14 +1860,13 @@ export const App: React.FC = () => {
           }
           return next;
         });
-        setLastSelectedBookmarkId(bookmark.id);
         lastSelectedBookmarkIdRef.current = bookmark.id;
       } else if (e.shiftKey) {
-        const visibleIds = getVisibleBookmarkIds(workspaceBookmarks);
+        const visibleIds = visibleWorkspaceBookmarkIdsRef.current;
+        const currentSelected = selectedBookmarkIdsRef.current;
         const anchorId =
           lastSelectedBookmarkIdRef.current ||
-          lastSelectedBookmarkId ||
-          (selectedBookmarkIds.size > 0 ? Array.from(selectedBookmarkIds)[0] : null);
+          (currentSelected.size > 0 ? Array.from(currentSelected)[0] : null);
 
         const idxA = anchorId ? visibleIds.indexOf(anchorId) : -1;
         const idxB = visibleIds.indexOf(bookmark.id);
@@ -1618,22 +1878,23 @@ export const App: React.FC = () => {
           setSelectedBookmarkIds(new Set(range));
         } else {
           setSelectedBookmarkIds(new Set([bookmark.id]));
-          setLastSelectedBookmarkId(bookmark.id);
           lastSelectedBookmarkIdRef.current = bookmark.id;
         }
       } else {
-        setSelectedBookmarkIds(new Set());
-        setLastSelectedBookmarkId(bookmark.id);
+        setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
         lastSelectedBookmarkIdRef.current = bookmark.id;
       }
     },
-    [workspaceBookmarks, getVisibleBookmarkIds, lastSelectedBookmarkId, selectedBookmarkIds]
+    []
   );
 
   const handleSelectTab = useCallback(
     (tab: chrome.tabs.Tab, e: React.MouseEvent) => {
       if (typeof tab.id !== 'number') return;
       const tid = tab.id;
+      setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
+      lastSelectedBookmarkIdRef.current = null;
+
       if (e.metaKey || e.ctrlKey) {
         setSelectedTabIds((prev) => {
           const next = new Set(prev);
@@ -1644,20 +1905,18 @@ export const App: React.FC = () => {
           }
           return next;
         });
-        setLastSelectedTabId(tid);
         lastSelectedTabIdRef.current = tid;
       } else if (e.shiftKey) {
-        const visibleTabIds = visibleUnpinnedTabs
+        const visibleTabIds = visibleUnpinnedTabsRef.current
           .map((t) => t.id)
           .filter((id): id is number => typeof id === 'number');
+        const currentSelected = selectedTabIdsRef.current;
 
         const anchorId =
           typeof lastSelectedTabIdRef.current === 'number'
             ? lastSelectedTabIdRef.current
-            : typeof lastSelectedTabId === 'number'
-            ? lastSelectedTabId
-            : selectedTabIds.size > 0
-            ? Array.from(selectedTabIds)[0]
+            : currentSelected.size > 0
+            ? Array.from(currentSelected)[0]
             : null;
 
         const idxA = typeof anchorId === 'number' ? visibleTabIds.indexOf(anchorId) : -1;
@@ -1670,16 +1929,14 @@ export const App: React.FC = () => {
           setSelectedTabIds(new Set(range));
         } else {
           setSelectedTabIds(new Set([tid]));
-          setLastSelectedTabId(tid);
           lastSelectedTabIdRef.current = tid;
         }
       } else {
-        setSelectedTabIds(new Set());
-        setLastSelectedTabId(tid);
+        setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
         lastSelectedTabIdRef.current = tid;
       }
     },
-    [visibleUnpinnedTabs, lastSelectedTabId, selectedTabIds]
+    []
   );
 
   /**
@@ -1805,8 +2062,7 @@ export const App: React.FC = () => {
   const handleMoveMultipleBookmarksToSpace = useCallback(
     async (ids: string[], targetSpaceFolderId: string) => {
       await moveBookmarks(ids, targetSpaceFolderId);
-      setSelectedBookmarkIds(new Set());
-      setLastSelectedBookmarkId(null);
+      setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
       lastSelectedBookmarkIdRef.current = null;
     },
     [moveBookmarks]
@@ -1814,8 +2070,7 @@ export const App: React.FC = () => {
 
   const handleCloseMultipleTabs = useCallback(
     async (tabIds: number[]) => {
-      setSelectedTabIds(new Set());
-      setLastSelectedTabId(null);
+      setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
       lastSelectedTabIdRef.current = null;
       await closeMultipleTabs(tabIds);
     },
@@ -1824,44 +2079,42 @@ export const App: React.FC = () => {
 
   const handlePinMultipleTabsToWorkspace = useCallback(
     async (_tabs: chrome.tabs.Tab[]) => {
-      const ids = Array.from(selectedTabIds);
+      const ids = Array.from(selectedTabIdsRef.current);
       const targetTabs = ids
         .map(
           (id) =>
-            visibleUnpinnedTabs.find((t) => t.id === id) ||
-            tabsByTabId[id] ||
-            unpinnedTabs.find((t) => t.id === id)
+            visibleUnpinnedTabsRef.current.find((t) => t.id === id) ||
+            (!bookmarkIdByTabIdRef.current[id] ? tabsByTabIdRef.current[id] : undefined) ||
+            unpinnedTabsRef.current.find((t) => t.id === id)
         )
         .filter((t): t is chrome.tabs.Tab => Boolean(t));
       if (activeFolderIds.workspaceId && targetTabs.length > 0) {
         await pinMultipleTabs(targetTabs, activeFolderIds.workspaceId);
       }
-      setSelectedTabIds(new Set());
-      setLastSelectedTabId(null);
+      setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
       lastSelectedTabIdRef.current = null;
     },
-    [selectedTabIds, visibleUnpinnedTabs, tabsByTabId, unpinnedTabs, activeFolderIds.workspaceId, pinMultipleTabs]
+    [activeFolderIds.workspaceId, pinMultipleTabs]
   );
 
   const handlePinMultipleTabsToSpace = useCallback(
     async (_tabs: chrome.tabs.Tab[], targetSpaceFolderId: string) => {
-      const ids = Array.from(selectedTabIds);
+      const ids = Array.from(selectedTabIdsRef.current);
       const targetTabs = ids
         .map(
           (id) =>
-            visibleUnpinnedTabs.find((t) => t.id === id) ||
-            tabsByTabId[id] ||
-            unpinnedTabs.find((t) => t.id === id)
+            visibleUnpinnedTabsRef.current.find((t) => t.id === id) ||
+            (!bookmarkIdByTabIdRef.current[id] ? tabsByTabIdRef.current[id] : undefined) ||
+            unpinnedTabsRef.current.find((t) => t.id === id)
         )
         .filter((t): t is chrome.tabs.Tab => Boolean(t));
       if (targetTabs.length > 0) {
         await pinMultipleTabs(targetTabs, targetSpaceFolderId);
       }
-      setSelectedTabIds(new Set());
-      setLastSelectedTabId(null);
+      setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
       lastSelectedTabIdRef.current = null;
     },
-    [selectedTabIds, visibleUnpinnedTabs, tabsByTabId, unpinnedTabs, pinMultipleTabs]
+    [pinMultipleTabs]
   );
 
   const handleDiscardMultipleTabs = useCallback(
@@ -1869,7 +2122,7 @@ export const App: React.FC = () => {
       for (const tid of tabIds) {
         if (discardTab) await discardTab(tid);
       }
-      setSelectedTabIds(new Set());
+      setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
     },
     [discardTab]
   );
@@ -1890,9 +2143,9 @@ export const App: React.FC = () => {
         const tabsToPin: chrome.tabs.Tab[] = [];
         for (const tid of tabIds) {
           const tab =
-            visibleUnpinnedTabs.find((t) => t.id === tid) ||
-            tabsByTabId[tid] ||
-            unpinnedTabs.find((t) => t.id === tid) || {
+            visibleUnpinnedTabsRef.current.find((t) => t.id === tid) ||
+            tabsByTabIdRef.current[tid] ||
+            unpinnedTabsRef.current.find((t) => t.id === tid) || {
               id: tid,
               url: (data.url as string) || '',
               title: (data.title as string) || 'Pinned Tab',
@@ -1906,8 +2159,7 @@ export const App: React.FC = () => {
             insertOptimisticBookmarks(createdNodes, targetFolderId, targetIndex);
           });
         }
-        setSelectedTabIds(new Set());
-        setLastSelectedTabId(null);
+        setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
         lastSelectedTabIdRef.current = null;
       } else if (
         data.type === 'bookmark' ||
@@ -1922,7 +2174,7 @@ export const App: React.FC = () => {
             : [];
         const ids = rawIds.filter((bid) => bid !== targetFolderId);
         if (ids.length > 0) {
-          const visibleIds = getVisibleBookmarkIds(workspaceBookmarks);
+          const visibleIds = visibleWorkspaceBookmarkIdsRef.current;
           const sortedIds = [...ids].sort((a, b) => {
             const idxA = visibleIds.indexOf(a);
             const idxB = visibleIds.indexOf(b);
@@ -1933,21 +2185,11 @@ export const App: React.FC = () => {
           });
           await moveBookmarks(sortedIds, targetFolderId, targetIndex);
         }
-        setSelectedBookmarkIds(new Set());
-        setLastSelectedBookmarkId(null);
+        setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
         lastSelectedBookmarkIdRef.current = null;
       }
     },
-    [
-      visibleUnpinnedTabs,
-      tabsByTabId,
-      unpinnedTabs,
-      pinMultipleTabs,
-      insertOptimisticBookmarks,
-      workspaceBookmarks,
-      getVisibleBookmarkIds,
-      moveBookmarks
-    ]
+    [pinMultipleTabs, insertOptimisticBookmarks, moveBookmarks]
   );
 
   /**
@@ -1975,11 +2217,12 @@ export const App: React.FC = () => {
   const handleMoveBookmarkToIndex = useCallback(
     async (draggedId: string, targetParentId: string, targetIndex?: number) => {
       try {
+        const currentSelected = selectedBookmarkIdsRef.current;
         const ids =
-          selectedBookmarkIds.has(draggedId) && selectedBookmarkIds.size > 1
-            ? Array.from(selectedBookmarkIds)
+          currentSelected.has(draggedId) && currentSelected.size > 1
+            ? Array.from(currentSelected)
             : [draggedId];
-        const visibleIds = getVisibleBookmarkIds(workspaceBookmarks);
+        const visibleIds = visibleWorkspaceBookmarkIdsRef.current;
         const sortedIds = [...ids].sort((a, b) => {
           const idxA = visibleIds.indexOf(a);
           const idxB = visibleIds.indexOf(b);
@@ -1989,14 +2232,13 @@ export const App: React.FC = () => {
           return idxA - idxB;
         });
         await moveBookmarks(sortedIds, targetParentId, targetIndex);
-        setSelectedBookmarkIds(new Set());
-        setLastSelectedBookmarkId(null);
+        setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
         lastSelectedBookmarkIdRef.current = null;
       } catch (err) {
         console.warn('[Arctic] Could not reorder bookmark:', err);
       }
     },
-    [selectedBookmarkIds, workspaceBookmarks, getVisibleBookmarkIds, moveBookmarks]
+    [moveBookmarks]
   );
 
   /**
@@ -2005,6 +2247,12 @@ export const App: React.FC = () => {
    */
   const handleUnpinBookmarkToTodayTabs = useCallback(
     async (bookmark: chrome.bookmarks.BookmarkTreeNode) => {
+      setSelectedBookmarkIds((prev) => {
+        if (!prev.has(bookmark.id)) return prev;
+        const next = new Set(prev);
+        next.delete(bookmark.id);
+        return next;
+      });
       try {
         await unpinBookmarkTab(bookmark, activeSpaceId);
         await removeBookmarkOrFolder(bookmark.id);
@@ -2025,6 +2273,70 @@ export const App: React.FC = () => {
     [handleDeleteMultipleBookmarks]
   );
 
+  const rootBookmarkStartRenameById = useMemo(() => {
+    const map: Record<string, () => void> = {};
+    for (const child of workspaceBookmarks) {
+      if (child.url) {
+        const id = child.id;
+        const title = child.title || '';
+        map[id] = () => handleStartRename('bookmark', id, title);
+      }
+    }
+    return map;
+  }, [workspaceBookmarks, handleStartRename]);
+
+  const handleToggleTodayTabsCollapse = useCallback(() => {
+    toggleSectionCollapse('todayTabs');
+  }, [toggleSectionCollapse]);
+
+  const handleCloseAllVisibleUnpinnedTabs = useCallback(() => {
+    const ids = visibleUnpinnedTabsRef.current
+      .map((t) => t.id)
+      .filter((id): id is number => typeof id === 'number');
+    closeSpaceUnpinnedTabs(ids);
+  }, [closeSpaceUnpinnedTabs]);
+
+  const handleCreateNewTabInActiveSpace = useCallback(() => {
+    createNewTab(undefined, activeSpaceId);
+  }, [createNewTab, activeSpaceId]);
+
+  const handleStartOpenTabRename = useCallback(
+    (tab: chrome.tabs.Tab) => {
+      if (typeof tab.id === 'number') {
+        handleStartRename('openTab', tab.id, tab.title || '');
+      }
+    },
+    [handleStartRename]
+  );
+
+  const handleDropItemToSpace = useCallback(
+    (data: { type: string; [key: string]: unknown }, targetFolderId: string) => {
+      if (data.type === 'openTab') {
+        const targetSpace = spaces.find(
+          (s) => s.folderId === targetFolderId || s.id === targetFolderId
+        );
+        if (targetSpace) {
+          if (Array.isArray(data.tabIds) && data.tabIds.length > 0) {
+            moveTabsToSpace(data.tabIds as number[], targetSpace.id);
+          } else if (typeof data.tabId === 'number') {
+            setTabSpace(data.tabId as number, targetSpace.id);
+          }
+          return;
+        }
+      }
+      void handleDropItemToFolder(data, targetFolderId);
+    },
+    [spaces, moveTabsToSpace, setTabSpace, handleDropItemToFolder]
+  );
+
+  const handleOpenSettings = useCallback(() => {
+    setIsSettingsOpen(true);
+  }, []);
+
+  const handleCloseSettings = useCallback(() => {
+    setIsSettingsOpen(false);
+  }, []);
+
   const discardedTabsCount = useMemo(() => {
     let count = 0;
     for (const tabIdStr of Object.keys(discardedTabsByTabId)) {
@@ -2044,43 +2356,60 @@ export const App: React.FC = () => {
 
   const handleContainerClick = useCallback((e: React.MouseEvent) => {
     if (e.target === e.currentTarget) {
-      if (selectedBookmarkIds.size > 0) setSelectedBookmarkIds(new Set());
-      if (selectedTabIds.size > 0) setSelectedTabIds(new Set());
-      setLastSelectedBookmarkId(null);
+      setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
+      setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
       lastSelectedBookmarkIdRef.current = null;
-      setLastSelectedTabId(null);
       lastSelectedTabIdRef.current = null;
     }
-  }, [selectedBookmarkIds.size, selectedTabIds.size]);
+  }, []);
+
+  const showLeftSideTipRef = React.useRef(showLeftSideTip);
+  showLeftSideTipRef.current = showLeftSideTip;
+
+  const handleRootPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!chrome?.windows?.getCurrent || (e.screenX === 0 && e.clientX === 0)) {
+        return;
+      }
+      const now = Date.now();
+      if (
+        lastDockPointerCheckAtRef.current > 0 &&
+        now - lastDockPointerCheckAtRef.current < 2000
+      ) {
+        return;
+      }
+      lastDockPointerCheckAtRef.current = now;
+      const screenX = e.screenX;
+      const clientX = e.clientX;
+      chrome.windows.getCurrent((win) => {
+        if (
+          win &&
+          typeof win.left === 'number' &&
+          typeof win.width === 'number' &&
+          win.width > 0
+        ) {
+          const panelScreenLeft = screenX - clientX;
+          const detectedSide: 'left' | 'right' =
+            panelScreenLeft - win.left < win.width / 2 ? 'left' : 'right';
+          setSidebarDockSide((prev) => {
+            if (prev !== detectedSide) {
+              chrome.storage.local.set({ sidebarDockSide: detectedSide } as LocalSettings);
+            }
+            return detectedSide;
+          });
+          if (showLeftSideTipRef.current && detectedSide === 'left') {
+            dismissLeftSideTip();
+          }
+        }
+      });
+    },
+    [dismissLeftSideTip]
+  );
 
   return (
     <div
       style={{ background: 'var(--theme-bg-gradient)' }}
-      onPointerDown={(e) => {
-        if (chrome?.windows?.getCurrent && (e.screenX !== 0 || e.clientX !== 0)) {
-          chrome.windows.getCurrent((win) => {
-            if (
-              win &&
-              typeof win.left === 'number' &&
-              typeof win.width === 'number' &&
-              win.width > 0
-            ) {
-              const panelScreenLeft = e.screenX - e.clientX;
-              const detectedSide: 'left' | 'right' =
-                panelScreenLeft - win.left < win.width / 2 ? 'left' : 'right';
-              setSidebarDockSide((prev) => {
-                if (prev !== detectedSide) {
-                  chrome.storage.local.set({ sidebarDockSide: detectedSide } as LocalSettings);
-                }
-                return detectedSide;
-              });
-              if (showLeftSideTip && detectedSide === 'left') {
-                dismissLeftSideTip();
-              }
-            }
-          });
-        }
-      }}
+      onPointerDown={handleRootPointerDown}
       className="flex flex-col h-screen w-full text-zinc-800 dark:text-zinc-100 select-none overflow-hidden font-sans transition-colors duration-200"
     >
       {/* Header with Address Bar */}
@@ -2269,7 +2598,10 @@ export const App: React.FC = () => {
 
       {/* Fixed Quick Access Links (Pinned Favorites Grid) */}
       {quickAccessBookmarks.length > 0 && (
-        <div className="px-2.5 pt-2 pb-2 flex-shrink-0 border-b border-black/[0.06] dark:border-white/[0.06] max-h-[35vh] overflow-y-auto no-scrollbar">
+        <div
+          ref={quickAccessScrollRef}
+          className="px-2.5 pt-2 pb-2 flex-shrink-0 border-b border-black/[0.06] dark:border-white/[0.06] max-h-[35vh] overflow-y-auto no-scrollbar"
+        >
           <QuickAccessGrid
             bookmarks={quickAccessBookmarks}
             bindingsByBookmarkId={bindingsByBookmarkId}
@@ -2380,10 +2712,7 @@ export const App: React.FC = () => {
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    if (workspaceNode && workspaceRenameTitle.trim()) {
-                      renameBookmarkOrFolder(workspaceNode.id, workspaceRenameTitle.trim());
-                    }
-                    setIsRenamingWorkspace(false);
+                    finishWorkspaceRename(false);
                   }}
                   className="flex items-center space-x-1 min-w-0"
                 >
@@ -2392,13 +2721,14 @@ export const App: React.FC = () => {
                     value={workspaceRenameTitle}
                     onChange={(e) => setWorkspaceRenameTitle(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Escape') setIsRenamingWorkspace(false);
+                      if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        finishWorkspaceRename(true);
+                      }
                     }}
                     onBlur={() => {
-                      if (workspaceNode && workspaceRenameTitle.trim()) {
-                        renameBookmarkOrFolder(workspaceNode.id, workspaceRenameTitle.trim());
-                      }
-                      setIsRenamingWorkspace(false);
+                      finishWorkspaceRename(false);
                     }}
                     autoFocus
                     onFocus={(e) => e.target.select()}
@@ -2415,6 +2745,7 @@ export const App: React.FC = () => {
                       setEditingTarget(null);
                     }
                     if (workspaceNode) {
+                      workspaceRenameCommittedRef.current = false;
                       setWorkspaceRenameTitle(spaceDisplayTitle);
                       setIsRenamingWorkspace(true);
                     }
@@ -2468,7 +2799,9 @@ export const App: React.FC = () => {
                   onChange={(e) => setRootFolderTitle(e.target.value)}
                   placeholder="New folder name..."
                   onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
+                    if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      e.stopPropagation();
                       setIsCreatingRootFolder(false);
                       setRootFolderTitle('');
                     }
@@ -2581,11 +2914,15 @@ export const App: React.FC = () => {
                       onDropItemToFolder={handleDropItemToFolder}
                       onMoveBookmarkToIndex={handleMoveBookmarkToIndex}
                       getReminderForBookmark={getReminderForBookmark}
-                      onOpenReminderPopover={(target, rect) =>
-                        setActiveReminderTarget({ target, anchorRect: rect })
-                      }
+                      onOpenReminderPopover={handleOpenReminderPopover}
                       densityMode={tabsDensity}
-                      editingTarget={editingTarget}
+                      editingTarget={
+                        editingTarget &&
+                        (editingTarget.type === 'bookmark' || editingTarget.type === 'folder') &&
+                        subtreeContainsNodeId(child, String(editingTarget.id))
+                          ? editingTarget
+                          : null
+                      }
                       onStartRename={handleStartRename}
                       onChangeEditTitle={handleChangeEditTitle}
                       onSaveRename={handleSaveRename}
@@ -2637,13 +2974,11 @@ export const App: React.FC = () => {
                     onMoveBookmarkToIndex={handleMoveBookmarkToIndex}
                     onDropItemToFolder={handleDropItemToFolder}
                     reminder={getReminderForBookmark(child.id)}
-                    onOpenReminderPopover={(target, rect) =>
-                      setActiveReminderTarget({ target, anchorRect: rect })
-                    }
+                    onOpenReminderPopover={handleOpenReminderPopover}
                     densityMode={tabsDensity}
                     isEditing={isEditing}
                     editTitle={isEditing && editingTarget ? editingTarget.title : (child.title || '')}
-                    onStartRename={() => handleStartRename('bookmark', child.id, child.title || '')}
+                    onStartRename={rootBookmarkStartRenameById[child.id]}
                     onChangeEditTitle={handleChangeEditTitle}
                     onSaveRename={handleSaveRename}
                     onCancelRename={handleCancelRename}
@@ -2719,17 +3054,12 @@ export const App: React.FC = () => {
           spaces={spaces}
           isCollapsed={collapsedSections.todayTabs}
           densityMode={tabsDensity}
-          onToggleCollapse={() => toggleSectionCollapse('todayTabs')}
+          onToggleCollapse={handleToggleTodayTabsCollapse}
           onFocusTab={focusTab}
           onCloseTab={handleCloseTab}
-          onCloseAll={() => {
-            const ids = visibleUnpinnedTabs
-              .map((t) => t.id)
-              .filter((id): id is number => typeof id === 'number');
-            closeSpaceUnpinnedTabs(ids);
-          }}
+          onCloseAll={handleCloseAllVisibleUnpinnedTabs}
           onCloseAllWindowTabs={closeAllWindowTabs}
-          onNewTab={() => createNewTab(undefined, activeSpaceId)}
+          onNewTab={handleCreateNewTabInActiveSpace}
           onPinToQuickAccess={handlePinTabToQuickAccess}
           onPinToWorkspace={handlePinTabToWorkspace}
           onPinToSpace={handlePinTabToSpace}
@@ -2744,12 +3074,10 @@ export const App: React.FC = () => {
           onMoveOpenTab={moveOpenTab}
           onMoveOpenTabs={moveOpenTabs}
           getReminderForTab={getReminderForTab}
-          onOpenReminderPopover={(target, rect) =>
-            setActiveReminderTarget({ target, anchorRect: rect })
-          }
+          onOpenReminderPopover={handleOpenReminderPopover}
           editingTabId={editingTarget?.type === 'openTab' ? Number(editingTarget.id) : null}
           editingTitle={editingTarget?.type === 'openTab' ? editingTarget.title : ''}
-          onStartRename={(tab) => typeof tab.id === 'number' && handleStartRename('openTab', tab.id, tab.title || '')}
+          onStartRename={handleStartOpenTabRename}
           onChangeEditTitle={handleChangeEditTitle}
           onSaveRename={handleSaveRename}
           onCancelRename={handleCancelRename}
@@ -2788,25 +3116,12 @@ export const App: React.FC = () => {
         onCreateSpace={createSpace}
         onRenameSpace={renameSpace}
         onDeleteSpace={deleteSpace}
-        onDropItemToSpace={(data, targetFolderId) => {
-          if (data.type === 'openTab') {
-            const targetSpace = spaces.find((s) => s.folderId === targetFolderId || s.id === targetFolderId);
-            if (targetSpace) {
-              if (Array.isArray(data.tabIds) && data.tabIds.length > 0) {
-                moveTabsToSpace(data.tabIds as number[], targetSpace.id);
-              } else if (typeof data.tabId === 'number') {
-                setTabSpace(data.tabId as number, targetSpace.id);
-              }
-              return;
-            }
-          }
-          handleDropItemToFolder(data, targetFolderId);
-        }}
+        onDropItemToSpace={handleDropItemToSpace}
         onOpenContextMenu={handleOpenContextMenu}
         isScratchpadOpen={isScratchpadOpen}
         onToggleScratchpad={handleToggleBottomScratchpad}
         hasScratchpadText={hasScratchpadText}
-        onOpenSettings={() => setIsSettingsOpen(true)}
+        onOpenSettings={handleOpenSettings}
         showMemorySaverBar={showMemorySaverBar}
         discardedTabsCount={discardedTabsCount}
       />
@@ -2814,7 +3129,7 @@ export const App: React.FC = () => {
       {/* Settings & Appearance Modal */}
       <SettingsModal
         isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
+        onClose={handleCloseSettings}
         theme={theme}
         colorTheme={colorTheme}
         quickAccessDensity={quickAccessDensity}

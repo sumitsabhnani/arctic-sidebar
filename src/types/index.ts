@@ -24,6 +24,10 @@ export interface SessionState {
 }
 
 export type ColorThemeId =
+  | 'nordic-dusk'
+  | 'everforest-mist'
+  | 'velvet-frappe'
+  | 'warm-oatmeal'
   | 'crystal-aqua'
   | 'aqua-lagoon'
   | 'arctic-aurora'
@@ -34,7 +38,7 @@ export type ColorThemeId =
   | 'warm-terracotta'
   | 'pure-monochrome'
   | 'slate-grey';
-export type ThemeMode = 'dark' | 'light' | 'system';
+export type ThemeMode = 'dark' | 'soft' | 'light' | 'system';
 
 export const QUICK_ACCESS_FOLDER_NAME = 'Quick Access';
 

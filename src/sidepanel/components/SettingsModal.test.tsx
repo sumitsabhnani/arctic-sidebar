@@ -57,16 +57,35 @@ describe('SettingsModal component', () => {
     expect(defaultProps.onToggleTheme).toHaveBeenCalled();
   });
 
-  it('allows selecting System theme mode', () => {
+  it('allows selecting System and Soft theme modes', () => {
     const onSelectThemeMode = vi.fn();
     render(<SettingsModal {...defaultProps} onSelectThemeMode={onSelectThemeMode} />);
+    const softBtn = screen.getByRole('button', { name: /Soft/i });
+    fireEvent.click(softBtn);
+    expect(onSelectThemeMode).toHaveBeenCalledWith('soft');
+
     const systemBtn = screen.getByRole('button', { name: /System/i });
     fireEvent.click(systemBtn);
     expect(onSelectThemeMode).toHaveBeenCalledWith('system');
   });
 
-  it('allows selecting a color theme including new Aqua palettes', () => {
+  it('allows selecting Comfort Mid-Tone palettes and Classic palettes', () => {
     render(<SettingsModal {...defaultProps} />);
+    expect(screen.getByText('Comfort Mid-Tones')).toBeInTheDocument();
+    expect(screen.getByText('Classic Palettes')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Nordic Dusk'));
+    expect(defaultProps.onSelectColorTheme).toHaveBeenCalledWith('nordic-dusk');
+
+    fireEvent.click(screen.getByText('Everforest Mist'));
+    expect(defaultProps.onSelectColorTheme).toHaveBeenCalledWith('everforest-mist');
+
+    fireEvent.click(screen.getByText('Velvet Frappé'));
+    expect(defaultProps.onSelectColorTheme).toHaveBeenCalledWith('velvet-frappe');
+
+    fireEvent.click(screen.getByText('Warm Oatmeal'));
+    expect(defaultProps.onSelectColorTheme).toHaveBeenCalledWith('warm-oatmeal');
+
     const midnightBtn = screen.getByText('Midnight Amethyst');
     fireEvent.click(midnightBtn);
     expect(defaultProps.onSelectColorTheme).toHaveBeenCalledWith('midnight-amethyst');
