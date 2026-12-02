@@ -3,6 +3,7 @@ import {
   X,
   Palette,
   Moon,
+  Sunset,
   Sun,
   Monitor,
   Check,
@@ -265,31 +266,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-4">
           {/* Theme & Mode */}
-          <div className="flex flex-col space-y-2">
-            <div className="flex items-center justify-between">
+          <div className="flex flex-col space-y-2.5">
+            <div className="flex flex-col space-y-1.5">
               <span className="font-semibold text-zinc-900 dark:text-white flex items-center gap-1.5">
                 <Palette className="w-3.5 h-3.5 theme-accent-text" />
                 Theme & Appearance
               </span>
-              <div className="flex items-center space-x-1 bg-black/5 dark:bg-white/5 p-0.5 rounded-lg border border-black/5 dark:border-white/5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (onSelectThemeMode) {
-                      onSelectThemeMode('dark');
-                    } else if (theme !== 'dark') {
-                      onToggleTheme();
-                    }
-                  }}
-                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors flex items-center gap-1 ${
-                    theme === 'dark'
-                      ? 'bg-black/20 dark:bg-white/15 text-zinc-900 dark:text-white shadow-sm'
-                      : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400'
-                  }`}
-                >
-                  <Moon className="w-3 h-3 text-indigo-400" />
-                  <span>Dark</span>
-                </button>
+              <div className="grid grid-cols-4 gap-1 bg-black/5 dark:bg-white/5 p-0.5 rounded-lg border border-black/5 dark:border-white/5">
                 <button
                   type="button"
                   onClick={() => {
@@ -299,55 +282,132 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       onToggleTheme();
                     }
                   }}
-                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors flex items-center gap-1 ${
+                  className={`px-1.5 py-1 rounded-md text-[11px] font-medium transition-colors flex items-center justify-center gap-1 ${
                     theme === 'light'
                       ? 'bg-white dark:bg-white/20 text-zinc-900 dark:text-white shadow-sm'
                       : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400'
                   }`}
                 >
-                  <Sun className="w-3 h-3 text-amber-500" />
+                  <Sun className="w-3 h-3 text-amber-500 flex-shrink-0" />
                   <span>Light</span>
+                </button>
+                <button
+                  type="button"
+                  title="Low-glare mid-tone (neither stark light nor pitch dark)"
+                  onClick={() => {
+                    onSelectThemeMode?.('soft');
+                  }}
+                  className={`px-1.5 py-1 rounded-md text-[11px] font-medium transition-colors flex items-center justify-center gap-1 ${
+                    theme === 'soft'
+                      ? 'bg-white dark:bg-white/20 text-zinc-900 dark:text-white shadow-sm'
+                      : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400'
+                  }`}
+                >
+                  <Sunset className="w-3 h-3 text-rose-400 flex-shrink-0" />
+                  <span>Soft</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (onSelectThemeMode) {
+                      onSelectThemeMode('dark');
+                    } else if (theme !== 'dark') {
+                      onToggleTheme();
+                    }
+                  }}
+                  className={`px-1.5 py-1 rounded-md text-[11px] font-medium transition-colors flex items-center justify-center gap-1 ${
+                    theme === 'dark'
+                      ? 'bg-black/20 dark:bg-white/15 text-zinc-900 dark:text-white shadow-sm'
+                      : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400'
+                  }`}
+                >
+                  <Moon className="w-3 h-3 text-indigo-400 flex-shrink-0" />
+                  <span>Dark</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     onSelectThemeMode?.('system');
                   }}
-                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors flex items-center gap-1 ${
+                  className={`px-1.5 py-1 rounded-md text-[11px] font-medium transition-colors flex items-center justify-center gap-1 ${
                     theme === 'system'
                       ? 'bg-white dark:bg-white/20 text-zinc-900 dark:text-white shadow-sm'
                       : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400'
                   }`}
                 >
-                  <Monitor className="w-3 h-3 text-cyan-500" />
+                  <Monitor className="w-3 h-3 text-cyan-500 flex-shrink-0" />
                   <span>System</span>
                 </button>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-1.5 pt-0.5">
-              {COLOR_THEMES.map((t) => {
-                const isSelected = colorTheme === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => onSelectColorTheme(t.id)}
-                    className={`flex items-center space-x-2 p-1.5 rounded-lg border text-left transition-all ${
-                      isSelected
-                        ? 'theme-active-card font-medium text-zinc-900 dark:text-white'
-                        : 'border-black/5 dark:border-white/5 hover:border-black/15 dark:hover:border-white/15 bg-black/[0.02] dark:bg-white/[0.02]'
-                    }`}
-                  >
-                    <div
-                      style={{ background: t.swatchGradient }}
-                      className="w-4 h-4 rounded-full flex-shrink-0 border border-white/20"
-                    />
-                    <span className="text-[11px] truncate flex-1">{t.name}</span>
-                    {isSelected && <Check className="w-3 h-3 theme-accent-text flex-shrink-0 stroke-[2.5]" />}
-                  </button>
-                );
-              })}
+            {/* Comfort Mid-Tone Palettes */}
+            <div className="flex flex-col space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                  Comfort Mid-Tones
+                </span>
+                <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-black/5 dark:bg-white/10 text-zinc-500 dark:text-zinc-300">
+                  Easy on Eyes
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {COLOR_THEMES.filter((t) => t.category === 'comfort').map((t) => {
+                  const isSelected = colorTheme === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      title={t.description}
+                      onClick={() => onSelectColorTheme(t.id)}
+                      className={`flex items-center space-x-2 p-1.5 rounded-lg border text-left transition-all ${
+                        isSelected
+                          ? 'theme-active-card font-medium text-zinc-900 dark:text-white'
+                          : 'border-black/5 dark:border-white/5 hover:border-black/15 dark:hover:border-white/15 bg-black/[0.02] dark:bg-white/[0.02]'
+                      }`}
+                    >
+                      <div
+                        style={{ background: t.swatchGradient }}
+                        className="w-4 h-4 rounded-full flex-shrink-0 border border-black/10 dark:border-white/20"
+                      />
+                      <span className="text-[11px] truncate flex-1">{t.name}</span>
+                      {isSelected && <Check className="w-3 h-3 theme-accent-text flex-shrink-0 stroke-[2.5]" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Classic Palettes */}
+            <div className="flex flex-col space-y-1 pt-0.5">
+              <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                Classic Palettes
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {COLOR_THEMES.filter((t) => t.category !== 'comfort').map((t) => {
+                  const isSelected = colorTheme === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      title={t.description}
+                      onClick={() => onSelectColorTheme(t.id)}
+                      className={`flex items-center space-x-2 p-1.5 rounded-lg border text-left transition-all ${
+                        isSelected
+                          ? 'theme-active-card font-medium text-zinc-900 dark:text-white'
+                          : 'border-black/5 dark:border-white/5 hover:border-black/15 dark:hover:border-white/15 bg-black/[0.02] dark:bg-white/[0.02]'
+                      }`}
+                    >
+                      <div
+                        style={{ background: t.swatchGradient }}
+                        className="w-4 h-4 rounded-full flex-shrink-0 border border-white/20"
+                      />
+                      <span className="text-[11px] truncate flex-1">{t.name}</span>
+                      {isSelected && <Check className="w-3 h-3 theme-accent-text flex-shrink-0 stroke-[2.5]" />}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 

@@ -217,7 +217,10 @@ describe('newtab url detection and formatting', () => {
       });
 
       expect(screen.getByText('Themes & Appearance')).toBeInTheDocument();
-      expect(screen.getByText('12 available')).toBeInTheDocument();
+      expect(screen.getByText('17 available')).toBeInTheDocument();
+      expect(screen.getByText('Theme: Soft Mode (Low-Glare Mid-Tone)')).toBeInTheDocument();
+      expect(screen.getByText('Theme: Nordic Dusk')).toBeInTheDocument();
+      expect(screen.getByText('Theme: Warm Oatmeal')).toBeInTheDocument();
       expect(screen.getByText('Theme: Pure Monochrome')).toBeInTheDocument();
       expect(screen.getByText('Theme: Glacier Blue')).toBeInTheDocument();
       expect(screen.getByText('Theme: Arctic Aurora')).toBeInTheDocument();

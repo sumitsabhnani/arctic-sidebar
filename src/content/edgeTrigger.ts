@@ -96,12 +96,76 @@
     tipFg: string;
   }
 
-  function getRailPalette(colorTheme: string, mode: 'dark' | 'light'): RailPalette {
+  function getRailPalette(colorTheme: string, mode: 'dark' | 'light', isSoft = false): RailPalette {
     if (mode === 'dark') {
       switch (colorTheme) {
+        case 'nordic-dusk':
+          return {
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(50, 57, 70, 0.99) 0%, rgba(38, 44, 55, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(43, 49, 61, 0.99) 0%, rgba(30, 35, 44, 0.99) 100%)',
+            border: 'rgba(136, 192, 208, 0.22)',
+            fg: '#e5e9f0',
+            mutedFg: '#9aa5b8',
+            hoverBg: 'rgba(255, 255, 255, 0.09)',
+            activeBg: 'rgba(136, 192, 208, 0.20)',
+            activeBorder: 'rgba(136, 192, 208, 0.44)',
+            indicator: '#8fbcbb',
+            folderColor: '#ebcb8b',
+            tipBg: 'rgba(43, 49, 61, 0.98)',
+            tipFg: '#eceff4'
+          };
+        case 'everforest-mist':
+          return {
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(50, 60, 66, 0.99) 0%, rgba(39, 46, 51, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(41, 49, 54, 0.99) 0%, rgba(29, 35, 38, 0.99) 100%)',
+            border: 'rgba(131, 192, 146, 0.22)',
+            fg: '#e6e2d3',
+            mutedFg: '#9da9a0',
+            hoverBg: 'rgba(255, 250, 235, 0.09)',
+            activeBg: 'rgba(131, 192, 146, 0.19)',
+            activeBorder: 'rgba(167, 192, 128, 0.44)',
+            indicator: '#dbbc7f',
+            folderColor: '#dbbc7f',
+            tipBg: 'rgba(44, 52, 58, 0.98)',
+            tipFg: '#ede9da'
+          };
+        case 'velvet-frappe':
+          return {
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(52, 56, 75, 0.99) 0%, rgba(40, 43, 59, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(42, 45, 61, 0.99) 0%, rgba(29, 31, 43, 0.99) 100%)',
+            border: 'rgba(186, 187, 241, 0.22)',
+            fg: '#e6e9f5',
+            mutedFg: '#a5adce',
+            hoverBg: 'rgba(255, 255, 255, 0.09)',
+            activeBg: 'rgba(153, 180, 247, 0.20)',
+            activeBorder: 'rgba(186, 187, 241, 0.44)',
+            indicator: '#f4b8e4',
+            folderColor: '#e5c890',
+            tipBg: 'rgba(45, 49, 66, 0.98)',
+            tipFg: '#eef0fa'
+          };
+        case 'warm-oatmeal':
+          return {
+            bg: 'linear-gradient(180deg, rgba(50, 44, 39, 0.99) 0%, rgba(35, 31, 27, 0.99) 100%)',
+            border: 'rgba(229, 152, 102, 0.22)',
+            fg: '#efe8df',
+            mutedFg: '#a89f96',
+            hoverBg: 'rgba(255, 248, 238, 0.09)',
+            activeBg: 'rgba(229, 152, 102, 0.19)',
+            activeBorder: 'rgba(229, 152, 102, 0.44)',
+            indicator: '#f5cba7',
+            folderColor: '#f0b27a',
+            tipBg: 'rgba(46, 40, 36, 0.98)',
+            tipFg: '#f5efe6'
+          };
         case 'glacier-blue':
           return {
-            bg: 'linear-gradient(180deg, rgba(14, 23, 38, 0.99) 0%, rgba(6, 10, 18, 0.99) 100%)',
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(38, 52, 73, 0.99) 0%, rgba(27, 37, 53, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(14, 23, 38, 0.99) 0%, rgba(6, 10, 18, 0.99) 100%)',
             border: 'rgba(56, 189, 248, 0.18)',
             fg: '#f1f5f9',
             mutedFg: '#94a3b8',
@@ -110,12 +174,14 @@
             activeBorder: 'rgba(56, 189, 248, 0.42)',
             indicator: '#38bdf8',
             folderColor: '#fbbf24',
-            tipBg: 'rgba(14, 23, 38, 0.98)',
+            tipBg: isSoft ? 'rgba(35, 48, 67, 0.98)' : 'rgba(14, 23, 38, 0.98)',
             tipFg: '#f8fafc'
           };
         case 'midnight-amethyst':
           return {
-            bg: 'linear-gradient(180deg, rgba(22, 12, 36, 0.99) 0%, rgba(9, 5, 18, 0.99) 100%)',
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(49, 37, 68, 0.99) 0%, rgba(35, 26, 49, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(22, 12, 36, 0.99) 0%, rgba(9, 5, 18, 0.99) 100%)',
             border: 'rgba(192, 132, 252, 0.18)',
             fg: '#f5f3ff',
             mutedFg: '#a78bfa',
@@ -124,12 +190,14 @@
             activeBorder: 'rgba(192, 132, 252, 0.45)',
             indicator: '#e879f9',
             folderColor: '#fbbf24',
-            tipBg: 'rgba(22, 12, 36, 0.98)',
+            tipBg: isSoft ? 'rgba(45, 34, 63, 0.98)' : 'rgba(22, 12, 36, 0.98)',
             tipFg: '#faf5ff'
           };
         case 'forest-sage':
           return {
-            bg: 'linear-gradient(180deg, rgba(13, 26, 20, 0.99) 0%, rgba(5, 10, 8, 0.99) 100%)',
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(36, 54, 46, 0.99) 0%, rgba(26, 39, 33, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(13, 26, 20, 0.99) 0%, rgba(5, 10, 8, 0.99) 100%)',
             border: 'rgba(52, 211, 153, 0.18)',
             fg: '#ecfdf5',
             mutedFg: '#9ca3af',
@@ -138,12 +206,14 @@
             activeBorder: 'rgba(52, 211, 153, 0.42)',
             indicator: '#f59e0b',
             folderColor: '#fbbf24',
-            tipBg: 'rgba(13, 26, 20, 0.98)',
+            tipBg: isSoft ? 'rgba(34, 50, 42, 0.98)' : 'rgba(13, 26, 20, 0.98)',
             tipFg: '#ecfdf5'
           };
         case 'warm-terracotta':
           return {
-            bg: 'linear-gradient(180deg, rgba(32, 17, 10, 0.99) 0%, rgba(13, 5, 2, 0.99) 100%)',
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(58, 40, 33, 0.99) 0%, rgba(42, 28, 23, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(32, 17, 10, 0.99) 0%, rgba(13, 5, 2, 0.99) 100%)',
             border: 'rgba(251, 146, 60, 0.18)',
             fg: '#fff7ed',
             mutedFg: '#a8a29e',
@@ -152,13 +222,15 @@
             activeBorder: 'rgba(251, 146, 60, 0.45)',
             indicator: '#fed7aa',
             folderColor: '#fb923c',
-            tipBg: 'rgba(32, 17, 10, 0.98)',
+            tipBg: isSoft ? 'rgba(54, 37, 30, 0.98)' : 'rgba(32, 17, 10, 0.98)',
             tipFg: '#fff7ed'
           };
         case 'crystal-aqua':
         case 'aqua-lagoon':
           return {
-            bg: 'linear-gradient(180deg, rgba(8, 36, 42, 0.99) 0%, rgba(6, 20, 28, 0.99) 100%)',
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(31, 56, 62, 0.99) 0%, rgba(24, 42, 49, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(8, 36, 42, 0.99) 0%, rgba(6, 20, 28, 0.99) 100%)',
             border: 'rgba(45, 212, 191, 0.18)',
             fg: '#f0fdfa',
             mutedFg: '#94a3b8',
@@ -167,12 +239,14 @@
             activeBorder: 'rgba(45, 212, 191, 0.44)',
             indicator: '#2dd4bf',
             folderColor: '#fbbf24',
-            tipBg: 'rgba(8, 36, 42, 0.98)',
+            tipBg: isSoft ? 'rgba(29, 51, 58, 0.98)' : 'rgba(8, 36, 42, 0.98)',
             tipFg: '#f0fdfa'
           };
         case 'arctic-aurora':
           return {
-            bg: 'linear-gradient(180deg, rgba(10, 32, 42, 0.99) 0%, rgba(24, 22, 58, 0.99) 100%)',
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(32, 56, 62, 0.99) 0%, rgba(44, 41, 75, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(10, 32, 42, 0.99) 0%, rgba(24, 22, 58, 0.99) 100%)',
             border: 'rgba(56, 189, 248, 0.18)',
             fg: '#f0f9ff',
             mutedFg: '#94a3b8',
@@ -181,12 +255,14 @@
             activeBorder: 'rgba(45, 212, 191, 0.42)',
             indicator: '#2dd4bf',
             folderColor: '#fbbf24',
-            tipBg: 'rgba(12, 28, 44, 0.98)',
+            tipBg: isSoft ? 'rgba(34, 47, 66, 0.98)' : 'rgba(12, 28, 44, 0.98)',
             tipFg: '#f0f9ff'
           };
         case 'coral-breeze':
           return {
-            bg: 'linear-gradient(180deg, rgba(38, 15, 28, 0.99) 0%, rgba(24, 12, 14, 0.99) 100%)',
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(59, 36, 49, 0.99) 0%, rgba(47, 35, 32, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(38, 15, 28, 0.99) 0%, rgba(24, 12, 14, 0.99) 100%)',
             border: 'rgba(251, 113, 133, 0.18)',
             fg: '#fff1f2',
             mutedFg: '#a8a29e',
@@ -195,12 +271,14 @@
             activeBorder: 'rgba(251, 113, 133, 0.42)',
             indicator: '#fb923c',
             folderColor: '#fbbf24',
-            tipBg: 'rgba(38, 15, 28, 0.98)',
+            tipBg: isSoft ? 'rgba(52, 33, 46, 0.98)' : 'rgba(38, 15, 28, 0.98)',
             tipFg: '#fff1f2'
           };
         case 'slate-grey':
           return {
-            bg: 'linear-gradient(180deg, rgba(34, 34, 38, 0.99) 0%, rgba(19, 19, 21, 0.99) 100%)',
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(53, 55, 64, 0.99) 0%, rgba(39, 41, 48, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(34, 34, 38, 0.99) 0%, rgba(19, 19, 21, 0.99) 100%)',
             border: 'rgba(255, 255, 255, 0.13)',
             fg: '#f4f4f5',
             mutedFg: '#a1a1aa',
@@ -209,26 +287,84 @@
             activeBorder: 'rgba(212, 212, 216, 0.34)',
             indicator: '#e4e4e7',
             folderColor: '#fbbf24',
-            tipBg: 'rgba(28, 28, 32, 0.98)',
+            tipBg: isSoft ? 'rgba(49, 51, 60, 0.98)' : 'rgba(28, 28, 32, 0.98)',
             tipFg: '#f4f4f5'
           };
         default:
           return {
-            bg: 'linear-gradient(180deg, rgba(24, 24, 27, 0.99) 0%, rgba(9, 9, 11, 0.99) 100%)',
+            bg: isSoft
+              ? 'linear-gradient(180deg, rgba(47, 48, 54, 0.99) 0%, rgba(34, 35, 40, 0.99) 100%)'
+              : 'linear-gradient(180deg, rgba(24, 24, 27, 0.99) 0%, rgba(9, 9, 11, 0.99) 100%)',
             border: 'rgba(255, 255, 255, 0.13)',
-            fg: '#fafafa',
+            fg: isSoft ? '#e6eaf0' : '#fafafa',
             mutedFg: '#a1a1aa',
             hoverBg: 'rgba(255, 255, 255, 0.09)',
             activeBg: 'rgba(255, 255, 255, 0.13)',
             activeBorder: 'rgba(255, 255, 255, 0.34)',
-            indicator: '#ffffff',
+            indicator: isSoft ? '#e4e4e7' : '#ffffff',
             folderColor: '#fbbf24',
-            tipBg: 'rgba(24, 24, 27, 0.98)',
+            tipBg: isSoft ? 'rgba(44, 45, 51, 0.98)' : 'rgba(24, 24, 27, 0.98)',
             tipFg: '#fafafa'
           };
       }
     } else {
       switch (colorTheme) {
+        case 'nordic-dusk':
+          return {
+            bg: 'linear-gradient(180deg, rgba(223, 230, 238, 0.99) 0%, rgba(205, 216, 228, 0.99) 100%)',
+            border: 'rgba(51, 65, 85, 0.16)',
+            fg: '#1e293b',
+            mutedFg: '#475569',
+            hoverBg: 'rgba(44, 110, 163, 0.09)',
+            activeBg: 'rgba(44, 110, 163, 0.15)',
+            activeBorder: 'rgba(44, 110, 163, 0.36)',
+            indicator: '#2c6ea3',
+            folderColor: '#b45309',
+            tipBg: 'rgba(30, 41, 59, 0.95)',
+            tipFg: '#f1f5f9'
+          };
+        case 'everforest-mist':
+          return {
+            bg: 'linear-gradient(180deg, rgba(236, 232, 217, 0.99) 0%, rgba(220, 214, 194, 0.99) 100%)',
+            border: 'rgba(58, 125, 88, 0.16)',
+            fg: '#27312b',
+            mutedFg: '#525e56',
+            hoverBg: 'rgba(58, 125, 88, 0.09)',
+            activeBg: 'rgba(58, 125, 88, 0.14)',
+            activeBorder: 'rgba(58, 125, 88, 0.35)',
+            indicator: '#b47109',
+            folderColor: '#b47109',
+            tipBg: 'rgba(39, 49, 43, 0.95)',
+            tipFg: '#f4f1e6'
+          };
+        case 'velvet-frappe':
+          return {
+            bg: 'linear-gradient(180deg, rgba(232, 227, 240, 0.99) 0%, rgba(215, 207, 228, 0.99) 100%)',
+            border: 'rgba(109, 79, 194, 0.16)',
+            fg: '#282238',
+            mutedFg: '#574e6d',
+            hoverBg: 'rgba(109, 79, 194, 0.09)',
+            activeBg: 'rgba(109, 79, 194, 0.14)',
+            activeBorder: 'rgba(109, 79, 194, 0.35)',
+            indicator: '#be3c88',
+            folderColor: '#b45309',
+            tipBg: 'rgba(40, 34, 56, 0.95)',
+            tipFg: '#f5f2fa'
+          };
+        case 'warm-oatmeal':
+          return {
+            bg: 'linear-gradient(180deg, rgba(235, 228, 216, 0.99) 0%, rgba(219, 209, 192, 0.99) 100%)',
+            border: 'rgba(120, 86, 56, 0.17)',
+            fg: '#292524',
+            mutedFg: '#57534e',
+            hoverBg: 'rgba(184, 86, 34, 0.09)',
+            activeBg: 'rgba(184, 86, 34, 0.14)',
+            activeBorder: 'rgba(184, 86, 34, 0.35)',
+            indicator: '#d97706',
+            folderColor: '#c25e28',
+            tipBg: 'rgba(41, 37, 36, 0.95)',
+            tipFg: '#faf6ef'
+          };
         case 'glacier-blue':
           return {
             bg: 'linear-gradient(180deg, rgba(240, 247, 255, 0.99) 0%, rgba(224, 238, 250, 0.99) 100%)',
@@ -370,7 +506,7 @@
   let isStateInitialized = false;
   let hasHydratedItems = false;
   let dockSide: 'left' | 'right' = 'left';
-  let themeMode: 'light' | 'dark' | 'system' = 'light';
+  let themeMode: 'light' | 'soft' | 'dark' | 'system' = 'light';
   let colorTheme = 'pure-monochrome';
   let quickAccessItems: EdgeQuickAccessItem[] = [];
   let spaceItems: EdgeSpaceNode[] = [];
@@ -436,6 +572,7 @@
 
   function resolveEffectiveTheme(): 'dark' | 'light' {
     if (themeMode === 'dark') return 'dark';
+    if (themeMode === 'soft') return colorTheme === 'warm-oatmeal' ? 'light' : 'dark';
     if (themeMode === 'light') return 'light';
     try {
       if (typeof window.matchMedia === 'function') {
@@ -1476,7 +1613,7 @@
     if (!railEl) return;
     syncHoverTrackingListeners();
     const effective = resolveEffectiveTheme();
-    const p = getRailPalette(colorTheme, effective);
+    const p = getRailPalette(colorTheme, effective, themeMode === 'soft');
 
     const expanded =
       triggerMode === 'push' ||
@@ -2788,6 +2925,7 @@
       }
       if (
         changes.theme?.newValue === 'light' ||
+        changes.theme?.newValue === 'soft' ||
         changes.theme?.newValue === 'dark' ||
         changes.theme?.newValue === 'system'
       ) {
@@ -3061,6 +3199,7 @@
           }
           if (
             localRes?.theme === 'light' ||
+            localRes?.theme === 'soft' ||
             localRes?.theme === 'dark' ||
             localRes?.theme === 'system'
           ) {

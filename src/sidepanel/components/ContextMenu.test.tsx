@@ -211,4 +211,122 @@ describe('ContextMenu component', () => {
       rectSpy.mockRestore();
     }
   });
+
+  it('supports keyboard navigation (ArrowDown/ArrowUp/ArrowRight/ArrowLeft) and restores trigger focus on Escape without propagating', () => {
+    const handleClose = vi.fn();
+    const windowBubbleSpy = vi.fn();
+    window.addEventListener('keydown', windowBubbleSpy);
+
+    const triggerBtn = document.createElement('button');
+    triggerBtn.textContent = 'Row Trigger';
+    document.body.appendChild(triggerBtn);
+    triggerBtn.focus();
+
+    const items: ContextMenuItem[] = [
+      { label: 'First Action', action: vi.fn() },
+      { label: 'Skipped Disabled', action: vi.fn(), disabled: true },
+      {
+        label: 'Move to Space',
+        submenu: [
+          { label: 'Work', action: vi.fn() },
+          { label: 'Personal', action: vi.fn(), dividerBefore: true }
+        ]
+      }
+    ];
+
+    try {
+      render(<ContextMenu x={50} y={50} items={items} onClose={handleClose} />);
+
+      // ArrowDown focuses first enabled item, then skips disabled item to Move to Space
+      fireEvent.keyDown(window, { key: 'ArrowDown' });
+      expect(document.activeElement).toBe(screen.getByText('First Action').closest('button'));
+
+      fireEvent.keyDown(window, { key: 'ArrowDown' });
+      const submenuTrigger = screen.getByText('Move to Space').closest('button')!;
+      expect(document.activeElement).toBe(submenuTrigger);
+
+      // ArrowRight expands submenu and focuses first submenu option
+      fireEvent.keyDown(submenuTrigger, { key: 'ArrowRight' });
+      const workBtn = screen.getByText('Work').closest('button')!;
+      expect(document.activeElement).toBe(workBtn);
+
+      // ArrowLeft collapses submenu and returns focus to Move to Space
+      fireEvent.keyDown(workBtn, { key: 'ArrowLeft' });
+      expect(screen.queryByText('Work')).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(submenuTrigger);
+
+      // Escape closes menu, restores focus to triggerBtn, and blocks bubble propagation
+      windowBubbleSpy.mockClear();
+      fireEvent.keyDown(submenuTrigger, { key: 'Escape' });
+      expect(handleClose).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(triggerBtn);
+      expect(windowBubbleSpy).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', windowBubbleSpy);
+      triggerBtn.remove();
+    }
+  });
+
+  it('keeps submenu open when grazing a sibling item and moving into submenu, and ignores other-window Chrome tab events', () => {
+    vi.useFakeTimers();
+    const origGetCurrent = chrome.windows.getCurrent;
+    chrome.windows.getCurrent = vi.fn((cb?: (win: chrome.windows.Window) => void) => {
+      const win = { id: 10 } as chrome.windows.Window;
+      cb?.(win);
+      return Promise.resolve(win);
+    }) as unknown as typeof chrome.windows.getCurrent;
+
+    let activatedListener: ((info: chrome.tabs.TabActiveInfo) => void) | undefined;
+    let highlightedListener: ((info: chrome.tabs.TabHighlightInfo) => void) | undefined;
+    const origOnHighlighted = chrome.tabs.onHighlighted;
+    const addActSpy = vi
+      .spyOn(chrome.tabs.onActivated, 'addListener')
+      .mockImplementation((fn) => {
+        activatedListener = fn;
+      });
+    (chrome.tabs as unknown as { onHighlighted: unknown }).onHighlighted = {
+      addListener: vi.fn((fn: (info: chrome.tabs.TabHighlightInfo) => void) => {
+        highlightedListener = fn;
+      }),
+      removeListener: vi.fn()
+    };
+
+    const handleClose = vi.fn();
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Move to Space',
+        submenu: [{ label: 'Work', action: vi.fn() }]
+      },
+      { label: 'Delete Tab', action: vi.fn(), danger: true }
+    ];
+
+    try {
+      render(<ContextMenu x={60} y={60} items={items} onClose={handleClose} />);
+
+      // Open submenu
+      fireEvent.click(screen.getByText('Move to Space'));
+      expect(screen.getByText('Work')).toBeInTheDocument();
+
+      // Briefly enter sibling item (starts 150ms collapse timer), then enter submenu option within 50ms
+      fireEvent.mouseEnter(screen.getByText('Delete Tab').closest('button')!);
+      vi.advanceTimersByTime(50);
+      fireEvent.mouseEnter(screen.getByText('Work').closest('button')!);
+      vi.advanceTimersByTime(200);
+      expect(screen.getByText('Work')).toBeInTheDocument();
+
+      // Tab activation in another window (windowId 99 !== 10) or single-tab highlight shift must NOT close menu
+      activatedListener?.({ tabId: 5, windowId: 99 });
+      highlightedListener?.({ windowId: 10, tabIds: [1] });
+      expect(handleClose).not.toHaveBeenCalled();
+
+      // Tab activation in the same window (windowId 10) DOES close menu
+      activatedListener?.({ tabId: 6, windowId: 10 });
+      expect(handleClose).toHaveBeenCalledTimes(1);
+    } finally {
+      chrome.windows.getCurrent = origGetCurrent;
+      (chrome.tabs as unknown as { onHighlighted: unknown }).onHighlighted = origOnHighlighted;
+      addActSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
