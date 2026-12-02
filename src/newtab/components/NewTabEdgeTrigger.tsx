@@ -64,6 +64,7 @@ function hasRealViewportLayout(): boolean {
 
 export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
   theme,
+  colorTheme,
   windowIdRef
 }) => {
   const [isEnabled, setIsEnabled] = useState(false);
@@ -680,7 +681,7 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
     return null;
   }
 
-  const effectiveTheme = resolveEffectiveTheme(theme);
+  const effectiveTheme = resolveEffectiveTheme(theme, colorTheme);
   const isLeft = dockSide === 'left';
   const isExpanded = mode === 'push' || isHoverExpanded || openFolder !== null || isDraggingScrollbar;
 

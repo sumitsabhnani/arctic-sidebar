@@ -28,8 +28,9 @@ describe('theme utilities', () => {
   });
 
   describe('isValidThemeMode', () => {
-    it('validates light, dark, and system theme modes', () => {
+    it('validates light, soft, dark, and system theme modes', () => {
       expect(isValidThemeMode('light')).toBe(true);
+      expect(isValidThemeMode('soft')).toBe(true);
       expect(isValidThemeMode('dark')).toBe(true);
       expect(isValidThemeMode('system')).toBe(true);
       expect(isValidThemeMode('auto')).toBe(false);
@@ -38,9 +39,13 @@ describe('theme utilities', () => {
   });
 
   describe('resolveEffectiveTheme', () => {
-    it('returns explicit light or dark mode directly', () => {
+    it('returns explicit light, soft, or dark polarity accurately', () => {
       expect(resolveEffectiveTheme('light')).toBe('light');
       expect(resolveEffectiveTheme('dark')).toBe('dark');
+      // Soft mode uses dusk polarity by default and warm paper polarity for Warm Oatmeal
+      expect(resolveEffectiveTheme('soft', 'nordic-dusk')).toBe('dark');
+      expect(resolveEffectiveTheme('soft', 'glacier-blue')).toBe('dark');
+      expect(resolveEffectiveTheme('soft', 'warm-oatmeal')).toBe('light');
     });
 
     it('resolves system mode using window.matchMedia prefers-color-scheme', () => {
@@ -108,7 +113,21 @@ describe('theme utilities', () => {
       applyThemeToDocument('dark', 'midnight-amethyst');
       expect(document.documentElement.classList.contains('dark')).toBe(true);
       expect(document.documentElement.classList.contains('light')).toBe(false);
+      expect(document.documentElement.getAttribute('data-theme-mode')).toBe('dark');
       expect(document.documentElement.getAttribute('data-color-theme')).toBe('midnight-amethyst');
+      expect(document.documentElement.getAttribute('data-soft-surface')).toBeNull();
+
+      // Soft mode on a classic palette enables soft surfaces and dusk polarity
+      applyThemeToDocument('soft', 'glacier-blue');
+      expect(document.documentElement.classList.contains('dark')).toBe(true);
+      expect(document.documentElement.getAttribute('data-theme-mode')).toBe('soft');
+      expect(document.documentElement.getAttribute('data-soft-surface')).toBe('true');
+
+      // Warm Oatmeal in Soft mode uses warm paper light polarity with soft surfaces
+      applyThemeToDocument('soft', 'warm-oatmeal');
+      expect(document.documentElement.classList.contains('light')).toBe(true);
+      expect(document.documentElement.getAttribute('data-color-theme')).toBe('warm-oatmeal');
+      expect(document.documentElement.getAttribute('data-soft-surface')).toBe('true');
     });
 
     it('resolves system mode correctly when applying theme to documentElement before paint', () => {

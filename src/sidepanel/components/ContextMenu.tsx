@@ -24,7 +24,22 @@ const SIDEBAR_MOUSE_LEAVE_GRACE_MS = 260;
 export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const [expandedSubmenuIdx, setExpandedSubmenuIdx] = useState<number | null>(null);
+  const expandedSubmenuIdxRef = useRef<number | null>(null);
+  expandedSubmenuIdxRef.current = expandedSubmenuIdx;
+
+  const itemsRef = useRef<ContextMenuItem[]>(items);
+  itemsRef.current = items;
+
+  const onCloseRef = useRef<() => void>(onClose);
+  onCloseRef.current = onClose;
+
+  const triggerElementRef = useRef<HTMLElement | null>(null);
   const submenuHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressSyntheticHoverRef = useRef<boolean>(false);
+  const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
+  const prevExpandedSubmenuRef = useRef<number | null>(null);
+  const pendingFocusSubmenuParentIdxRef = useRef<number | null>(null);
   const prevTargetPointRef = useRef<{ x: number; y: number }>({ x, y });
 
   const clearSubmenuHoverTimer = () => {
@@ -35,14 +50,22 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
   };
 
   useEffect(() => {
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      triggerElementRef.current = document.activeElement;
+    }
     return () => {
       clearSubmenuHoverTimer();
+      if (suppressHoverTimerRef.current) {
+        clearTimeout(suppressHoverTimerRef.current);
+        suppressHoverTimerRef.current = null;
+      }
     };
   }, []);
 
   // Reset expanded submenu when menu coordinates or items change
   useEffect(() => {
     clearSubmenuHoverTimer();
+    pendingFocusSubmenuParentIdxRef.current = null;
     setExpandedSubmenuIdx(null);
   }, [x, y, items]);
 
@@ -85,12 +108,37 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
       }
     }
 
+    const submenuChanged = prevExpandedSubmenuRef.current !== expandedSubmenuIdx;
+    prevExpandedSubmenuRef.current = expandedSubmenuIdx;
+
     const nextOrigin = `${originY} ${originX}`;
-    setCoords((prev) =>
-      prev.x === adjustedX && prev.y === adjustedY && prev.origin === nextOrigin
+    setCoords((prev) => {
+      const shifted = prev.x !== adjustedX || prev.y !== adjustedY;
+      if (submenuChanged && shifted) {
+        suppressSyntheticHoverRef.current = true;
+        if (suppressHoverTimerRef.current) {
+          clearTimeout(suppressHoverTimerRef.current);
+        }
+        suppressHoverTimerRef.current = setTimeout(() => {
+          suppressSyntheticHoverRef.current = false;
+          suppressHoverTimerRef.current = null;
+        }, 200);
+      }
+      return !shifted && prev.origin === nextOrigin
         ? prev
-        : { x: adjustedX, y: adjustedY, origin: nextOrigin }
-    );
+        : { x: adjustedX, y: adjustedY, origin: nextOrigin };
+    });
+
+    if (
+      expandedSubmenuIdx !== null &&
+      pendingFocusSubmenuParentIdxRef.current === expandedSubmenuIdx
+    ) {
+      pendingFocusSubmenuParentIdxRef.current = null;
+      const firstSubBtn = el.querySelector<HTMLButtonElement>(
+        `[data-submenu-for="${expandedSubmenuIdx}"] button:not(:disabled)`
+      );
+      firstSubBtn?.focus({ preventScroll: true });
+    }
 
     // Replay smooth entrance bloom if user right-clicked a new target while menu was already open
     const pointChanged =
@@ -159,7 +207,14 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
             fill: 'forwards'
           }
         );
-        const cleanup = () => exitClone.remove();
+        let cleaned = false;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          clearTimeout(fallbackTimer);
+          exitClone.remove();
+        };
+        const fallbackTimer = setTimeout(cleanup, 220);
         if (exitAnim) {
           exitAnim.onfinish = cleanup;
           exitAnim.oncancel = cleanup;
@@ -173,23 +228,137 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
   }, []);
 
   useEffect(() => {
+    let unmounted = false;
     let leaveTimer: ReturnType<typeof setTimeout> | null = null;
+    let currentWindowId: number | null = null;
+
+    if (chrome?.windows?.getCurrent) {
+      try {
+        chrome.windows.getCurrent((win) => {
+          if (!unmounted && typeof win?.id === 'number') {
+            currentWindowId = win.id;
+          }
+        });
+      } catch {
+        // ignore
+      }
+    }
 
     const handleClose = () => {
       if (leaveTimer) {
         clearTimeout(leaveTimer);
         leaveTimer = null;
       }
-      onClose();
+      onCloseRef.current();
+    };
+
+    const restoreTriggerFocus = () => {
+      const triggerEl = triggerElementRef.current;
+      if (
+        triggerEl &&
+        triggerEl.isConnected &&
+        triggerEl !== document.body &&
+        triggerEl !== document.documentElement
+      ) {
+        try {
+          triggerEl.focus({ preventScroll: true });
+        } catch {
+          triggerEl.focus();
+        }
+      }
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleClose();
+        restoreTriggerFocus();
+        return;
+      }
+
+      const menuEl = menuRef.current;
+      if (!menuEl) return;
+
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+        const buttons = Array.from(
+          menuEl.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')
+        );
+        if (buttons.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const activeBtn =
+          document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+        const currentIdx = activeBtn ? buttons.indexOf(activeBtn) : -1;
+
+        let nextIdx = 0;
+        if (e.key === 'Home') {
+          nextIdx = 0;
+        } else if (e.key === 'End') {
+          nextIdx = buttons.length - 1;
+        } else if (e.key === 'ArrowDown') {
+          nextIdx = currentIdx === -1 ? 0 : (currentIdx + 1) % buttons.length;
+        } else {
+          nextIdx =
+            currentIdx === -1
+              ? buttons.length - 1
+              : (currentIdx - 1 + buttons.length) % buttons.length;
+        }
+        buttons[nextIdx]?.focus({ preventScroll: true });
+        return;
+      }
+
+      if (e.key === 'ArrowRight') {
+        const activeBtn =
+          document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
+        const itemIdxStr = activeBtn?.dataset.menuItemIdx;
+        if (itemIdxStr !== undefined) {
+          const itemIdx = Number(itemIdxStr);
+          const item = itemsRef.current[itemIdx];
+          if (item && !item.disabled && item.submenu && item.submenu.length > 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            clearSubmenuHoverTimer();
+            pendingFocusSubmenuParentIdxRef.current = itemIdx;
+            setExpandedSubmenuIdx(itemIdx);
+            if (expandedSubmenuIdxRef.current === itemIdx) {
+              pendingFocusSubmenuParentIdxRef.current = null;
+              const firstSubBtn = menuEl.querySelector<HTMLButtonElement>(
+                `[data-submenu-for="${itemIdx}"] button:not(:disabled)`
+              );
+              firstSubBtn?.focus({ preventScroll: true });
+            }
+          }
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowLeft' && expandedSubmenuIdxRef.current !== null) {
+        const parentIdx = expandedSubmenuIdxRef.current;
+        e.preventDefault();
+        e.stopPropagation();
+        clearSubmenuHoverTimer();
+        pendingFocusSubmenuParentIdxRef.current = null;
+        setExpandedSubmenuIdx(null);
+        const parentBtn = menuEl.querySelector<HTMLButtonElement>(
+          `button[data-menu-item-idx="${parentIdx}"]`
+        );
+        parentBtn?.focus({ preventScroll: true });
+      }
+    };
+
+    const handleMouseDownOutside = (e: MouseEvent) => {
+      // Let secondary clicks fall through to the capture `contextmenu` listener so right-clicking
+      // another sidebar item batches close + reopen into one smooth in-place transition.
+      if (e.button === 2 || (e.button === 0 && e.ctrlKey)) return;
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         handleClose();
       }
     };
 
-    const handleClickOutside = (e: MouseEvent) => {
+    const handleContextMenuOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         handleClose();
       }
@@ -226,19 +395,41 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
       if (document.hidden) handleClose();
     };
 
-    const handleTabActivated = () => {
+    const handleTabActivated = (activeInfo?: chrome.tabs.TabActiveInfo) => {
+      if (
+        currentWindowId !== null &&
+        typeof activeInfo?.windowId === 'number' &&
+        activeInfo.windowId !== currentWindowId
+      ) {
+        return;
+      }
       handleClose();
     };
 
-    const handleWindowFocus = () => {
+    const handleWindowFocus = (focusedWindowId?: number) => {
+      if (currentWindowId !== null && focusedWindowId === currentWindowId) {
+        return;
+      }
       handleClose();
     };
 
-    const handleTabHighlighted = () => {
+    const handleTabHighlighted = (highlightInfo?: chrome.tabs.TabHighlightInfo) => {
+      if (
+        currentWindowId !== null &&
+        typeof highlightInfo?.windowId === 'number' &&
+        highlightInfo.windowId !== currentWindowId
+      ) {
+        return;
+      }
+      // Single-tab highlight shifts are already covered by onActivated and can fire spuriously
+      // when a background tab closes and shifts tab-strip indices.
+      if (Array.isArray(highlightInfo?.tabIds) && highlightInfo.tabIds.length <= 1) {
+        return;
+      }
       handleClose();
     };
 
-    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('blur', handleClose);
     window.addEventListener('resize', handleClose);
     window.addEventListener('scroll', handleScroll, true);
@@ -259,20 +450,21 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
     // Use capture phase so clicks outside close the menu even if a child stops propagation,
     // and right-clicking another item closes the current menu in capture before opening the new one in bubble
     const timer = setTimeout(() => {
-      window.addEventListener('mousedown', handleClickOutside, true);
-      window.addEventListener('contextmenu', handleClickOutside, true);
+      window.addEventListener('mousedown', handleMouseDownOutside, true);
+      window.addEventListener('contextmenu', handleContextMenuOutside, true);
     }, 10);
 
     return () => {
-      window.removeEventListener('keydown', handleKeyDown);
+      unmounted = true;
+      window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('blur', handleClose);
       window.removeEventListener('resize', handleClose);
       window.removeEventListener('scroll', handleScroll, true);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       document.documentElement.addEventListener('mouseleave', handleMouseLeaveDocument);
       document.documentElement.addEventListener('mouseenter', handleMouseEnterDocument);
-      window.removeEventListener('mousedown', handleClickOutside, true);
-      window.removeEventListener('contextmenu', handleClickOutside, true);
+      window.removeEventListener('mousedown', handleMouseDownOutside, true);
+      window.removeEventListener('contextmenu', handleContextMenuOutside, true);
       if (chrome?.tabs?.onActivated) {
         chrome.tabs.onActivated.removeListener(handleTabActivated);
       }
@@ -287,12 +479,19 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
         clearTimeout(leaveTimer);
       }
     };
-  }, [onClose]);
+  }, []);
 
   return createPortal(
     <div
       ref={menuRef}
       tabIndex={-1}
+      onMouseMove={(e) => {
+        const prev = lastMousePosRef.current;
+        if (prev && (prev.x !== e.clientX || prev.y !== e.clientY)) {
+          suppressSyntheticHoverRef.current = false;
+        }
+        lastMousePosRef.current = { x: e.clientX, y: e.clientY };
+      }}
       style={{
         top: `${coords.y}px`,
         left: `${coords.x}px`,
@@ -311,8 +510,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
             )}
             <button
               type="button"
+              data-menu-item-idx={idx}
+              aria-haspopup={hasSubmenu ? 'menu' : undefined}
+              aria-expanded={hasSubmenu ? isSubmenuOpen : undefined}
               disabled={item.disabled}
               onMouseEnter={() => {
+                if (suppressSyntheticHoverRef.current) return;
                 clearSubmenuHoverTimer();
                 if (item.disabled) return;
                 if (hasSubmenu) {
@@ -371,37 +574,47 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
             </button>
 
             {hasSubmenu && isSubmenuOpen && item.submenu && (
-              <div className="ml-3 pl-2 my-0.5 border-l-2 border-zinc-200 dark:border-white/10 space-y-0.5 animate-in fade-in slide-in-from-top-1 duration-100">
+              <div
+                data-submenu-for={idx}
+                onMouseEnter={clearSubmenuHoverTimer}
+                className="ml-3 pl-2 my-0.5 border-l-2 border-zinc-200 dark:border-white/10 space-y-0.5 animate-in fade-in slide-in-from-top-1 duration-100"
+              >
                 {item.submenu.map((sub, subIdx) => (
-                  <button
-                    key={subIdx}
-                    type="button"
-                    disabled={sub.disabled}
-                    onClick={() => {
-                      sub.action?.();
-                      onClose();
-                    }}
-                    className={`w-full flex items-center space-x-2 px-2 py-1.5 rounded-lg text-left transition-colors group ${
-                      sub.disabled
-                        ? 'opacity-40 cursor-not-allowed'
-                        : sub.danger
-                        ? 'text-rose-500 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-300'
-                        : 'hover:bg-zinc-100 dark:hover:bg-white/10 text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
-                    }`}
-                  >
-                    {sub.icon && (
-                      <span
-                        className={`w-3.5 h-3.5 flex items-center justify-center flex-shrink-0 transition-colors ${
-                          sub.danger
-                            ? 'text-rose-500 dark:text-rose-400 group-hover:text-rose-600 dark:group-hover:text-rose-300'
-                            : 'text-zinc-400 dark:text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200'
-                        }`}
-                      >
-                        {sub.icon}
-                      </span>
+                  <React.Fragment key={subIdx}>
+                    {sub.dividerBefore && (
+                      <div className="my-1 border-t border-zinc-200 dark:border-white/[0.08]" />
                     )}
-                    <span className="truncate flex-1 text-[11.5px]">{sub.label}</span>
-                  </button>
+                    <button
+                      type="button"
+                      data-submenu-item-idx={subIdx}
+                      disabled={sub.disabled}
+                      onMouseEnter={clearSubmenuHoverTimer}
+                      onClick={() => {
+                        sub.action?.();
+                        onClose();
+                      }}
+                      className={`w-full flex items-center space-x-2 px-2 py-1.5 rounded-lg text-left transition-colors group ${
+                        sub.disabled
+                          ? 'opacity-40 cursor-not-allowed'
+                          : sub.danger
+                          ? 'text-rose-500 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-300'
+                          : 'hover:bg-zinc-100 dark:hover:bg-white/10 text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {sub.icon && (
+                        <span
+                          className={`w-3.5 h-3.5 flex items-center justify-center flex-shrink-0 transition-colors ${
+                            sub.danger
+                              ? 'text-rose-500 dark:text-rose-400 group-hover:text-rose-600 dark:group-hover:text-rose-300'
+                              : 'text-zinc-400 dark:text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200'
+                          }`}
+                        >
+                          {sub.icon}
+                        </span>
+                      )}
+                      <span className="truncate flex-1 text-[11.5px]">{sub.label}</span>
+                    </button>
+                  </React.Fragment>
                 ))}
               </div>
             )}

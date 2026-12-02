@@ -1089,4 +1089,268 @@ describe('Sidepanel App Integration', () => {
     expect(createdTabs).toHaveLength(1);
     expect(container.querySelector(`[data-tab-id="${createdTabs[0].id}"]`)).not.toBeNull();
   });
+
+  it('clears multi-selection on Space switch so batch delete in another Space never deletes items from the previous Space', async () => {
+    const { fireEvent } = await import('@testing-library/react');
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      { id: 'h-1', title: 'Home Doc 1', url: 'https://home1.example.com' },
+                      { id: 'h-2', title: 'Home Doc 2', url: 'https://home2.example.com' }
+                    ]
+                  },
+                  {
+                    id: '20',
+                    title: 'Work',
+                    children: [
+                      { id: '21', title: 'Quick Access', children: [] },
+                      { id: 'w-1', title: 'Work Doc 1', url: 'https://work1.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({ hasDismissedLeftSideTip: true });
+    mockChrome.__setSyncStorage({});
+    mockChrome.__setSessionStorage({});
+
+    const { container } = render(<App />);
+
+    expect(await screen.findByText('Home Doc 1')).toBeInTheDocument();
+    const homeRow1 = container.querySelector('[data-bookmark-id="h-1"]') as HTMLElement;
+    const homeRow2 = container.querySelector('[data-bookmark-id="h-2"]') as HTMLElement;
+
+    // Select 2 items in Home
+    await act(async () => {
+      fireEvent.click(homeRow1, { metaKey: true });
+    });
+    await act(async () => {
+      fireEvent.click(homeRow2, { metaKey: true });
+    });
+    expect(homeRow1.className).toContain('border-cyan-500');
+    expect(homeRow2.className).toContain('border-cyan-500');
+
+    // Switch to Work space -> previous Home selection must be cleared
+    const workSpaceBtn = await screen.findByTitle(/^Work Space/i);
+    await act(async () => {
+      fireEvent.click(workSpaceBtn);
+    });
+
+    expect(await screen.findByText('Work Doc 1')).toBeInTheDocument();
+    const workRow1 = container.querySelector('[data-bookmark-id="w-1"]') as HTMLElement;
+    await act(async () => {
+      fireEvent.click(workRow1, { metaKey: true });
+    });
+    await act(async () => {
+      fireEvent.contextMenu(workRow1);
+    });
+
+    // Context menu must NOT show "Delete 3 Selected Tabs" (only single-item Delete Tab)
+    expect(screen.queryByText(/Delete 3 Selected Tabs/i)).not.toBeInTheDocument();
+    const deleteSingleBtn = await screen.findByText('Delete Tab');
+    await act(async () => {
+      fireEvent.click(deleteSingleBtn);
+    });
+
+    // Switch back to Home -> both Home docs remain intact!
+    const homeSpaceBtn = await screen.findByTitle(/^Home Space/i);
+    await act(async () => {
+      fireEvent.click(homeSpaceBtn);
+    });
+    expect(await screen.findByText('Home Doc 1')).toBeInTheDocument();
+    expect(screen.getByText('Home Doc 2')).toBeInTheDocument();
+  });
+
+  it('preserves multi-selection when pressing Escape to dismiss ContextMenu and clears selection on a second Escape', async () => {
+    const { fireEvent } = await import('@testing-library/react');
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      { id: 'b-1', title: 'Saved Alpha', url: 'https://alpha.example.com' },
+                      { id: 'b-2', title: 'Saved Beta', url: 'https://beta.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({ hasDismissedLeftSideTip: true });
+    mockChrome.__setSyncStorage({});
+    mockChrome.__setSessionStorage({});
+
+    const { container } = render(<App />);
+
+    expect(await screen.findByText('Saved Alpha')).toBeInTheDocument();
+    const row1 = container.querySelector('[data-bookmark-id="b-1"]') as HTMLElement;
+    const row2 = container.querySelector('[data-bookmark-id="b-2"]') as HTMLElement;
+
+    await act(async () => {
+      fireEvent.click(row1, { metaKey: true });
+    });
+    await act(async () => {
+      fireEvent.click(row2, { metaKey: true });
+    });
+    await act(async () => {
+      fireEvent.contextMenu(row2);
+    });
+
+    expect(await screen.findByText('Delete 2 Selected Tabs')).toBeInTheDocument();
+
+    // First Escape closes ContextMenu ONLY — multi-selection remains intact
+    await act(async () => {
+      fireEvent.keyDown(row2, { key: 'Escape' });
+    });
+    expect(screen.queryByText('Delete 2 Selected Tabs')).not.toBeInTheDocument();
+    expect(row1.className).toContain('border-cyan-500');
+    expect(row2.className).toContain('border-cyan-500');
+
+    // Second Escape (with no menu open) clears multi-selection
+    await act(async () => {
+      fireEvent.keyDown(window, { key: 'Escape' });
+    });
+    expect(row1.className).not.toContain('border-cyan-500');
+    expect(row2.className).not.toContain('border-cyan-500');
+  });
+
+  it('evicts prior bookmark binding when Pin Current Tab Here re-binds an already-bound tab, and avoids duplicate or no-op root space renames', async () => {
+    const { fireEvent } = await import('@testing-library/react');
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      { id: 'old-bm', title: 'Old Bound Bookmark', url: 'https://example.com/page' },
+                      { id: '13', title: 'Target Folder', children: [] }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setTabs([
+      {
+        id: 1,
+        index: 0,
+        windowId: 10,
+        active: true,
+        url: 'https://example.com/page',
+        title: 'Example Page',
+        status: 'complete'
+      } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setSessionStorage({
+      bindingsByBookmarkId: {
+        'old-bm': {
+          bookmarkId: 'old-bm',
+          tabId: 1,
+          windowId: 10,
+          originalUrl: 'https://example.com/page',
+          currentUrl: 'https://example.com/page',
+          currentTitle: 'Example Page',
+          isNavigatedAway: false
+        }
+      },
+      bookmarkIdByTabId: { 1: 'old-bm' }
+    });
+    mockChrome.__setLocalStorage({ hasDismissedLeftSideTip: true });
+    mockChrome.__setSyncStorage({});
+
+    const updateSpy = vi.spyOn(chrome.bookmarks, 'update');
+
+    render(<App />);
+
+    const folderRow = await screen.findByText('Target Folder');
+    await act(async () => {
+      fireEvent.contextMenu(folderRow);
+    });
+    const pinHereItem = await screen.findByText('Pin Current Tab Here');
+    await act(async () => {
+      fireEvent.click(pinHereItem);
+    });
+
+    // Session bindings must have exactly ONE bookmark bound to tabId 1 (old-bm evicted)
+    const session = mockChrome.__getSessionStorage();
+    const bindings = (session.bindingsByBookmarkId || {}) as Record<string, { tabId: number }>;
+    expect(bindings['old-bm']).toBeUndefined();
+    const boundEntriesForTab1 = Object.values(bindings).filter((b) => b.tabId === 1);
+    expect(boundEntriesForTab1).toHaveLength(1);
+
+    // Double-click Space header ("Home") and blur without changing title -> no-op (no bookmarks.update)
+    updateSpy.mockClear();
+    const spaceHeader = screen.getByTitle('Double-click to rename space');
+    await act(async () => {
+      fireEvent.doubleClick(spaceHeader);
+    });
+    const renameInput = screen.getByDisplayValue('Home');
+    await act(async () => {
+      fireEvent.blur(renameInput);
+    });
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    // Double-click again, type new name, submit form + blur -> calls bookmarks.update exactly once
+    await act(async () => {
+      fireEvent.doubleClick(screen.getByTitle('Double-click to rename space'));
+    });
+    const renameInput2 = screen.getByDisplayValue('Home');
+    await act(async () => {
+      fireEvent.change(renameInput2, { target: { value: 'Main Hub' } });
+      fireEvent.submit(renameInput2.closest('form')!);
+      fireEvent.blur(renameInput2);
+    });
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(updateSpy).toHaveBeenCalledWith('12', { title: 'Main Hub' });
+  });
 });
