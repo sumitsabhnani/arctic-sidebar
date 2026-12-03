@@ -14,10 +14,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-2.4.1-blue.svg" alt="Version 2.4.1" />
+  <img src="https://img.shields.io/badge/version-2.5.0-blue.svg" alt="Version 2.5.0" />
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License MIT" />
   <img src="https://img.shields.io/badge/manifest-v3-orange.svg" alt="Manifest V3" />
-  <img src="https://img.shields.io/badge/tests-499%20passed-brightgreen.svg" alt="Tests" />
+  <img src="https://img.shields.io/badge/tests-518%20passed-brightgreen.svg" alt="Tests" />
   <img src="https://img.shields.io/badge/privacy-100%25_local_%26_tracker--free-teal.svg" alt="Privacy" />
 </p>
 
@@ -76,10 +76,11 @@ Install Arctic directly from the official **Chrome Web Store**:
 * **Sleeping Indicator:** Clear visual badges indicate hibernated tabs; click any sleeping tab to wake it up instantly.
 
 ### 🎨 Beautiful Handcrafted Themes
-* **Light & Dark Mode:** Matches your operating system appearance or allows manual override.
-* **Multiple Color Accents:** Choose from *Glacier Blue*, *Midnight Amethyst*, *Forest Sage*, *Warm Terracotta*, and *Pure Monochrome*.
+* **Light, Soft Mid-Tone & Dark Modes:** Follow your OS appearance or switch between Light, Dark, and low-glare **Soft** mid-tone comfort modes.
+* **14 Curated Palettes:** Includes Comfort Mid-Tone palettes (*Nordic Dusk*, *Everforest Mist*, *Velvet Frappé*, *Warm Oatmeal*) alongside classic accents (*Crystal Aqua*, *Aqua Lagoon*, *Arctic Aurora*, *Coral Breeze*, *Glacier Blue*, *Midnight Amethyst*, *Forest Sage*, *Warm Terracotta*, *Slate Grey*, and *Pure Monochrome*).
 
 ### 🎯 Arc-Style Ergonomics & Hidden Gems
+* **Center-Screen URL Editor & Right-Click `Edit URL`:** Click the sidebar address bar or right-click any saved tab, Quick Access tile, or open/sleeping tab and choose **Edit URL** to inspect and edit the full URL (plus structured `?key=value` query parameters) in a sleek centered floating bar—without opening, waking, or copying the tab first.
 * **Favicon Click to Reset:** Deep in a website on a pinned tab? Clicking its favicon instantly resets the tab back to your original saved root URL (just like Arc!). Double-clicking reloads.
 * **Double-Click to Rename:** Clean up 100-character cluttered web titles. Double-click any tab, folder, or space title to give it a clean, custom name.
 * **Move Across Spaces:** Right-click any tab or folder and choose **Move to [Space]** to instantly send items between Work, Personal, and Project contexts.
@@ -124,7 +125,7 @@ cd arctic-sidebar
 # Install dependencies
 npm install
 
-# Run automated test suite (499 tests)
+# Run automated test suite (518 tests)
 npm test
 
 # Build for production
