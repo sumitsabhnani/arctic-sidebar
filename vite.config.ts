@@ -52,7 +52,8 @@ export default defineConfig({
         command: resolve(rootDir, 'command.html'),
         background: resolve(rootDir, 'src/background/index.ts'),
         edgeTrigger: resolve(rootDir, 'src/content/edgeTrigger.ts'),
-        highlightPill: resolve(rootDir, 'src/content/highlightPill.ts')
+        highlightPill: resolve(rootDir, 'src/content/highlightPill.ts'),
+        urlEditorOverlay: resolve(rootDir, 'src/content/urlEditorOverlay.ts')
       },
       output: {
         entryFileNames: (chunkInfo) => {
@@ -64,6 +65,9 @@ export default defineConfig({
           }
           if (chunkInfo.name === 'highlightPill') {
             return 'highlightPill.js';
+          }
+          if (chunkInfo.name === 'urlEditorOverlay') {
+            return 'urlEditorOverlay.js';
           }
           return 'assets/[name]-[hash].js';
         },

@@ -30,6 +30,7 @@ interface OpenTabsSectionProps {
   onDiscardTab?: (tabId: number) => void;
   onToggleMuteTab: (tab: chrome.tabs.Tab) => void;
   onRenameTab?: (tabId: number, title: string) => void;
+  onEditTabUrl?: (tab: chrome.tabs.Tab) => void;
   onOpenContextMenu: (e: React.MouseEvent, items: ContextMenuItem[]) => void;
   onMoveOpenTab?: (tabId: number, targetIndex: number) => void;
   onMoveOpenTabs?: (tabIds: number[], targetSlotIndex: number) => void;
@@ -75,6 +76,7 @@ export const OpenTabsSection: React.FC<OpenTabsSectionProps> = React.memo(({
   onDiscardTab,
   onToggleMuteTab,
   onRenameTab,
+  onEditTabUrl,
   onOpenContextMenu,
   onMoveOpenTab,
   onMoveOpenTabs,
@@ -674,6 +676,7 @@ export const OpenTabsSection: React.FC<OpenTabsSectionProps> = React.memo(({
                   onDiscardTab={onDiscardTab}
                   onToggleMute={onToggleMuteTab}
                   onRenameTab={onRenameTab}
+                  onEditUrl={onEditTabUrl}
                   onOpenContextMenu={onOpenContextMenu}
                   onMoveOpenTab={onMoveOpenTab}
                   onMoveOpenTabs={onMoveOpenTabs}
