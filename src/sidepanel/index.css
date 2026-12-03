@@ -1105,3 +1105,71 @@ html.dark .reload-dropdown-menu {
   box-shadow: 0 0 10px var(--theme-accent);
 }
 
+/* -------------------------------------------------------------
+   URL EDITOR MODAL & MULTI-LINE AUTO-GROWING URL FIELD
+   ------------------------------------------------------------- */
+dialog.arctic-url-dialog {
+  border: none;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  outline: none;
+  overflow: visible;
+}
+
+dialog.arctic-url-dialog:not([open]) {
+  display: none;
+}
+
+dialog.arctic-url-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.arctic-url-dialog::backdrop {
+  background-color: rgba(15, 23, 42, 0.2);
+  backdrop-filter: blur(2.5px);
+  -webkit-backdrop-filter: blur(2.5px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+html.dark dialog.arctic-url-dialog::backdrop {
+  background-color: rgba(9, 9, 11, 0.36);
+}
+
+textarea.arctic-url-textarea {
+  field-sizing: content;
+  width: 100%;
+  height: auto;
+  min-block-size: 1.55lh;
+  max-block-size: 7.5lh;
+  resize: none;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+
+textarea.arctic-url-textarea.is-mirrored::selection {
+  background: transparent;
+  color: transparent;
+}
+
+@keyframes arctic-proxy-caret-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+.arctic-proxy-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.15em;
+  vertical-align: text-bottom;
+  background-color: var(--theme-accent);
+  margin-right: -2px;
+  animation: arctic-proxy-caret-blink 1s steps(1) infinite;
+}
+
+

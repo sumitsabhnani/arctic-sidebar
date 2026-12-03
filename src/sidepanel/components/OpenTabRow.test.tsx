@@ -425,4 +425,36 @@ describe('OpenTabRow Component', () => {
     // Unmounting before 1500ms cleans up timer cleanly
     unmount();
   });
+
+  it('includes Edit URL in right-click menu for open and sleeping tabs without waking them', () => {
+    const onOpenContextMenu = vi.fn();
+    const onEditUrl = vi.fn();
+    const sleepingTab = {
+      id: 77,
+      index: 1,
+      windowId: 10,
+      url: '',
+      pendingUrl: 'https://staging.example.com/dashboard?team=core',
+      title: 'Staging Dashboard',
+      discarded: true
+    } as chrome.tabs.Tab;
+
+    render(
+      <OpenTabRow
+        {...createBaseProps({
+          tab: sleepingTab,
+          onOpenContextMenu,
+          onEditUrl
+        })}
+      />
+    );
+
+    fireEvent.contextMenu(screen.getByText('Staging Dashboard').closest('[role="button"]')!);
+    const menuItems = onOpenContextMenu.mock.calls[0][1];
+    const editUrlItem = menuItems.find((item: { label: string }) => item.label === 'Edit URL');
+    expect(editUrlItem).toBeDefined();
+    expect(editUrlItem.disabled).toBe(false);
+    editUrlItem.action();
+    expect(onEditUrl).toHaveBeenCalledWith(sleepingTab);
+  });
 });

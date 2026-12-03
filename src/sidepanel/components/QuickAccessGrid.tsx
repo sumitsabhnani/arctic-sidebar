@@ -13,6 +13,7 @@ import {
   X,
   RefreshCw,
   Edit2,
+  PenLine,
   Volume2,
   VolumeX
 } from 'lucide-react';
@@ -46,6 +47,7 @@ interface QuickAccessGridProps {
   onMoveToWorkspace?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onMoveToSpace?: (nodeId: string, targetSpaceFolderId: string) => void;
   onReplaceUrl?: (bookmarkId: string) => void;
+  onEditUrl?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onRenameBookmark?: (id: string, title: string) => void;
   onRemoveBookmark?: (id: string) => void;
   onReorderQuickAccess?: (draggedId: string, targetIndex: number) => void;
@@ -100,6 +102,7 @@ export const QuickAccessGrid: React.FC<QuickAccessGridProps> = React.memo(({
   onMoveToWorkspace,
   onMoveToSpace,
   onReplaceUrl,
+  onEditUrl,
   onRenameBookmark,
   onRemoveBookmark,
   onReorderQuickAccess,
@@ -155,6 +158,7 @@ export const QuickAccessGrid: React.FC<QuickAccessGridProps> = React.memo(({
             onMoveToWorkspace={onMoveToWorkspace}
             onMoveToSpace={onMoveToSpace}
             onReplaceUrl={onReplaceUrl}
+            onEditUrl={onEditUrl}
             onRenameBookmark={onRenameBookmark}
             onRemoveBookmark={onRemoveBookmark}
             onReorderQuickAccess={onReorderQuickAccess}
@@ -186,6 +190,7 @@ interface QuickAccessTileProps {
   onMoveToWorkspace?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onMoveToSpace?: (nodeId: string, targetSpaceFolderId: string) => void;
   onReplaceUrl?: (bookmarkId: string) => void;
+  onEditUrl?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onRenameBookmark?: (id: string, title: string) => void;
   onRemoveBookmark?: (id: string) => void;
   onReorderQuickAccess?: (draggedId: string, targetIndex: number) => void;
@@ -215,6 +220,7 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
   onMoveToWorkspace,
   onMoveToSpace,
   onReplaceUrl,
+  onEditUrl,
   onRenameBookmark,
   onRemoveBookmark,
   onReorderQuickAccess,
@@ -364,6 +370,15 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
                   onRenameBookmark(bookmark.id, newTitle.trim());
                 }
               }
+            }
+          ]
+        : []),
+      ...(onEditUrl && bookmark.url
+        ? [
+            {
+              label: 'Edit URL',
+              icon: <PenLine className="w-3.5 h-3.5" />,
+              action: () => onEditUrl(bookmark)
             }
           ]
         : []),

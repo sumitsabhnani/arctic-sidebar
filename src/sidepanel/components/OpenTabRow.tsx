@@ -12,6 +12,7 @@ import {
   CopyPlus,
   Moon,
   Edit2,
+  PenLine,
   ArrowRightLeft,
   Folder,
   Bell,
@@ -19,6 +20,7 @@ import {
 } from 'lucide-react';
 import type { SpaceItem, TabReminder, TabWithFaviconMeta } from '../../types';
 import { useResolvedFavicon } from '../utils/faviconCache';
+import { getEffectiveTabUrl } from '../utils/url';
 import { markKeyboardRowActivation } from '../utils/tabPageFocus';
 import {
   attachMultiDragPreview,
@@ -101,6 +103,7 @@ interface OpenTabRowProps {
   onDiscardTab?: (tabId: number) => void;
   onToggleMute: (tab: chrome.tabs.Tab) => void;
   onRenameTab?: (tabId: number, title: string) => void;
+  onEditUrl?: (tab: chrome.tabs.Tab) => void;
   onOpenContextMenu: (e: React.MouseEvent, items: ContextMenuItem[]) => void;
   onMoveOpenTab?: (tabId: number, targetIndex: number) => void;
   onMoveOpenTabs?: (tabIds: number[], targetSlotIndex: number) => void;
@@ -142,6 +145,7 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
   onDiscardTab,
   onToggleMute,
   onRenameTab,
+  onEditUrl,
   onOpenContextMenu,
   onMoveOpenTab,
   onMoveOpenTabs,
@@ -207,10 +211,11 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
   }
 
   const tabId = tab.id;
-  const isNewTab = isNewTabUrl(tab.url);
-  const titleText = tab.title || (isNewTab ? 'New Tab' : tab.url || 'Untitled Tab');
+  const effectiveTabUrl = getEffectiveTabUrl(tab) || tab.url || '';
+  const isNewTab = isNewTabUrl(effectiveTabUrl);
+  const titleText = tab.title || (isNewTab ? 'New Tab' : effectiveTabUrl || 'Untitled Tab');
   const { faviconSrc, handleFaviconError, handleFaviconLoad } = useResolvedFavicon({
-    pageUrl: tab.url,
+    pageUrl: effectiveTabUrl,
     tab: tab as TabWithFaviconMeta,
     size: 32
   });
@@ -401,9 +406,9 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
         label: 'Copy Link',
         icon: <Link2 className="w-3.5 h-3.5" />,
         action: () => {
-          if (tab.url) copyUrlToClipboard(tab.url);
+          if (effectiveTabUrl) copyUrlToClipboard(effectiveTabUrl);
         },
-        disabled: !tab.url || isNewTab,
+        disabled: !effectiveTabUrl || isNewTab,
         dividerBefore: true
       },
       {
@@ -427,6 +432,16 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
               label: 'Rename Tab',
               icon: <Edit2 className="w-3.5 h-3.5" />,
               action: () => triggerStartRename()
+            }
+          ]
+        : []),
+      ...(onEditUrl
+        ? [
+            {
+              label: 'Edit URL',
+              icon: <PenLine className="w-3.5 h-3.5" />,
+              action: () => onEditUrl(tab),
+              disabled: !effectiveTabUrl || isNewTab
             }
           ]
         : []),

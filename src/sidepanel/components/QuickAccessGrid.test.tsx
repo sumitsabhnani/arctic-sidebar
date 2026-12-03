@@ -532,4 +532,26 @@ describe('QuickAccessGrid component', () => {
     openNewTabItem.action();
     expect(onOpenInNewTab).toHaveBeenCalledWith('https://github.com');
   });
+
+  it('includes Edit URL in Quick Access tile right-click menu and calls onEditUrl', () => {
+    const onOpenContextMenu = vi.fn();
+    const onEditUrl = vi.fn();
+
+    render(
+      <QuickAccessGrid
+        {...defaultProps}
+        onOpenContextMenu={onOpenContextMenu}
+        onEditUrl={onEditUrl}
+      />
+    );
+
+    fireEvent.contextMenu(screen.getByTitle(/GitHub/i));
+    const menuItems = onOpenContextMenu.mock.calls[0][1];
+    const editUrlItem = menuItems.find((item: { label: string }) => item.label === 'Edit URL');
+    expect(editUrlItem).toBeDefined();
+    editUrlItem.action();
+    expect(onEditUrl).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'qa-1', url: 'https://github.com' })
+    );
+  });
 });

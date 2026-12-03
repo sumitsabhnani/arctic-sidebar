@@ -429,4 +429,43 @@ describe('BookmarkRow component', () => {
     openNewTabItem.action();
     expect(onOpenInNewTab).toHaveBeenCalledWith('https://docs.google.com');
   });
+
+  it('exposes Edit URL in right-click menu for normal bookmarks and omits it for scratchpad bookmarks', () => {
+    const onOpenContextMenu = vi.fn();
+    const onEditUrl = vi.fn();
+
+    const { rerender } = render(
+      <BookmarkRow
+        {...defaultProps}
+        onOpenContextMenu={onOpenContextMenu}
+        onEditUrl={onEditUrl}
+      />
+    );
+
+    const row = screen.getByText('Google Docs').closest('[role="button"]')!;
+    fireEvent.contextMenu(row);
+    const items = onOpenContextMenu.mock.calls[0][1];
+    const editUrlItem = items.find((item: { label: string }) => item.label === 'Edit URL');
+    expect(editUrlItem).toBeDefined();
+    editUrlItem.action();
+    expect(onEditUrl).toHaveBeenCalledWith(defaultProps.bookmark);
+
+    // Scratchpad bookmark should omit Edit URL
+    onOpenContextMenu.mockClear();
+    rerender(
+      <BookmarkRow
+        {...defaultProps}
+        bookmark={{
+          id: 'bm-note',
+          title: 'Scratchpad Backup',
+          url: 'https://arctic.local/scratchpad#hello'
+        }}
+        onOpenContextMenu={onOpenContextMenu}
+        onEditUrl={onEditUrl}
+      />
+    );
+    fireEvent.contextMenu(screen.getByText('Scratchpad Backup').closest('[role="button"]')!);
+    const scratchItems = onOpenContextMenu.mock.calls[0][1];
+    expect(scratchItems.some((item: { label: string }) => item.label === 'Edit URL')).toBe(false);
+  });
 });
