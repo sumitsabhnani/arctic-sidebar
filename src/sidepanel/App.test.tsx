@@ -1353,4 +1353,130 @@ describe('Sidepanel App Integration', () => {
     expect(updateSpy).toHaveBeenCalledTimes(1);
     expect(updateSpy).toHaveBeenCalledWith('12', { title: 'Main Hub' });
   });
+
+  it('supports Edit URL on bookmarks/tabs (Save without opening vs Save & Open) and dispatches to center-screen overlay when host permission is granted', async () => {
+    const { fireEvent } = await import('@testing-library/react');
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      {
+                        id: '11',
+                        title: 'Quick Access',
+                        children: []
+                      },
+                      {
+                        id: 'bm-api',
+                        title: 'API Docs',
+                        url: 'https://api.example.com/v1/docs?env=dev'
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setTabs([
+      {
+        id: 1,
+        index: 0,
+        windowId: 10,
+        active: true,
+        url: 'chrome://extensions',
+        title: 'Extensions',
+        status: 'complete'
+      } as chrome.tabs.Tab
+    ]);
+
+    const createTabSpy = vi.spyOn(chrome.tabs, 'create');
+    const updateBmSpy = vi.spyOn(chrome.bookmarks, 'update');
+
+    render(<App />);
+    const bmRow = (await screen.findByText('API Docs')).closest('[role="button"]')!;
+    createTabSpy.mockClear();
+    updateBmSpy.mockClear();
+
+    // 1. On chrome://extensions active tab, right-click -> Edit URL falls back to Sidebar URL Editor Modal
+    await act(async () => {
+      fireEvent.contextMenu(bmRow);
+    });
+    const editUrlMenuBtn = await screen.findByText('Edit URL');
+    await act(async () => {
+      fireEvent.click(editUrlMenuBtn);
+    });
+
+    const dialog = await screen.findByTestId('arctic-url-editor-dialog');
+    expect(dialog).toHaveAttribute('open');
+    const urlField = screen.getByLabelText('URL') as HTMLTextAreaElement;
+    expect(urlField.value).toBe('https://api.example.com/v1/docs?env=dev');
+
+    // Click "Save" -> updates saved bookmark URL ONLY without opening a tab
+    await act(async () => {
+      fireEvent.change(urlField, {
+        target: { value: 'https://api.example.com/v2/docs?env=prod' }
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    });
+
+    expect(updateBmSpy).toHaveBeenCalledWith('bm-api', {
+      url: 'https://api.example.com/v2/docs?env=prod'
+    });
+    expect(createTabSpy).not.toHaveBeenCalled();
+
+    // 2. Reopen Edit URL and click "Save & Open" -> updates bookmark URL AND opens & binds a tab
+    const updatedBmRow = (await screen.findByText('API Docs')).closest('[role="button"]')!;
+    await act(async () => {
+      fireEvent.contextMenu(updatedBmRow);
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByText('Edit URL'));
+    });
+    const urlField2 = screen.getByLabelText('URL') as HTMLTextAreaElement;
+    await act(async () => {
+      fireEvent.change(urlField2, {
+        target: { value: 'https://api.example.com/v3/docs' }
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Save & Open' }));
+    });
+    expect(updateBmSpy).toHaveBeenCalledWith('bm-api', {
+      url: 'https://api.example.com/v3/docs'
+    });
+    expect(createTabSpy).toHaveBeenCalledWith({
+      url: 'https://api.example.com/v3/docs',
+      active: true
+    });
+
+    // 3. When active tab is https:// and host permissions are granted, clicking Header URL bar injects urlEditorOverlay.js and activates the focus proxy
+    vi.spyOn(chrome.permissions, 'contains').mockResolvedValue(true as never);
+    const execSpy = vi.spyOn(chrome.scripting, 'executeScript').mockResolvedValue([] as never);
+    vi.spyOn(chrome.tabs, 'sendMessage').mockResolvedValue({
+      ok: true,
+      tabHasFocus: false
+    } as never);
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('api.example.com/v3/docs'));
+    });
+
+    expect(execSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ files: ['urlEditorOverlay.js'] })
+    );
+    expect(await screen.findByTestId('url-editor-focus-proxy')).toBeInTheDocument();
+  });
 });

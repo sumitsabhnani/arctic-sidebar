@@ -13,6 +13,7 @@ import {
   Moon,
   RefreshCw,
   Edit2,
+  PenLine,
   Volume2,
   VolumeX,
   ArrowRightLeft,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { TabBinding, SpaceItem, TabReminder, TabWithFaviconMeta } from '../../types';
 import { useResolvedFavicon } from '../utils/faviconCache';
+import { isScratchpadUrl } from '../utils/url';
 import { markKeyboardRowActivation } from '../utils/tabPageFocus';
 import { parseHighlightBookmarkDisplay, stripTextFragmentFromUrl } from '../utils/highlight';
 import {
@@ -73,6 +75,7 @@ interface BookmarkRowProps {
   onMoveToSpace?: (nodeId: string, targetSpaceFolderId: string) => void;
   onRenameBookmark?: (id: string, title: string) => void;
   onReplaceUrl?: (bookmarkId: string) => void;
+  onEditUrl?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onOpenContextMenu?: (e: React.MouseEvent, items: ContextMenuItem[]) => void;
   onDeleteBookmark?: (id: string) => void;
   onUnpinBookmark?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
@@ -121,6 +124,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
   onMoveToSpace,
   onRenameBookmark,
   onReplaceUrl,
+  onEditUrl,
   onOpenContextMenu,
   onDeleteBookmark,
   onUnpinBookmark,
@@ -325,6 +329,15 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
                   setLocalIsEditing(true);
                 }
               }
+            }
+          ]
+        : []),
+      ...(onEditUrl && bookmark.url && !isScratchpadUrl(bookmark.url)
+        ? [
+            {
+              label: 'Edit URL',
+              icon: <PenLine className="w-3.5 h-3.5" />,
+              action: () => onEditUrl(bookmark)
             }
           ]
         : []),

@@ -67,6 +67,7 @@ interface FolderNodeProps {
   onToggleMuteTab?: (tabOrId: chrome.tabs.Tab | number) => void;
   onMoveToSpace?: (nodeId: string, targetSpaceFolderId: string) => void;
   onReplaceUrl?: (bookmarkId: string) => void;
+  onEditUrl?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onCreateFolder: (parentId: string, title: string) => void;
   onBookmarkCurrentPage?: (parentId: string) => void;
   onRenameFolder?: (id: string, title: string) => void;
@@ -116,6 +117,7 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
   onToggleMuteTab,
   onMoveToSpace,
   onReplaceUrl,
+  onEditUrl,
   onCreateFolder,
   onBookmarkCurrentPage,
   onRenameFolder,
@@ -703,6 +705,7 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
                     onToggleMuteTab={onToggleMuteTab}
                     onMoveToSpace={onMoveToSpace}
                     onReplaceUrl={onReplaceUrl}
+                    onEditUrl={onEditUrl}
                     discardedTabsByTabId={discardedTabsByTabId}
                     onToggleCollapse={onToggleCollapse}
                     onBookmarkCurrentPage={onBookmarkCurrentPage}
@@ -762,6 +765,7 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
                   onToggleMuteTab={onToggleMuteTab}
                   onMoveToSpace={onMoveToSpace}
                   onReplaceUrl={onReplaceUrl}
+                  onEditUrl={onEditUrl}
                   onRenameBookmark={onRenameBookmark}
                   onOpenContextMenu={onOpenContextMenu}
                   onDeleteBookmark={onDeleteBookmark}

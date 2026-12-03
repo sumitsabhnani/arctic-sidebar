@@ -18,6 +18,7 @@ interface HeaderProps {
   isActiveTabLoading?: boolean;
   onReloadActiveTab: (bypassCache?: boolean) => void;
   onNavigateActiveTab?: (input: string) => void;
+  onOpenUrlEditor?: () => void;
   onGoBackActiveTab?: () => void;
   onCopyActiveTabUrl?: (fallbackUrl: string) => Promise<{ copiedHighlight?: boolean } | void>;
   onHideSidebar?: () => void;
@@ -68,6 +69,7 @@ export const Header: React.FC<HeaderProps> = ({
   isActiveTabLoading = false,
   onReloadActiveTab,
   onNavigateActiveTab,
+  onOpenUrlEditor,
   onGoBackActiveTab,
   onCopyActiveTabUrl,
   onHideSidebar,
@@ -307,6 +309,10 @@ export const Header: React.FC<HeaderProps> = ({
               type="button"
               title={activeTabUrl ? `${activeTabUrl}\n(Click to edit URL)` : 'Click to enter URL or search'}
               onClick={() => {
+                if (onOpenUrlEditor) {
+                  onOpenUrlEditor();
+                  return;
+                }
                 setUrlInput(canCopyUrl ? activeTabUrl : '');
                 setIsEditingUrl(true);
               }}

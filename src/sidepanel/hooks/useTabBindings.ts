@@ -2041,6 +2041,69 @@ export function useTabBindings(activeSpaceId: string = 'home') {
     [activeTabId, checkAndNotifyFileAccessNeeded, refreshWindowTabs, reloadTab]
   );
 
+  const navigateTabById = useCallback(
+    async (tabId: number, rawInput: string, makeActive = true) => {
+      const trimmed = rawInput.trim();
+      if (!trimmed || typeof tabId !== 'number') return;
+
+      const resolvedUrl = normalizeNavigationInput(trimmed);
+      if (resolvedUrl) {
+        const isLocalFile = isFileUrl(resolvedUrl);
+        const targetTab = windowTabsRef.current.find((t) => t.id === tabId);
+        const currentUrl = getEffectiveTabUrl(targetTab) || targetTab?.url || '';
+        const isSameExactUrl = Boolean(currentUrl) && currentUrl === resolvedUrl;
+
+        if (isSameExactUrl) {
+          if (makeActive) {
+            await Promise.resolve(chrome.tabs.update(tabId, { active: true })).catch(() => {});
+          }
+          await reloadTab(tabId, isLocalFile);
+          return;
+        }
+
+        try {
+          await chrome.tabs.update(tabId, {
+            url: resolvedUrl,
+            ...(makeActive ? { active: true } : {})
+          });
+          if (hasTextFragment(resolvedUrl)) {
+            void scrollToHighlightInTab(tabId, resolvedUrl);
+          }
+        } catch (err) {
+          const notified = isLocalFile ? await checkAndNotifyFileAccessNeeded(err) : false;
+          if (!notified && !isExpectedTabNavigationError(err)) {
+            console.warn('[Arctic] Could not navigate tab:', err);
+          }
+        }
+      } else if (typeof chrome !== 'undefined' && typeof chrome.search?.query === 'function') {
+        try {
+          await chrome.search.query({ text: trimmed, tabId });
+          if (makeActive) {
+            await Promise.resolve(chrome.tabs.update(tabId, { active: true })).catch(() => {});
+          }
+        } catch {
+          const fallbackSearchUrl = `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
+          await Promise.resolve(
+            chrome.tabs.update(tabId, {
+              url: fallbackSearchUrl,
+              ...(makeActive ? { active: true } : {})
+            })
+          ).catch(() => {});
+        }
+      } else {
+        const fallbackSearchUrl = `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
+        await Promise.resolve(
+          chrome.tabs.update(tabId, {
+            url: fallbackSearchUrl,
+            ...(makeActive ? { active: true } : {})
+          })
+        ).catch(() => {});
+      }
+      await refreshWindowTabs();
+    },
+    [checkAndNotifyFileAccessNeeded, refreshWindowTabs, reloadTab]
+  );
+
   /**
    * Navigate active tab backward in history
    */
@@ -2659,19 +2722,23 @@ export function useTabBindings(activeSpaceId: string = 'home') {
   }, []);
 
   /**
-   * Update the original URL for a bookmark's binding and clear isNavigatedAway
+   * Update the original URL for a bookmark's binding.
+   * When `syncCurrentUrl` is true (default), also sets `currentUrl = newUrl` and clears `isNavigatedAway`.
+   * When `syncCurrentUrl` is false (e.g. editing saved URL without navigating), preserves `currentUrl`
+   * and recalculates `isNavigatedAway`.
    */
   const updateBookmarkBindingUrl = useCallback(
-    async (bookmarkId: string, newUrl: string) => {
+    async (bookmarkId: string, newUrl: string, syncCurrentUrl = true) => {
       setBindingsByBookmarkId((prev) => {
         const existing = prev[bookmarkId];
         if (!existing) return prev;
 
+        const nextCurrentUrl = syncCurrentUrl ? newUrl : existing.currentUrl;
         const updated: TabBinding = {
           ...existing,
           originalUrl: newUrl,
-          currentUrl: newUrl,
-          isNavigatedAway: false
+          currentUrl: nextCurrentUrl,
+          isNavigatedAway: syncCurrentUrl ? false : isUrlNavigatedAway(nextCurrentUrl, newUrl)
         };
 
         const next = { ...prev, [bookmarkId]: updated };
@@ -2716,6 +2783,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
     activeTabUrl,
     activeTabTitle,
     navigateActiveTab,
+    navigateTabById,
     goBackActiveTab,
     discardTab,
     discardAllBackgroundTabs,

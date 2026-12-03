@@ -10,7 +10,9 @@ import { OpenTabsSection } from './components/OpenTabsSection';
 import { SpacesSwitcher } from './components/SpacesSwitcher';
 import { ScratchpadPanel } from './components/ScratchpadDrawer';
 import { ReminderPopover } from './components/ReminderPopover';
+import { UrlEditorModal } from './components/UrlEditorModal';
 import { useReminders } from './hooks/useReminders';
+import { useUrlEditorBridge } from './hooks/useUrlEditorBridge';
 import { ContextMenu, type ContextMenuItem } from './components/ContextMenu';
 import type {
   TabBinding,
@@ -29,7 +31,11 @@ import {
   readThemeBootstrap,
   resolveEffectiveTheme
 } from './utils/theme';
-import { isScratchpadUrl } from './utils/url';
+import {
+  getEffectiveTabUrl,
+  isScratchpadUrl,
+  normalizeNavigationInput
+} from './utils/url';
 import { captureVerifiedTabFavicon, hydrateFaviconCache } from './utils/faviconCache';
 import { scrollElementIntoContainerView } from './utils/scrollIntoView';
 import {
@@ -41,7 +47,9 @@ import {
 import {
   HIGHLIGHTS_STORAGE_KEY,
   getActiveTabHighlightSelection,
-  removeStoredHighlights
+  hasTextFragment,
+  removeStoredHighlights,
+  scrollToHighlightInTab
 } from './utils/highlight';
 import { upsertPersistedBindings } from './utils/reconcileBindings';
 import { useFlipAnimation } from './hooks/useFlipAnimation';
@@ -142,7 +150,9 @@ export const App: React.FC = () => {
     reloadActiveTab,
     isActiveTabLoading,
     activeTabUrl,
+    activeTabTitle,
     navigateActiveTab,
+    navigateTabById,
     goBackActiveTab,
     discardTab,
     discardAllBackgroundTabs,
@@ -192,6 +202,16 @@ export const App: React.FC = () => {
   // Theme State (seeded synchronously from bootstrap cache to prevent light-mode flash)
   const [theme, setTheme] = useState<ThemeMode>(() => readThemeBootstrap().theme);
   const [colorTheme, setColorTheme] = useState<ColorThemeId>(() => readThemeBootstrap().colorTheme);
+  const {
+    isUrlEditorOpen,
+    sidebarRequest: sidebarUrlEditorRequest,
+    canPromoteToCenterScreen,
+    openUrlEditor,
+    promoteSidebarToCenterScreen,
+    handleSidebarSubmit: handleSidebarUrlEditorSubmit,
+    handleSidebarCancel: handleSidebarUrlEditorCancel,
+    renderFocusProxy
+  } = useUrlEditorBridge({ theme, colorTheme });
   const [quickAccessDensity, setQuickAccessDensity] = useState<'relaxed' | 'compact'>('relaxed');
   const [tabsDensity, setTabsDensity] = useState<'relaxed' | 'compact'>('compact');
   const [showMemorySaverBar, setShowMemorySaverBar] = useState<boolean>(false);
@@ -991,6 +1011,12 @@ export const App: React.FC = () => {
   bookmarkIdByTabIdRef.current = bookmarkIdByTabId;
   const tabsByTabIdRef = React.useRef<Record<number, chrome.tabs.Tab>>(tabsByTabId);
   tabsByTabIdRef.current = tabsByTabId;
+  const activeTabIdRef = React.useRef<number | null>(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const activeTabUrlRef = React.useRef<string>(activeTabUrl);
+  activeTabUrlRef.current = activeTabUrl;
+  const activeTabTitleRef = React.useRef<string>(activeTabTitle);
+  activeTabTitleRef.current = activeTabTitle;
   const unpinnedTabsRef = React.useRef<chrome.tabs.Tab[]>(unpinnedTabs);
   unpinnedTabsRef.current = unpinnedTabs;
   const bookmarkTreesSnapshotRef = React.useRef<chrome.bookmarks.BookmarkTreeNode[]>([]);
@@ -1428,6 +1454,7 @@ export const App: React.FC = () => {
       if (
         isSettingsOpen ||
         isScratchpadOpen ||
+        isUrlEditorOpen ||
         Boolean(contextMenu) ||
         Boolean(activeReminderTarget) ||
         showEdgeTriggerPrompt ||
@@ -1721,6 +1748,170 @@ export const App: React.FC = () => {
       }
     },
     [updateBookmarkUrl, updateBookmarkBindingUrl]
+  );
+
+  const openInputInNewTab = useCallback(
+    async (rawInput: string) => {
+      const trimmed = rawInput.trim();
+      if (!trimmed) return;
+      ensureTodayTabsExpanded();
+      const normalized = normalizeNavigationInput(trimmed);
+      if (normalized) {
+        await createNewTab(normalized, activeSpaceId);
+        return;
+      }
+      if (typeof chrome !== 'undefined' && typeof chrome.search?.query === 'function') {
+        try {
+          await chrome.search.query({ text: trimmed, disposition: 'NEW_TAB' });
+          return;
+        } catch {
+          // fall back to Google search URL
+        }
+      }
+      await createNewTab(
+        `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`,
+        activeSpaceId
+      );
+    },
+    [activeSpaceId, createNewTab, ensureTodayTabsExpanded]
+  );
+
+  const handleOpenHeaderUrlEditor = useCallback(() => {
+    const rawActiveUrl = activeTabUrlRef.current || '';
+    const isBlankOrInternalNewTab =
+      !rawActiveUrl ||
+      rawActiveUrl === 'about:blank' ||
+      rawActiveUrl.startsWith('chrome://newtab') ||
+      rawActiveUrl.includes('/newtab.html') ||
+      rawActiveUrl.includes('/command.html');
+
+    void openUrlEditor({
+      mode: 'addressBar',
+      badgeLabel: 'Address Bar',
+      title:
+        !isBlankOrInternalNewTab && activeTabTitleRef.current
+          ? activeTabTitleRef.current
+          : 'Navigate or Search',
+      initialUrl: isBlankOrInternalNewTab ? '' : rawActiveUrl,
+      placeholder: 'Search or enter URL...',
+      allowSearchQuery: true,
+      primaryActionLabel: 'Go',
+      secondaryActionLabel: 'Open in New Tab',
+      selectAllOnOpen: true,
+      onSubmit: async (action, resolvedValue) => {
+        if (action === 'secondary') {
+          await openInputInNewTab(resolvedValue);
+        } else {
+          await navigateActiveTab(resolvedValue);
+        }
+      }
+    });
+  }, [navigateActiveTab, openInputInNewTab, openUrlEditor]);
+
+  const handleEditBookmarkUrl = useCallback(
+    (bookmark: chrome.bookmarks.BookmarkTreeNode) => {
+      if (!bookmark.url) return;
+      const existingBinding = bindingsByBookmarkIdRef.current[bookmark.id];
+      const liveTabUrl =
+        existingBinding?.isNavigatedAway && existingBinding.currentUrl
+          ? existingBinding.currentUrl
+          : undefined;
+
+      void openUrlEditor({
+        mode: 'bookmark',
+        badgeLabel: 'Saved URL',
+        title: bookmark.title || 'Saved Tab',
+        initialUrl: bookmark.url,
+        placeholder: 'https://example.com',
+        allowSearchQuery: false,
+        primaryActionLabel: 'Save',
+        secondaryActionLabel: existingBinding ? 'Save & Navigate' : 'Save & Open',
+        liveTabUrl,
+        selectAllOnOpen: false,
+        onSubmit: async (action, resolvedUrl) => {
+          await updateBookmarkUrl(bookmark.id, resolvedUrl);
+          if (!hasTextFragment(resolvedUrl)) {
+            void removeStoredHighlights([bookmark.id]);
+          }
+
+          if (action === 'primary') {
+            await updateBookmarkBindingUrl(bookmark.id, resolvedUrl, false);
+            return;
+          }
+
+          const latestBinding = bindingsByBookmarkIdRef.current[bookmark.id];
+          if (latestBinding && typeof latestBinding.tabId === 'number') {
+            await updateBookmarkBindingUrl(bookmark.id, resolvedUrl, true);
+            try {
+              await chrome.tabs.update(latestBinding.tabId, {
+                url: resolvedUrl,
+                active: true
+              });
+              if (hasTextFragment(resolvedUrl)) {
+                void scrollToHighlightInTab(latestBinding.tabId, resolvedUrl);
+              }
+            } catch (err) {
+              console.warn('[Arctic] Could not navigate bound tab after URL edit:', err);
+            }
+          } else {
+            try {
+              const newTab = await chrome.tabs.create({ url: resolvedUrl, active: true });
+              if (typeof newTab?.id === 'number') {
+                const newBinding: TabBinding = {
+                  bookmarkId: bookmark.id,
+                  tabId: newTab.id,
+                  windowId: newTab.windowId,
+                  originalUrl: resolvedUrl,
+                  currentUrl: resolvedUrl,
+                  currentTitle: bookmark.title || resolvedUrl,
+                  isNavigatedAway: false
+                };
+                await commitImmediateTabBinding(newBinding);
+                if (hasTextFragment(resolvedUrl)) {
+                  void scrollToHighlightInTab(newTab.id, resolvedUrl);
+                }
+              }
+            } catch (err) {
+              console.warn('[Arctic] Could not open saved tab after URL edit:', err);
+            }
+          }
+        }
+      });
+    },
+    [commitImmediateTabBinding, openUrlEditor, updateBookmarkBindingUrl, updateBookmarkUrl]
+  );
+
+  const handleEditOpenTabUrl = useCallback(
+    (tab: chrome.tabs.Tab) => {
+      if (typeof tab.id !== 'number') return;
+      const tabId = tab.id;
+      const initialUrl = getEffectiveTabUrl(tab) || tab.url || '';
+      const isTabActive = tabId === activeTabIdRef.current;
+
+      void openUrlEditor({
+        mode: 'openTab',
+        badgeLabel: 'Tab URL',
+        title: tab.title || 'Open Tab',
+        initialUrl,
+        placeholder: 'https://example.com',
+        allowSearchQuery: true,
+        primaryActionLabel: isTabActive ? 'Go' : 'Update URL',
+        secondaryActionLabel: isTabActive ? 'Open in New Tab' : 'Update & Switch',
+        selectAllOnOpen: false,
+        onSubmit: async (action, resolvedValue) => {
+          if (action === 'secondary') {
+            if (isTabActive) {
+              await openInputInNewTab(resolvedValue);
+            } else {
+              await navigateTabById(tabId, resolvedValue, true);
+            }
+          } else {
+            await navigateTabById(tabId, resolvedValue, isTabActive);
+          }
+        }
+      });
+    },
+    [navigateTabById, openInputInNewTab, openUrlEditor]
   );
 
   const handleCloseScratchpadDrawer = useCallback(() => {
@@ -2418,6 +2609,7 @@ export const App: React.FC = () => {
         isActiveTabLoading={isActiveTabLoading}
         onReloadActiveTab={reloadActiveTab}
         onNavigateActiveTab={navigateActiveTab}
+        onOpenUrlEditor={handleOpenHeaderUrlEditor}
         onGoBackActiveTab={goBackActiveTab}
         onCopyActiveTabUrl={handleCopyActiveTabUrl}
         onHideSidebar={handleHideSidebarClick}
@@ -2618,6 +2810,7 @@ export const App: React.FC = () => {
             onMoveToWorkspace={handleMoveBookmarkToWorkspace}
             onMoveToSpace={moveNodeToSpace}
             onReplaceUrl={handleReplaceBookmarkUrl}
+            onEditUrl={handleEditBookmarkUrl}
             onRenameBookmark={renameBookmarkOrFolder}
             onRemoveBookmark={handleDeleteBookmark}
             onReorderQuickAccess={handleReorderQuickAccess}
@@ -2903,6 +3096,7 @@ export const App: React.FC = () => {
                       onToggleMuteTab={toggleMuteTab}
                       onMoveToSpace={moveNodeToSpace}
                       onReplaceUrl={handleReplaceBookmarkUrl}
+                      onEditUrl={handleEditBookmarkUrl}
                       onCreateFolder={createFolder}
                       onBookmarkCurrentPage={handleBookmarkCurrentPage}
                       onRenameFolder={renameBookmarkOrFolder}
@@ -2966,6 +3160,7 @@ export const App: React.FC = () => {
                     onToggleMuteTab={toggleMuteTab}
                     onMoveToSpace={moveNodeToSpace}
                     onReplaceUrl={handleReplaceBookmarkUrl}
+                    onEditUrl={handleEditBookmarkUrl}
                     onRenameBookmark={renameBookmarkOrFolder}
                     onOpenContextMenu={handleOpenContextMenu}
                     onDeleteBookmark={handleDeleteBookmark}
@@ -3070,6 +3265,7 @@ export const App: React.FC = () => {
           onDiscardTab={discardTab}
           onToggleMuteTab={toggleMuteTab}
           onRenameTab={renameOpenTab}
+          onEditTabUrl={handleEditOpenTabUrl}
           onOpenContextMenu={handleOpenContextMenu}
           onMoveOpenTab={moveOpenTab}
           onMoveOpenTabs={moveOpenTabs}
@@ -3253,6 +3449,19 @@ export const App: React.FC = () => {
           onClose={() => setActiveReminderTarget(null)}
         />
       )}
+
+      {/* Keyboard focus bridge for active Center-Screen URL Editor overlay */}
+      {renderFocusProxy()}
+
+      {/* Multi-line Sidebar URL Editor Modal (fallback on chrome:// or unpermitted tabs) */}
+      <UrlEditorModal
+        request={sidebarUrlEditorRequest}
+        variant="sidebar"
+        canPromoteToCenterScreen={canPromoteToCenterScreen}
+        onPromoteToCenterScreen={promoteSidebarToCenterScreen}
+        onSubmit={handleSidebarUrlEditorSubmit}
+        onCancel={handleSidebarUrlEditorCancel}
+      />
     </div>
   );
 };

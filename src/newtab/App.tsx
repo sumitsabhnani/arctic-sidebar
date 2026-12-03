@@ -55,6 +55,14 @@ import {
   resolveEffectiveTheme
 } from '../sidepanel/utils/theme';
 import { NewTabEdgeTrigger } from './components/NewTabEdgeTrigger';
+import { UrlEditorModal } from '../sidepanel/components/UrlEditorModal';
+import {
+  resolveUrlEditorSubmission,
+  type UrlEditorEventMessage,
+  type UrlEditorRequest,
+  type UrlEditorSubmitAction,
+  type UrlEditorSyncPayload
+} from '../sidepanel/utils/urlEditor';
 import {
   findMatchingSiteEngine,
   buildSiteSearchUrl,
@@ -632,9 +640,122 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
   }, [theme, colorTheme]);
 
   // Keep input focused automatically
+  const [centerUrlEditorRequest, setCenterUrlEditorRequest] = useState<UrlEditorRequest | null>(
+    null
+  );
+  const [centerUrlEditorProxySync, setCenterUrlEditorProxySync] =
+    useState<UrlEditorSyncPayload | null>(null);
+  const [centerUrlEditorError, setCenterUrlEditorError] = useState<string>('');
+  const centerUrlEditorRequestRef = useRef<UrlEditorRequest | null>(null);
+  centerUrlEditorRequestRef.current = centerUrlEditorRequest;
+
+  useEffect(() => {
+    if (!chrome?.runtime?.onMessage) return;
+
+    const handleRuntimeMessage = (
+      message: Record<string, unknown>,
+      _sender: chrome.runtime.MessageSender,
+      sendResponse: (response?: unknown) => void
+    ): boolean | void => {
+      if (!message || typeof message.type !== 'string') return;
+      const targetTabId = message.targetTabId as number | undefined;
+      if (
+        typeof targetTabId === 'number' &&
+        typeof currentTabRef.current?.id === 'number' &&
+        targetTabId !== currentTabRef.current.id
+      ) {
+        return;
+      }
+
+      if (message.type === 'ARCTIC_OPEN_URL_EDITOR') {
+        const req = message.request as UrlEditorRequest | undefined;
+        if (!req || !req.sessionId) {
+          sendResponse({ ok: false });
+          return;
+        }
+        setCenterUrlEditorError('');
+        setCenterUrlEditorProxySync({
+          sessionId: req.sessionId,
+          value: req.initialUrl,
+          selectionStart: req.selectAllOnOpen ? 0 : req.initialUrl.length,
+          selectionEnd: req.initialUrl.length,
+          proxyActive: typeof document !== 'undefined' ? !document.hasFocus() : true
+        });
+        setCenterUrlEditorRequest(req);
+        sendResponse({
+          ok: true,
+          tabHasFocus: typeof document !== 'undefined' ? document.hasFocus() : false
+        });
+        return;
+      }
+
+      if (message.type === 'ARCTIC_SYNC_URL_EDITOR') {
+        const payload = message.payload as UrlEditorSyncPayload | undefined;
+        const active = centerUrlEditorRequestRef.current;
+        if (!payload || !active || payload.sessionId !== active.sessionId) {
+          sendResponse({ ok: false });
+          return;
+        }
+        setCenterUrlEditorError('');
+        setCenterUrlEditorProxySync(payload);
+        sendResponse({
+          ok: true,
+          tabHasFocus: typeof document !== 'undefined' ? document.hasFocus() : false
+        });
+        return;
+      }
+
+      if (message.type === 'ARCTIC_SUBMIT_URL_EDITOR_FROM_PROXY') {
+        const active = centerUrlEditorRequestRef.current;
+        const sessionId = message.sessionId as string | undefined;
+        const action = (message.action as UrlEditorSubmitAction) || 'primary';
+        const val = typeof message.value === 'string' ? message.value : active?.initialUrl || '';
+        if (!active || sessionId !== active.sessionId) {
+          sendResponse({ ok: false });
+          return;
+        }
+        const resolved = resolveUrlEditorSubmission(val, active.allowSearchQuery);
+        if (!resolved.ok) {
+          setCenterUrlEditorError(resolved.error);
+          sendResponse({ ok: true, submitted: false, error: resolved.error });
+          return;
+        }
+        setCenterUrlEditorRequest(null);
+        setCenterUrlEditorProxySync(null);
+        setCenterUrlEditorError('');
+        const eventMsg: UrlEditorEventMessage = {
+          type: 'ARCTIC_URL_EDITOR_EVENT',
+          sessionId: active.sessionId,
+          event: 'submitted',
+          action,
+          value: resolved.value
+        };
+        Promise.resolve(chrome.runtime.sendMessage(eventMsg)).catch(() => {});
+        sendResponse({ ok: true, submitted: true, value: resolved.value });
+        return;
+      }
+
+      if (message.type === 'ARCTIC_CLOSE_URL_EDITOR') {
+        const active = centerUrlEditorRequestRef.current;
+        const sessionId = message.sessionId as string | undefined;
+        if (active && (!sessionId || sessionId === active.sessionId)) {
+          setCenterUrlEditorRequest(null);
+          setCenterUrlEditorProxySync(null);
+          setCenterUrlEditorError('');
+        }
+        sendResponse({ ok: true });
+      }
+    };
+
+    chrome.runtime.onMessage.addListener(handleRuntimeMessage);
+    return () => {
+      chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
+    };
+  }, []);
+
   useEffect(() => {
     const focusInput = () => {
-      if (isNavigatingRef.current) return;
+      if (isNavigatingRef.current || centerUrlEditorRequestRef.current) return;
       if (inputRef.current) {
         inputRef.current.focus();
         inputRef.current.select();
@@ -656,7 +777,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
   // Capture keyboard typing outside input and direct into search input
   useEffect(() => {
     const handleWindowKeyDown = (e: KeyboardEvent) => {
-      if (isNavigatingRef.current) return;
+      if (isNavigatingRef.current || centerUrlEditorRequestRef.current) return;
       if (
         inputRef.current &&
         document.activeElement !== inputRef.current &&
@@ -2779,6 +2900,63 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         theme={theme}
         colorTheme={colorTheme}
         windowIdRef={currentWindowIdRef}
+      />
+
+      {/* Center-Screen URL Editor Modal when triggered from Sidebar while Command tab is active */}
+      <UrlEditorModal
+        request={centerUrlEditorRequest}
+        variant="center"
+        proxySync={centerUrlEditorProxySync}
+        externalError={centerUrlEditorError}
+        onOverlayTookFocus={(draft) => {
+          const active = centerUrlEditorRequestRef.current;
+          if (!active) return;
+          setCenterUrlEditorProxySync((prev) =>
+            prev ? { ...prev, ...draft, proxyActive: false } : null
+          );
+          const eventMsg: UrlEditorEventMessage = {
+            type: 'ARCTIC_URL_EDITOR_EVENT',
+            sessionId: active.sessionId,
+            event: 'overlayFocused',
+            value: draft.value,
+            selectionStart: draft.selectionStart,
+            selectionEnd: draft.selectionEnd
+          };
+          Promise.resolve(chrome.runtime?.sendMessage?.(eventMsg)).catch(() => {});
+        }}
+        onSubmit={(action, resolvedValue) => {
+          const active = centerUrlEditorRequestRef.current;
+          setCenterUrlEditorRequest(null);
+          setCenterUrlEditorProxySync(null);
+          setCenterUrlEditorError('');
+          if (active) {
+            const eventMsg: UrlEditorEventMessage = {
+              type: 'ARCTIC_URL_EDITOR_EVENT',
+              sessionId: active.sessionId,
+              event: 'submitted',
+              action,
+              value: resolvedValue
+            };
+            Promise.resolve(chrome.runtime?.sendMessage?.(eventMsg)).catch(() => {});
+          }
+        }}
+        onCancel={() => {
+          const active = centerUrlEditorRequestRef.current;
+          setCenterUrlEditorRequest(null);
+          setCenterUrlEditorProxySync(null);
+          setCenterUrlEditorError('');
+          if (active) {
+            const eventMsg: UrlEditorEventMessage = {
+              type: 'ARCTIC_URL_EDITOR_EVENT',
+              sessionId: active.sessionId,
+              event: 'cancelled'
+            };
+            Promise.resolve(chrome.runtime?.sendMessage?.(eventMsg)).catch(() => {});
+          }
+          setTimeout(() => {
+            inputRef.current?.focus();
+          }, 0);
+        }}
       />
     </div>
   );

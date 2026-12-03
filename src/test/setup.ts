@@ -52,6 +52,26 @@ if (typeof window !== 'undefined' && typeof window.DragEvent === 'undefined') {
   (globalThis as unknown as { DragEvent: unknown }).DragEvent = JSDOMDragEvent;
 }
 
+// Polyfill HTMLDialogElement.showModal / close in JSDOM so native <dialog> modals work identically to Chromium
+if (typeof HTMLDialogElement !== 'undefined') {
+  if (typeof HTMLDialogElement.prototype.showModal !== 'function') {
+    HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) {
+      this.setAttribute('open', '');
+    };
+  }
+  if (typeof HTMLDialogElement.prototype.close !== 'function') {
+    HTMLDialogElement.prototype.close = function close(this: HTMLDialogElement, returnValue?: string) {
+      if (typeof returnValue === 'string') {
+        this.returnValue = returnValue;
+      }
+      if (this.hasAttribute('open')) {
+        this.removeAttribute('open');
+        this.dispatchEvent(new Event('close'));
+      }
+    };
+  }
+}
+
 beforeEach(() => {
   mockChrome.__resetAll();
   resetFaviconCacheForTests();

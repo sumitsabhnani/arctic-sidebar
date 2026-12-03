@@ -271,4 +271,13 @@ describe('Header component', () => {
       vi.useRealTimers();
     }
   });
+
+  it('invokes onOpenUrlEditor instead of cramped inline input when clicking the URL bar', () => {
+    const onOpenUrlEditor = vi.fn();
+    render(<Header {...defaultProps} onOpenUrlEditor={onOpenUrlEditor} />);
+
+    fireEvent.click(screen.getByText('news.ycombinator.com/news'));
+    expect(onOpenUrlEditor).toHaveBeenCalledTimes(1);
+    expect(screen.queryByPlaceholderText('Search Google or enter URL...')).not.toBeInTheDocument();
+  });
 });
