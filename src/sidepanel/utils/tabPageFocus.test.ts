@@ -2,11 +2,19 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mockChrome } from '../../test/setup';
 import {
   blurSidebarActiveElementIfPointer,
+  clearKnownTabTerminalState,
   focusActiveMediaOrPageInTab,
   focusPageOrPlayerInDocument,
+  focusTerminalInDocument,
   forwardKeyToTab,
+  forwardTerminalKeyToTab,
+  forwardTerminalPasteToTab,
+  getKnownTabHasTerminal,
   handleForwardedKeyInDocument,
+  handleForwardedTerminalKeyInDocument,
+  handleForwardedTerminalPasteInDocument,
   isBridgedTabKey,
+  isBridgedTerminalKey,
   isEditableSidebarElement,
   isInjectableWebUrl,
   markKeyboardRowActivation
@@ -517,6 +525,169 @@ describe('tabPageFocus utilities', () => {
       expect(handleForwardedKeyInDocument({ key: ' ', code: 'Space', shiftKey: false })).toBe(
         false
       );
+    });
+  });
+
+  describe('web terminal focus and keyboard bridging', () => {
+    it('identifies terminal keystrokes including typing, Enter, Backspace, Escape, and Ctrl+C while excluding Meta shortcuts and bare modifiers', () => {
+      expect(
+        isBridgedTerminalKey({ key: 'a', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false })
+      ).toBe(true);
+      expect(
+        isBridgedTerminalKey({ key: 'Enter', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false })
+      ).toBe(true);
+      expect(
+        isBridgedTerminalKey({ key: 'Backspace', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false })
+      ).toBe(true);
+      expect(
+        isBridgedTerminalKey({ key: 'Escape', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false })
+      ).toBe(true);
+      expect(
+        isBridgedTerminalKey({ key: 'c', shiftKey: false, metaKey: false, ctrlKey: true, altKey: false })
+      ).toBe(true);
+      // Exclude Cmd/Meta browser shortcuts and bare modifier presses
+      expect(
+        isBridgedTerminalKey({ key: 'c', shiftKey: false, metaKey: true, ctrlKey: false, altKey: false })
+      ).toBe(false);
+      expect(
+        isBridgedTerminalKey({ key: 'Control', shiftKey: false, metaKey: false, ctrlKey: true, altKey: false })
+      ).toBe(false);
+      expect(
+        isBridgedTerminalKey({ key: 'a', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false, isComposing: true })
+      ).toBe(false);
+    });
+
+    it('focuses xterm.js helper textarea on tab click and dispatches focus event when document lacks OS focus', () => {
+      setMockLocation('https://ide.example.com/workspace');
+      const xterm = document.createElement('div');
+      xterm.className = 'xterm';
+      const textarea = document.createElement('textarea');
+      textarea.className = 'xterm-helper-textarea';
+      textarea.setAttribute('aria-label', 'Terminal input');
+      xterm.appendChild(textarea);
+      document.body.appendChild(xterm);
+
+      vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+      const focusEventSpy = vi.fn();
+      textarea.addEventListener('focus', focusEventSpy);
+
+      expect(focusPageOrPlayerInDocument()).toBe(true);
+      expect(document.activeElement).toBe(textarea);
+      expect(focusEventSpy).toHaveBeenCalled();
+
+      // focusTerminalInDocument also detects and focuses it
+      document.body.focus();
+      expect(focusTerminalInDocument()).toBe(true);
+      expect(document.activeElement).toBe(textarea);
+    });
+
+    it('does not treat a normal form textarea as a terminal window', () => {
+      setMockLocation('https://github.com/org/repo/issues/1');
+      const commentBox = document.createElement('textarea');
+      commentBox.placeholder = 'Leave a comment';
+      document.body.appendChild(commentBox);
+
+      expect(focusTerminalInDocument()).toBe(false);
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it('forwards keystrokes into xterm textarea without double-firing when keydown calls preventDefault', () => {
+      const xterm = document.createElement('div');
+      xterm.className = 'xterm';
+      const textarea = document.createElement('textarea');
+      textarea.className = 'xterm-helper-textarea';
+      xterm.appendChild(textarea);
+      document.body.appendChild(xterm);
+
+      const receivedKeys: string[] = [];
+      const inputSpy = vi.fn();
+      textarea.addEventListener('keydown', (e) => {
+        receivedKeys.push(`${e.ctrlKey ? 'Ctrl+' : ''}${e.key}`);
+        e.preventDefault();
+      });
+      textarea.addEventListener('input', inputSpy);
+
+      expect(
+        handleForwardedTerminalKeyInDocument({
+          key: 'l',
+          code: 'KeyL',
+          keyCode: 76,
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: false,
+          metaKey: false
+        })
+      ).toBe(true);
+      expect(
+        handleForwardedTerminalKeyInDocument({
+          key: 'c',
+          code: 'KeyC',
+          keyCode: 67,
+          ctrlKey: true,
+          altKey: false,
+          shiftKey: false,
+          metaKey: false
+        })
+      ).toBe(true);
+
+      expect(receivedKeys).toEqual(['l', 'Ctrl+c']);
+      expect(inputSpy).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(textarea);
+    });
+
+    it('tracks per-tab terminal state via focusActiveMediaOrPageInTab and forwards keys across allFrames', async () => {
+      mockChrome.__setHostPermissionsGranted(true);
+      mockChrome.__setLocalStorage({ tabPageFocusEnabled: true });
+
+      vi.mocked(chrome.scripting.executeScript)
+        .mockResolvedValueOnce([{ result: false }] as never)
+        .mockResolvedValueOnce([{ result: false }, { result: true }] as never);
+
+      const focused = await focusActiveMediaOrPageInTab(42, 'https://shell.cloud.google.com/');
+      expect(focused).toBe(true);
+      expect(getKnownTabHasTerminal(42)).toBe(true);
+      expect(chrome.scripting.executeScript).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target: { tabId: 42, allFrames: true },
+          func: focusTerminalInDocument
+        })
+      );
+
+      vi.mocked(chrome.scripting.executeScript).mockResolvedValueOnce([{ result: true }] as never);
+      const sent = await forwardTerminalKeyToTab(
+        42,
+        {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: false,
+          metaKey: false
+        },
+        'https://shell.cloud.google.com/'
+      );
+      expect(sent).toBe(true);
+      expect(chrome.scripting.executeScript).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target: { tabId: 42, allFrames: true },
+          func: handleForwardedTerminalKeyInDocument
+        })
+      );
+
+      vi.mocked(chrome.scripting.executeScript).mockResolvedValueOnce([{ result: true }] as never);
+      expect(await forwardTerminalPasteToTab(42, 'ls -la', 'https://shell.cloud.google.com/')).toBe(
+        true
+      );
+      expect(chrome.scripting.executeScript).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target: { tabId: 42, allFrames: true },
+          func: handleForwardedTerminalPasteInDocument
+        })
+      );
+
+      clearKnownTabTerminalState(42);
+      expect(getKnownTabHasTerminal(42)).toBe(false);
     });
   });
 });
