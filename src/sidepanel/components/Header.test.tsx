@@ -27,6 +27,7 @@ describe('Header component', () => {
     onCreateBookmark: vi.fn(),
     onSetAutoArchiveInterval: vi.fn(),
     onReloadActiveTab: vi.fn(),
+    onStopLoadingActiveTab: vi.fn(),
     onNavigateActiveTab: vi.fn(),
     onGoBackActiveTab: vi.fn(),
     onToggleSearch: vi.fn(),
@@ -178,8 +179,8 @@ describe('Header component', () => {
     expect(defaultProps.onGoBackActiveTab).toHaveBeenCalledTimes(1);
   });
 
-  it('renders top progress bar without reloading text badge or spinning reload button when isActiveTabLoading is true', () => {
-    const { container } = render(<Header {...defaultProps} isActiveTabLoading={true} />);
+  it('renders top progress bar and switches reload button to stop/cancel button while isActiveTabLoading is true', () => {
+    const { container, rerender } = render(<Header {...defaultProps} isActiveTabLoading={true} />);
 
     // Glowing progress bar rendered at top
     expect(container.querySelector('.arctic-nav-progress')).toBeInTheDocument();
@@ -187,8 +188,27 @@ describe('Header component', () => {
     // Reloading indicator text badge is omitted for a cleaner URL bar
     expect(screen.queryByText('Reloading')).not.toBeInTheDocument();
 
-    // Reload button should not have animate-spin
+    // Reload button is replaced by Stop loading (cancel) button with no animate-spin
     expect(container.querySelector('.animate-spin')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Reload')).not.toBeInTheDocument();
+    const stopBtn = screen.getByLabelText('Stop loading');
+    expect(stopBtn).toBeInTheDocument();
+    expect(stopBtn).toHaveAttribute('data-tooltip', 'Stop loading');
+    expect(stopBtn).toHaveAttribute('data-tooltip-pos', 'bottom-right');
+
+    // Clicking Stop loading calls onStopLoadingActiveTab instead of onReloadActiveTab
+    fireEvent.click(stopBtn);
+    expect(defaultProps.onStopLoadingActiveTab).toHaveBeenCalledTimes(1);
+    expect(defaultProps.onReloadActiveTab).not.toHaveBeenCalled();
+
+    // Right-clicking Stop loading does not open the reload menu
+    fireEvent.contextMenu(stopBtn);
+    expect(screen.queryByText('Hard Reload')).not.toBeInTheDocument();
+
+    // Once loading finishes, reverts cleanly back to Reload button
+    rerender(<Header {...defaultProps} isActiveTabLoading={false} />);
+    expect(screen.queryByLabelText('Stop loading')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Reload')).toBeInTheDocument();
   });
 
   it('renders Hide sidebar button when onHideSidebar is provided and invokes callback on click', () => {

@@ -756,9 +756,9 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
   useEffect(() => {
     const focusInput = () => {
       if (isNavigatingRef.current || centerUrlEditorRequestRef.current) return;
-      if (inputRef.current) {
-        inputRef.current.focus();
-        inputRef.current.select();
+      const input = inputRef.current;
+      if (input && document.activeElement !== input) {
+        input.focus();
       }
     };
 
@@ -777,7 +777,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
   // Capture keyboard typing outside input and direct into search input
   useEffect(() => {
     const handleWindowKeyDown = (e: KeyboardEvent) => {
-      if (isNavigatingRef.current || centerUrlEditorRequestRef.current) return;
+      if (isNavigatingRef.current || centerUrlEditorRequestRef.current || e.isComposing) return;
       if (
         inputRef.current &&
         document.activeElement !== inputRef.current &&
@@ -789,8 +789,8 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         inputRef.current.focus();
       }
     };
-    window.addEventListener('keydown', handleWindowKeyDown);
-    return () => window.removeEventListener('keydown', handleWindowKeyDown);
+    window.addEventListener('keydown', handleWindowKeyDown, true);
+    return () => window.removeEventListener('keydown', handleWindowKeyDown, true);
   }, []);
 
   // Action commands registry
@@ -1087,6 +1087,11 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         icon: <Layers className="w-4 h-4 text-amber-400" />,
         action: async () => {
           await chrome?.storage?.local?.set({ activeSpaceId: sp.id });
+          if (chrome?.runtime?.sendMessage) {
+            void Promise.resolve(
+              chrome.runtime.sendMessage({ type: 'ACTIVATE_SPACE_MRU_TAB', spaceId: sp.id })
+            ).catch(() => {});
+          }
           showToast(`Switched active space to "${sp.name}"`);
         }
       });

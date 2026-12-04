@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, act } from '@testing-library/react';
+import { render, screen, act, waitFor } from '@testing-library/react';
 import { App } from './App';
 import { mockChrome } from '../test/setup';
 
@@ -794,12 +794,16 @@ describe('Sidepanel App Integration', () => {
       fireEvent.click(collapseBtn);
     });
 
-    // Saved tabs collapse away, temporary tabs remain visible, and state persists
+    // Saved tabs collapse away, temporary tabs remain visible, and per-space state persists
     expect(screen.queryByTestId('workspace-list-card')).not.toBeInTheDocument();
     expect(screen.queryByText('Saved Project Doc')).not.toBeInTheDocument();
     expect(screen.getByText('Temporary Tab')).toBeInTheDocument();
     expect(
-      (mockChrome.__getLocalStorage().collapsedSections as { workspace?: boolean })?.workspace
+      (
+        mockChrome.__getLocalStorage().collapsedSections as {
+          workspaceBySpaceId?: Record<string, boolean>;
+        }
+      )?.workspaceBySpaceId?.home
     ).toBe(true);
 
     // Clicking "New folder" while collapsed auto-expands Active Space to show the inline input
@@ -905,7 +909,7 @@ describe('Sidepanel App Integration', () => {
   });
 
   it('batch-deletes multiple selected saved tabs and closes all their bound browser tabs without leaking into temporary tabs', async () => {
-    const { fireEvent, waitFor } = await import('@testing-library/react');
+    const { fireEvent } = await import('@testing-library/react');
     mockChrome.__setBookmarksTree([
       {
         id: '0',
@@ -1014,7 +1018,7 @@ describe('Sidepanel App Integration', () => {
   });
 
   it('opens a separate copy in Temporary Tabs when clicking Duplicate Tab on an unopened saved tab while keeping the saved tab untouched', async () => {
-    const { fireEvent, waitFor } = await import('@testing-library/react');
+    const { fireEvent } = await import('@testing-library/react');
     mockChrome.__setBookmarksTree([
       {
         id: '0',
@@ -1478,5 +1482,320 @@ describe('Sidepanel App Integration', () => {
       expect.objectContaining({ files: ['urlEditorOverlay.js'] })
     );
     expect(await screen.findByTestId('url-editor-focus-proxy')).toBeInTheDocument();
+  });
+
+  it('scopes Active Space collapse state per space so minimizing one space does not minimize another', async () => {
+    const { fireEvent } = await import('@testing-library/react');
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      { id: 'h-1', title: 'Home Bookmark', url: 'https://home.example.com' }
+                    ]
+                  },
+                  {
+                    id: '20',
+                    title: 'Work',
+                    children: [
+                      { id: '21', title: 'Quick Access', children: [] },
+                      { id: 'w-1', title: 'Work Bookmark', url: 'https://work.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setTabs([
+      { id: 1, windowId: 10, url: 'https://home.example.com', title: 'Home', active: true } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setLocalStorage({
+      hasDismissedLeftSideTip: true,
+      spaces: [
+        { id: 'home', name: 'Home', folderId: '12', icon: 'home', quickAccessFolderId: '11' },
+        { id: 'work', name: 'Work', folderId: '20', icon: 'briefcase', quickAccessFolderId: '21' }
+      ],
+      activeSpaceId: 'home'
+    });
+    mockChrome.__setSyncStorage({});
+
+    render(<App />);
+    expect(await screen.findByText('Home Bookmark')).toBeInTheDocument();
+
+    // Collapse Home Active Space
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Collapse Home' }));
+    });
+    expect(screen.queryByText('Home Bookmark')).not.toBeInTheDocument();
+
+    // Switch to Work Space -> Work Active Space must stay expanded!
+    const workSpaceBtn = await screen.findByTitle(/^Work Space/i);
+    await act(async () => {
+      fireEvent.click(workSpaceBtn);
+    });
+    expect(await screen.findByText('Work Bookmark')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Collapse Work' })).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    );
+
+    // Switch back to Home Space -> Home remembers it was collapsed!
+    const homeSpaceBtn = await screen.findByTitle(/^Home Space/i);
+    await act(async () => {
+      fireEvent.click(homeSpaceBtn);
+    });
+    expect(await screen.findByRole('button', { name: 'Expand Home' })).toHaveAttribute(
+      'aria-expanded',
+      'false'
+    );
+    expect(screen.queryByText('Home Bookmark')).not.toBeInTheDocument();
+  });
+
+  it('activates the most recently used open tab of the target space when switching between spaces', async () => {
+    const { fireEvent } = await import('@testing-library/react');
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      { id: 'h-1', title: 'Home Docs', url: 'https://home-docs.example.com' }
+                    ]
+                  },
+                  {
+                    id: '20',
+                    title: 'Work',
+                    children: [
+                      { id: '21', title: 'Quick Access', children: [] },
+                      { id: 'w-1', title: 'Work Jira', url: 'https://jira.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setTabs([
+      {
+        id: 101,
+        windowId: 10,
+        index: 0,
+        url: 'https://home-docs.example.com',
+        title: 'Home Docs',
+        active: true,
+        lastAccessed: 500
+      } as chrome.tabs.Tab,
+      {
+        id: 201,
+        windowId: 10,
+        index: 1,
+        url: 'https://jira.example.com',
+        title: 'Work Jira',
+        active: false,
+        lastAccessed: 100
+      } as chrome.tabs.Tab,
+      {
+        id: 202,
+        windowId: 10,
+        index: 2,
+        url: 'https://pr.example.com',
+        title: 'Work PR',
+        active: false,
+        lastAccessed: 900
+      } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setLocalStorage({
+      hasDismissedLeftSideTip: true,
+      spaces: [
+        { id: 'home', name: 'Home', folderId: '12', icon: 'home', quickAccessFolderId: '11' },
+        { id: 'work', name: 'Work', folderId: '20', icon: 'briefcase', quickAccessFolderId: '21' }
+      ],
+      activeSpaceId: 'home',
+      tabSpaceByTabId: { 202: 'work' }
+    });
+    mockChrome.__setSessionStorage({
+      bindingsByBookmarkId: {
+        'h-1': {
+          bookmarkId: 'h-1',
+          tabId: 101,
+          windowId: 10,
+          originalUrl: 'https://home-docs.example.com',
+          currentUrl: 'https://home-docs.example.com',
+          currentTitle: 'Home Docs',
+          isNavigatedAway: false
+        },
+        'w-1': {
+          bookmarkId: 'w-1',
+          tabId: 201,
+          windowId: 10,
+          originalUrl: 'https://jira.example.com',
+          currentUrl: 'https://jira.example.com',
+          currentTitle: 'Work Jira',
+          isNavigatedAway: false
+        }
+      },
+      bookmarkIdByTabId: { 101: 'h-1', 201: 'w-1' }
+    });
+    mockChrome.__setSyncStorage({});
+
+    const updateTabSpy = vi.spyOn(chrome.tabs, 'update');
+    const { container } = render(<App />);
+    await waitFor(() => {
+      expect(container.querySelector('[data-bookmark-id="h-1"]')).toBeInTheDocument();
+    });
+
+    // Switch to Work -> activates tab 202 (Work PR, lastAccessed 900 > Work Jira 100)
+    const workSpaceBtn = await screen.findByTitle(/^Work Space/i);
+    await act(async () => {
+      fireEvent.click(workSpaceBtn);
+    });
+    expect(updateTabSpy).toHaveBeenCalledWith(202, { active: true });
+
+    // Click Work Jira (201) so it becomes Work's most recent tab
+    const jiraRow = await screen.findByText('Work Jira');
+    await act(async () => {
+      fireEvent.click(jiraRow);
+    });
+    expect(updateTabSpy).toHaveBeenCalledWith(201, { active: true });
+
+    // Switch back to Home -> activates Home's tab 101
+    updateTabSpy.mockClear();
+    const homeSpaceBtn = await screen.findByTitle(/^Home Space/i);
+    await act(async () => {
+      fireEvent.click(homeSpaceBtn);
+    });
+    expect(updateTabSpy).toHaveBeenCalledWith(101, { active: true });
+
+    // Switch to Work again -> now activates Work Jira (201), NOT Work PR (202)
+    updateTabSpy.mockClear();
+    await act(async () => {
+      fireEvent.click(workSpaceBtn);
+    });
+    expect(updateTabSpy).toHaveBeenCalledWith(201, { active: true });
+  });
+
+  it('forwards typing and Ctrl+C from sidepanel into active tab when clicking a terminal tab', async () => {
+    const { fireEvent } = await import('@testing-library/react');
+    mockChrome.__setHostPermissionsGranted(true);
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [{ id: '11', title: 'Quick Access', children: [] }]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setTabs([
+      {
+        id: 1,
+        windowId: 10,
+        url: 'https://docs.example.com',
+        title: 'Docs',
+        active: true
+      } as chrome.tabs.Tab,
+      {
+        id: 2,
+        windowId: 10,
+        url: 'https://shell.example.com/terminal',
+        title: 'Cloud Terminal',
+        active: false
+      } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setLocalStorage({
+      hasDismissedLeftSideTip: true,
+      tabPageFocusEnabled: true
+    });
+    mockChrome.__setSyncStorage({});
+
+    const execSpy = vi
+      .spyOn(chrome.scripting, 'executeScript')
+      .mockResolvedValue([{ result: true }] as never);
+
+    render(<App />);
+    const termTab = await screen.findByText('Cloud Terminal');
+
+    await act(async () => {
+      fireEvent.click(termTab);
+    });
+
+    execSpy.mockClear();
+
+    // Type 'l' and Ctrl+C while sidepanel holds idle body focus -> forwarded to terminal across allFrames
+    await act(async () => {
+      fireEvent.keyDown(window, { key: 'l', code: 'KeyL', keyCode: 76 });
+      fireEvent.keyDown(window, { key: 'c', code: 'KeyC', keyCode: 67, ctrlKey: true });
+    });
+
+    expect(execSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: { tabId: 2, allFrames: true },
+        args: [
+          expect.objectContaining({
+            key: 'l',
+            code: 'KeyL',
+            ctrlKey: false
+          })
+        ]
+      })
+    );
+    expect(execSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: { tabId: 2, allFrames: true },
+        args: [
+          expect.objectContaining({
+            key: 'c',
+            code: 'KeyC',
+            ctrlKey: true
+          })
+        ]
+      })
+    );
   });
 });

@@ -109,6 +109,7 @@ export interface LocalSettings {
   collapsedSections?: {
     quickAccess?: boolean;
     workspace?: boolean;
+    workspaceBySpaceId?: Record<string, boolean>;
     todayTabs?: boolean;
   };
   customSearchEngines?: SiteSearchEngine[];

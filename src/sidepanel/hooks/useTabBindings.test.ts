@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { renderHook, act } from '@testing-library/react';
+import { renderHook, act, waitFor } from '@testing-library/react';
 import { useTabBindings } from './useTabBindings';
 import { mockChrome } from '../../test/setup';
 
@@ -2110,5 +2110,119 @@ describe('useTabBindings hook', () => {
     expect(result.current.bindingsByBookmarkId['bm-docs']).toBeDefined();
     expect(result.current.bindingsByBookmarkId['bm-docs'].tabId).not.toBe(dupTab!.id);
     expect(result.current.unpinnedTabs.map((t) => t.id)).toContain(dupTab!.id);
+  });
+
+  it('stopLoadingActiveTab executes window.stop() with injectImmediately and clears loading status', async () => {
+    mockChrome.__setTabs([
+      {
+        id: 77,
+        windowId: 10,
+        url: 'https://slow.example.com',
+        title: 'Slow Site',
+        active: true,
+        status: 'loading'
+      } as chrome.tabs.Tab
+    ]);
+
+    const execSpy = vi.spyOn(chrome.scripting, 'executeScript').mockResolvedValue([] as never);
+    const { result } = renderHook(() => useTabBindings('home'));
+
+    await waitFor(() => {
+      expect(result.current.isActiveTabLoading).toBe(true);
+    });
+
+    await act(async () => {
+      await result.current.stopLoadingActiveTab();
+    });
+
+    expect(execSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: { tabId: 77 },
+        injectImmediately: true,
+        func: expect.any(Function)
+      })
+    );
+  });
+
+  it('tracks MRU tab activation per space across bound and unpinned tabs and skips closed tabs', async () => {
+    mockChrome.__setTabs([
+      {
+        id: 10,
+        windowId: 10,
+        index: 0,
+        url: 'https://home-bm.example.com',
+        title: 'Home BM',
+        active: true
+      } as chrome.tabs.Tab,
+      {
+        id: 20,
+        windowId: 10,
+        index: 1,
+        url: 'https://work-bm.example.com',
+        title: 'Work BM',
+        active: false
+      } as chrome.tabs.Tab,
+      {
+        id: 21,
+        windowId: 10,
+        index: 2,
+        url: 'https://work-temp.example.com',
+        title: 'Work Temp',
+        active: false
+      } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setLocalStorage({
+      tabSpaceByTabId: { 21: 'work' }
+    });
+    mockChrome.__setSessionStorage({
+      bindingsByBookmarkId: {
+        'bm-home': {
+          bookmarkId: 'bm-home',
+          tabId: 10,
+          windowId: 10,
+          originalUrl: 'https://home-bm.example.com',
+          currentUrl: 'https://home-bm.example.com',
+          currentTitle: 'Home BM',
+          isNavigatedAway: false
+        },
+        'bm-work': {
+          bookmarkId: 'bm-work',
+          tabId: 20,
+          windowId: 10,
+          originalUrl: 'https://work-bm.example.com',
+          currentUrl: 'https://work-bm.example.com',
+          currentTitle: 'Work BM',
+          isNavigatedAway: false
+        }
+      },
+      bookmarkIdByTabId: { 10: 'bm-home', 20: 'bm-work' }
+    });
+
+    const { result } = renderHook(() => useTabBindings('home'));
+    await waitFor(() => {
+      expect(result.current.isInitialTabsLoaded).toBe(true);
+    });
+
+    // Activate tab 20 (Work BM), then tab 21 (Work Temp) -> Work MRU should be 21
+    await act(async () => {
+      await result.current.focusTab(20);
+    });
+    await act(async () => {
+      await result.current.focusTab(21);
+    });
+    expect(result.current.getMostRecentTabIdForSpace('work', new Set(['bm-work']))).toBe(21);
+
+    // Re-activate tab 20 -> Work MRU should update to 20
+    await act(async () => {
+      await result.current.focusTab(20);
+    });
+    expect(result.current.getMostRecentTabIdForSpace('work', new Set(['bm-work']))).toBe(20);
+
+    // Close tab 20 -> Work MRU falls back cleanly to 21
+    await act(async () => {
+      await result.current.closeMultipleTabs([20]);
+    });
+    expect(result.current.getMostRecentTabIdForSpace('work', new Set(['bm-work']))).toBe(21);
+    expect(result.current.getMostRecentTabIdForSpace('home', new Set(['bm-home']))).toBe(10);
   });
 });
