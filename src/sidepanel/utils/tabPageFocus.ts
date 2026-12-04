@@ -7,6 +7,106 @@ export interface ForwardedKeyPayload {
   shiftKey: boolean;
 }
 
+export interface ForwardedTerminalKeyPayload {
+  key: string;
+  code: string;
+  keyCode: number;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  metaKey: boolean;
+}
+
+const terminalTabStateMap = new Map<number, boolean>();
+const terminalStateListeners = new Set<(tabId: number, hasTerminal: boolean) => void>();
+
+export function getKnownTabHasTerminal(tabId: number | null | undefined): boolean {
+  if (typeof tabId !== 'number') return false;
+  return terminalTabStateMap.get(tabId) === true;
+}
+
+export function setKnownTabHasTerminal(tabId: number, hasTerminal: boolean): void {
+  const prev = terminalTabStateMap.get(tabId);
+  if (hasTerminal) {
+    terminalTabStateMap.set(tabId, true);
+  } else {
+    terminalTabStateMap.delete(tabId);
+  }
+  if (prev !== (hasTerminal ? true : undefined)) {
+    for (const listener of terminalStateListeners) {
+      try {
+        listener(tabId, hasTerminal);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+}
+
+export function clearKnownTabTerminalState(tabId: number): void {
+  setKnownTabHasTerminal(tabId, false);
+}
+
+export function subscribeTabTerminalState(
+  listener: (tabId: number, hasTerminal: boolean) => void
+): () => void {
+  terminalStateListeners.add(listener);
+  return () => {
+    terminalStateListeners.delete(listener);
+  };
+}
+
+const TERMINAL_SPECIAL_KEYS = new Set([
+  'Enter',
+  'Backspace',
+  'Tab',
+  'Delete',
+  'Escape',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+  'Insert',
+  'F1',
+  'F2',
+  'F3',
+  'F4',
+  'F5',
+  'F6',
+  'F7',
+  'F8',
+  'F9',
+  'F10',
+  'F11',
+  'F12'
+]);
+
+export function isBridgedTerminalKey(
+  e: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'metaKey' | 'ctrlKey' | 'altKey'> & {
+    isComposing?: boolean;
+  }
+): boolean {
+  if (e.isComposing || e.metaKey) return false;
+  if (
+    e.key === 'Control' ||
+    e.key === 'Alt' ||
+    e.key === 'Shift' ||
+    e.key === 'Meta' ||
+    e.key === 'CapsLock' ||
+    e.key === 'OS' ||
+    e.key === 'Dead' ||
+    e.key === 'Unidentified'
+  ) {
+    return false;
+  }
+  if (e.key.length === 1) return true;
+  return TERMINAL_SPECIAL_KEYS.has(e.key);
+}
+
 let lastKeyboardActivationAt = 0;
 
 /**
@@ -138,10 +238,172 @@ export function focusPageOrPlayerInDocument(): boolean {
     active = document.activeElement as HTMLElement | null;
   }
 
-  // Never steal cursor/focus if the page already has a focused input, editor, iframe, or control
+  const isVisibleElement = (el: HTMLElement): boolean => {
+    if (el.closest('[hidden]')) return false;
+    const ownerWin = el.ownerDocument?.defaultView || window;
+    const style = ownerWin.getComputedStyle ? ownerWin.getComputedStyle(el) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    return true;
+  };
+
+  const focusSafely = (el: HTMLElement, dispatchFocusIfUnfocused: boolean = false): boolean => {
+    if (!el.hasAttribute('tabindex') && el.tabIndex < 0) {
+      el.tabIndex = -1;
+    }
+    const ownerDoc = el.ownerDocument || document;
+    const ownerWin = ownerDoc.defaultView || window;
+    try {
+      ownerWin.focus();
+    } catch {
+      // ignore
+    }
+    try {
+      el.focus({ preventScroll: true });
+      if (
+        dispatchFocusIfUnfocused &&
+        ownerDoc.activeElement === el &&
+        typeof ownerDoc.hasFocus === 'function' &&
+        !ownerDoc.hasFocus() &&
+        typeof FocusEvent === 'function'
+      ) {
+        el.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const isTerminalElement = (el: HTMLElement | null): boolean => {
+    if (!el) return false;
+    if (el.classList?.contains('xterm-helper-textarea')) return true;
+    if (el.tagName === 'X-SCREEN') return true;
+    const roleDesc = (el.getAttribute?.('aria-roledescription') || '').toLowerCase();
+    if (roleDesc === 'terminal') return true;
+    const ariaLabel = (el.getAttribute?.('aria-label') || '').toLowerCase();
+    const role = (el.getAttribute?.('role') || '').toLowerCase();
+    if ((el.tagName === 'TEXTAREA' || role === 'textbox') && ariaLabel.includes('terminal')) {
+      return true;
+    }
+    if (
+      el.tagName === 'TEXTAREA' &&
+      Boolean(
+        el.closest?.(
+          '.xterm, .xterm-screen, [aria-roledescription="terminal" i], [data-terminal], .terminal, #terminal, .terminal-container, .terminal-wrapper, [data-testid*="terminal" i]'
+        )
+      )
+    ) {
+      return true;
+    }
+    return Boolean(
+      el.closest?.('.xterm, [aria-roledescription="terminal" i], [data-terminal]')
+    );
+  };
+
+  const findTerminalTarget = (rootDoc: Document): HTMLElement | null => {
+    const selectors = [
+      'textarea.xterm-helper-textarea',
+      '.xterm textarea',
+      'x-screen[contenteditable], x-screen[tabindex], x-screen',
+      'textarea[aria-roledescription="terminal" i], [aria-roledescription="terminal" i] textarea',
+      'textarea[aria-label*="terminal" i], [role="textbox"][aria-label*="terminal" i]',
+      '[data-terminal] textarea, .terminal-wrapper textarea, .terminal-container textarea, .terminal textarea, #terminal textarea, [data-testid*="terminal" i] textarea',
+      '.xterm, [aria-roledescription="terminal" i], [data-terminal], .terminal[tabindex], #terminal[tabindex]'
+    ];
+
+    const collectRoots = (root: Document | ShadowRoot, out: Array<Document | ShadowRoot>) => {
+      out.push(root);
+      const all = root.querySelectorAll('*');
+      for (let i = 0; i < all.length; i++) {
+        const sr = (all[i] as HTMLElement).shadowRoot;
+        if (sr) {
+          collectRoots(sr, out);
+        }
+      }
+    };
+
+    const roots: Array<Document | ShadowRoot> = [];
+    collectRoots(rootDoc, roots);
+
+    const isContainerUsable = (el: HTMLElement): boolean => {
+      const container =
+        el.closest<HTMLElement>(
+          '.xterm, [aria-roledescription="terminal" i], [data-terminal], .terminal-wrapper, .terminal-container, .terminal, #terminal'
+        ) || el;
+      if (!isVisibleElement(container)) return false;
+      const rect = container.getBoundingClientRect?.();
+      if (rect && (rect.width > 0 || rect.height > 0)) {
+        if (rect.width < 80 || rect.height < 40) return false;
+      }
+      return true;
+    };
+
+    for (const sel of selectors) {
+      let bestEl: HTMLElement | null = null;
+      let bestScore = -1;
+      for (const r of roots) {
+        const matches = Array.from(r.querySelectorAll<HTMLElement>(sel));
+        for (const el of matches) {
+          if (!isContainerUsable(el)) continue;
+          const container =
+            el.closest<HTMLElement>(
+              '.xterm, [aria-roledescription="terminal" i], [data-terminal], .terminal-wrapper, .terminal-container, .terminal, #terminal'
+            ) || el;
+          const rect = container.getBoundingClientRect?.();
+          const area = rect ? rect.width * rect.height : 0;
+          const hasFocusClass = container.classList?.contains('focus') ? 1_000_000 : 0;
+          const score = hasFocusClass + area;
+          if (score > bestScore) {
+            bestScore = score;
+            bestEl = el;
+          }
+        }
+      }
+      if (bestEl) return bestEl;
+    }
+
+    // Check accessible same-origin iframes
+    const iframes = Array.from(rootDoc.querySelectorAll('iframe'));
+    for (const frame of iframes) {
+      if (!isVisibleElement(frame)) continue;
+      try {
+        const frameDoc = frame.contentDocument;
+        if (frameDoc) {
+          const found = findTerminalTarget(frameDoc);
+          if (found) return found;
+        }
+      } catch {
+        // Cross-origin iframe; handled separately by allFrames executeScript
+      }
+    }
+
+    return null;
+  };
+
+  // If the page already has a focused terminal element, re-assert focus cleanly without stealing from other controls
   const isIdleBody =
     !active || active === document.body || active === document.documentElement;
   if (!isIdleBody) {
+    let deepActive: HTMLElement | null = active;
+    while (deepActive && deepActive.shadowRoot && deepActive.shadowRoot.activeElement) {
+      deepActive = deepActive.shadowRoot.activeElement as HTMLElement;
+    }
+    if (isTerminalElement(deepActive)) {
+      return focusSafely(deepActive!, true);
+    }
+    if (deepActive && deepActive.tagName === 'IFRAME') {
+      try {
+        const frameDoc = (deepActive as HTMLIFrameElement).contentDocument;
+        if (frameDoc) {
+          const frameTerminal = findTerminalTarget(frameDoc);
+          if (frameTerminal) {
+            return focusSafely(frameTerminal, true);
+          }
+        }
+      } catch {
+        // Cross-origin iframe
+      }
+    }
     return false;
   }
 
@@ -159,25 +421,6 @@ export function focusPageOrPlayerInDocument(): boolean {
   const isYouTubeWatch =
     isYouTube &&
     (path === '/watch' || path.startsWith('/embed/') || path.startsWith('/live/'));
-
-  const isVisibleElement = (el: HTMLElement): boolean => {
-    if (el.closest('[hidden]')) return false;
-    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
-    return true;
-  };
-
-  const focusSafely = (el: HTMLElement): boolean => {
-    if (!el.hasAttribute('tabindex') && el.tabIndex < 0) {
-      el.tabIndex = -1;
-    }
-    try {
-      el.focus({ preventScroll: true });
-      return true;
-    } catch {
-      return false;
-    }
-  };
 
   if (isYouTubeShorts || isYouTubeWatch) {
     const preferred = isYouTubeShorts
@@ -228,6 +471,423 @@ export function focusPageOrPlayerInDocument(): boolean {
     const targetVideo = qualifyingVideos[0].video;
     const wrapper = targetVideo.closest<HTMLElement>('.html5-video-player, .video-js, .plyr');
     return focusSafely(wrapper || targetVideo);
+  }
+
+  const terminalTarget = findTerminalTarget(document);
+  if (terminalTarget) {
+    return focusSafely(terminalTarget, true);
+  }
+
+  return false;
+}
+
+/**
+ * Self-contained function executed across all frames (`allFrames: true`) to detect
+ * and focus a visible web terminal (xterm.js, hterm, VS Code / Cloud Shell / Jupyter / ttyd).
+ * IMPORTANT: Must not reference any outer module closures.
+ */
+export function focusTerminalInDocument(): boolean {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return false;
+
+  const isVisibleElement = (el: HTMLElement): boolean => {
+    if (el.closest('[hidden]')) return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    return true;
+  };
+
+  const isTerminalElement = (el: HTMLElement | null): boolean => {
+    if (!el) return false;
+    if (el.classList?.contains('xterm-helper-textarea')) return true;
+    if (el.tagName === 'X-SCREEN') return true;
+    const roleDesc = (el.getAttribute?.('aria-roledescription') || '').toLowerCase();
+    if (roleDesc === 'terminal') return true;
+    const ariaLabel = (el.getAttribute?.('aria-label') || '').toLowerCase();
+    const role = (el.getAttribute?.('role') || '').toLowerCase();
+    if ((el.tagName === 'TEXTAREA' || role === 'textbox') && ariaLabel.includes('terminal')) {
+      return true;
+    }
+    if (
+      el.tagName === 'TEXTAREA' &&
+      Boolean(
+        el.closest?.(
+          '.xterm, .xterm-screen, [aria-roledescription="terminal" i], [data-terminal], .terminal, #terminal, .terminal-container, .terminal-wrapper, [data-testid*="terminal" i]'
+        )
+      )
+    ) {
+      return true;
+    }
+    return Boolean(
+      el.closest?.('.xterm, [aria-roledescription="terminal" i], [data-terminal]')
+    );
+  };
+
+  const focusTerminalEl = (el: HTMLElement): boolean => {
+    if (!el.hasAttribute('tabindex') && el.tabIndex < 0) {
+      el.tabIndex = -1;
+    }
+    try {
+      window.focus();
+    } catch {
+      // ignore
+    }
+    try {
+      el.focus({ preventScroll: true });
+      if (
+        document.activeElement === el &&
+        typeof document.hasFocus === 'function' &&
+        !document.hasFocus() &&
+        typeof FocusEvent === 'function'
+      ) {
+        el.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  let active = document.activeElement as HTMLElement | null;
+  if (active && active.id === 'arctic-edge-trigger-host' && typeof active.blur === 'function') {
+    active.blur();
+    active = document.activeElement as HTMLElement | null;
+  }
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+    active = active.shadowRoot.activeElement as HTMLElement;
+  }
+
+  if (isTerminalElement(active)) {
+    return focusTerminalEl(active!);
+  }
+
+  // Never steal focus from a non-terminal input/editor already focused in this frame
+  const isIdleBody =
+    !active || active === document.body || active === document.documentElement;
+  if (!isIdleBody) {
+    return false;
+  }
+
+  const selectors = [
+    'textarea.xterm-helper-textarea',
+    '.xterm textarea',
+    'x-screen[contenteditable], x-screen[tabindex], x-screen',
+    'textarea[aria-roledescription="terminal" i], [aria-roledescription="terminal" i] textarea',
+    'textarea[aria-label*="terminal" i], [role="textbox"][aria-label*="terminal" i]',
+    '[data-terminal] textarea, .terminal-wrapper textarea, .terminal-container textarea, .terminal textarea, #terminal textarea, [data-testid*="terminal" i] textarea',
+    '.xterm, [aria-roledescription="terminal" i], [data-terminal], .terminal[tabindex], #terminal[tabindex]'
+  ];
+
+  const collectRoots = (root: Document | ShadowRoot, out: Array<Document | ShadowRoot>) => {
+    out.push(root);
+    const all = root.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) {
+      const sr = (all[i] as HTMLElement).shadowRoot;
+      if (sr) {
+        collectRoots(sr, out);
+      }
+    }
+  };
+
+  const roots: Array<Document | ShadowRoot> = [];
+  collectRoots(document, roots);
+
+  for (const sel of selectors) {
+    let bestEl: HTMLElement | null = null;
+    let bestScore = -1;
+    for (const r of roots) {
+      const matches = Array.from(r.querySelectorAll<HTMLElement>(sel));
+      for (const el of matches) {
+        const container =
+          el.closest<HTMLElement>(
+            '.xterm, [aria-roledescription="terminal" i], [data-terminal], .terminal-wrapper, .terminal-container, .terminal, #terminal'
+          ) || el;
+        if (!isVisibleElement(container)) continue;
+        const rect = container.getBoundingClientRect?.();
+        if (rect && (rect.width > 0 || rect.height > 0)) {
+          if (rect.width < 80 || rect.height < 40) continue;
+        }
+        const area = rect ? rect.width * rect.height : 0;
+        const hasFocusClass = container.classList?.contains('focus') ? 1_000_000 : 0;
+        const score = hasFocusClass + area;
+        if (score > bestScore) {
+          bestScore = score;
+          bestEl = el;
+        }
+      }
+    }
+    if (bestEl) {
+      return focusTerminalEl(bestEl);
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Self-contained function executed across all frames to deliver a bridged terminal keystroke
+ * from the Side Panel into the active web terminal when Chrome keeps OS focus in sidepanel.html.
+ * IMPORTANT: Must not reference any outer module closures.
+ */
+export function handleForwardedTerminalKeyInDocument(
+  payload: ForwardedTerminalKeyPayload
+): boolean {
+  if (typeof document === 'undefined' || typeof window === 'undefined' || !payload) {
+    return false;
+  }
+
+  const isVisibleElement = (el: HTMLElement): boolean => {
+    if (el.closest('[hidden]')) return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    return true;
+  };
+
+  const isTerminalElement = (el: HTMLElement | null): boolean => {
+    if (!el) return false;
+    if (el.classList?.contains('xterm-helper-textarea')) return true;
+    if (el.tagName === 'X-SCREEN') return true;
+    const roleDesc = (el.getAttribute?.('aria-roledescription') || '').toLowerCase();
+    if (roleDesc === 'terminal') return true;
+    const ariaLabel = (el.getAttribute?.('aria-label') || '').toLowerCase();
+    const role = (el.getAttribute?.('role') || '').toLowerCase();
+    if ((el.tagName === 'TEXTAREA' || role === 'textbox') && ariaLabel.includes('terminal')) {
+      return true;
+    }
+    if (
+      el.tagName === 'TEXTAREA' &&
+      Boolean(
+        el.closest?.(
+          '.xterm, .xterm-screen, [aria-roledescription="terminal" i], [data-terminal], .terminal, #terminal, .terminal-container, .terminal-wrapper, [data-testid*="terminal" i]'
+        )
+      )
+    ) {
+      return true;
+    }
+    return Boolean(
+      el.closest?.('.xterm, [aria-roledescription="terminal" i], [data-terminal]')
+    );
+  };
+
+  let active = document.activeElement as HTMLElement | null;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+    active = active.shadowRoot.activeElement as HTMLElement;
+  }
+
+  let target: HTMLElement | null = isTerminalElement(active) ? active : null;
+
+  if (!target) {
+    const selectors = [
+      'textarea.xterm-helper-textarea',
+      '.xterm textarea',
+      'x-screen[contenteditable], x-screen[tabindex], x-screen',
+      'textarea[aria-roledescription="terminal" i], [aria-roledescription="terminal" i] textarea',
+      'textarea[aria-label*="terminal" i], [role="textbox"][aria-label*="terminal" i]',
+      '[data-terminal] textarea, .terminal-wrapper textarea, .terminal-container textarea, .terminal textarea, #terminal textarea, [data-testid*="terminal" i] textarea',
+      '.xterm, [aria-roledescription="terminal" i], [data-terminal], .terminal[tabindex], #terminal[tabindex]'
+    ];
+
+    const collectRoots = (root: Document | ShadowRoot, out: Array<Document | ShadowRoot>) => {
+      out.push(root);
+      const all = root.querySelectorAll('*');
+      for (let i = 0; i < all.length; i++) {
+        const sr = (all[i] as HTMLElement).shadowRoot;
+        if (sr) {
+          collectRoots(sr, out);
+        }
+      }
+    };
+
+    const roots: Array<Document | ShadowRoot> = [];
+    collectRoots(document, roots);
+
+    for (const sel of selectors) {
+      for (const r of roots) {
+        const matches = Array.from(r.querySelectorAll<HTMLElement>(sel));
+        for (const el of matches) {
+          const container =
+            el.closest<HTMLElement>(
+              '.xterm, [aria-roledescription="terminal" i], [data-terminal], .terminal-wrapper, .terminal-container, .terminal, #terminal'
+            ) || el;
+          if (!isVisibleElement(container)) continue;
+          const rect = container.getBoundingClientRect?.();
+          if (rect && (rect.width > 0 || rect.height > 0)) {
+            if (rect.width < 80 || rect.height < 40) continue;
+          }
+          target = el;
+          break;
+        }
+        if (target) break;
+      }
+      if (target) break;
+    }
+  }
+
+  if (!target) return false;
+
+  if (!target.hasAttribute('tabindex') && target.tabIndex < 0) {
+    target.tabIndex = -1;
+  }
+  try {
+    target.focus({ preventScroll: true });
+  } catch {
+    // ignore
+  }
+
+  const fallbackKeyCodeMap: Record<string, number> = {
+    Backspace: 8,
+    Tab: 9,
+    Enter: 13,
+    Escape: 27,
+    ' ': 32,
+    PageUp: 33,
+    PageDown: 34,
+    End: 35,
+    Home: 36,
+    ArrowLeft: 37,
+    ArrowUp: 38,
+    ArrowRight: 39,
+    ArrowDown: 40,
+    Insert: 45,
+    Delete: 46
+  };
+  const keyCode =
+    payload.keyCode ||
+    fallbackKeyCodeMap[payload.key] ||
+    (payload.key.length === 1 ? payload.key.toUpperCase().charCodeAt(0) : 0);
+
+  const keyDownEv = new KeyboardEvent('keydown', {
+    key: payload.key,
+    code: payload.code,
+    keyCode,
+    which: keyCode,
+    ctrlKey: Boolean(payload.ctrlKey),
+    altKey: Boolean(payload.altKey),
+    shiftKey: Boolean(payload.shiftKey),
+    metaKey: Boolean(payload.metaKey),
+    bubbles: true,
+    cancelable: true
+  });
+  target.dispatchEvent(keyDownEv);
+
+  if (
+    !keyDownEv.defaultPrevented &&
+    payload.key.length === 1 &&
+    !payload.ctrlKey &&
+    !payload.metaKey &&
+    !payload.altKey
+  ) {
+    const charCode = payload.key.charCodeAt(0);
+    const keyPressEv = new KeyboardEvent('keypress', {
+      key: payload.key,
+      code: payload.code,
+      keyCode: charCode,
+      charCode,
+      which: charCode,
+      shiftKey: Boolean(payload.shiftKey),
+      bubbles: true,
+      cancelable: true
+    });
+    target.dispatchEvent(keyPressEv);
+
+    if (!keyPressEv.defaultPrevented) {
+      if (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') {
+        const textEl = target as HTMLTextAreaElement | HTMLInputElement;
+        textEl.value = `${textEl.value || ''}${payload.key}`;
+      }
+      try {
+        target.dispatchEvent(
+          new InputEvent('input', {
+            inputType: 'insertText',
+            data: payload.key,
+            bubbles: true,
+            cancelable: false
+          })
+        );
+      } catch {
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    }
+  }
+
+  const keyUpEv = new KeyboardEvent('keyup', {
+    key: payload.key,
+    code: payload.code,
+    keyCode,
+    which: keyCode,
+    ctrlKey: Boolean(payload.ctrlKey),
+    altKey: Boolean(payload.altKey),
+    shiftKey: Boolean(payload.shiftKey),
+    metaKey: Boolean(payload.metaKey),
+    bubbles: true,
+    cancelable: true
+  });
+  target.dispatchEvent(keyUpEv);
+
+  return true;
+}
+
+/**
+ * Self-contained function executed across all frames to deliver pasted text into
+ * the active web terminal when paste fires inside sidepanel.html.
+ * IMPORTANT: Must not reference any outer module closures.
+ */
+export function handleForwardedTerminalPasteInDocument(text: string): boolean {
+  if (typeof document === 'undefined' || typeof window === 'undefined' || !text) {
+    return false;
+  }
+
+  const isVisibleElement = (el: HTMLElement): boolean => {
+    if (el.closest('[hidden]')) return false;
+    const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false;
+    return true;
+  };
+
+  const selectors = [
+    'textarea.xterm-helper-textarea',
+    '.xterm textarea',
+    'x-screen[contenteditable], x-screen[tabindex], x-screen',
+    'textarea[aria-roledescription="terminal" i], [aria-roledescription="terminal" i] textarea',
+    'textarea[aria-label*="terminal" i], [role="textbox"][aria-label*="terminal" i]',
+    '[data-terminal] textarea, .terminal-wrapper textarea, .terminal-container textarea, .terminal textarea, #terminal textarea, [data-testid*="terminal" i] textarea'
+  ];
+
+  let target: HTMLElement | null = null;
+  for (const sel of selectors) {
+    const matches = Array.from(document.querySelectorAll<HTMLElement>(sel));
+    for (const el of matches) {
+      const container =
+        el.closest<HTMLElement>(
+          '.xterm, [aria-roledescription="terminal" i], [data-terminal], .terminal-wrapper, .terminal-container, .terminal, #terminal'
+        ) || el;
+      if (!isVisibleElement(container)) continue;
+      target = el;
+      break;
+    }
+    if (target) break;
+  }
+
+  if (!target) return false;
+  try {
+    target.focus({ preventScroll: true });
+  } catch {
+    // ignore
+  }
+
+  try {
+    if (typeof ClipboardEvent === 'function' && typeof DataTransfer === 'function') {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      const pasteEv = new ClipboardEvent('paste', {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true
+      });
+      target.dispatchEvent(pasteEv);
+      return true;
+    }
+  } catch {
+    // fall through
   }
 
   return false;
@@ -553,8 +1213,9 @@ export function handleForwardedKeyInDocument(payload: ForwardedKeyPayload): bool
 }
 
 /**
- * Safely focuses the active tab's media player (e.g. YouTube #movie_player) or window
- * when host permissions are granted and the setting is enabled. Never prompts permissions.
+ * Safely focuses the active tab's media player (e.g. YouTube #movie_player), web terminal
+ * (xterm.js, hterm, iframe terminals), or window when host permissions are granted and the
+ * setting is enabled. Never prompts permissions.
  */
 export async function focusActiveMediaOrPageInTab(
   tabId: number,
@@ -574,7 +1235,10 @@ export async function focusActiveMediaOrPageInTab(
     }
   }
 
-  if (!isInjectableWebUrl(resolvedUrl)) return false;
+  if (!isInjectableWebUrl(resolvedUrl)) {
+    setKnownTabHasTerminal(tabId, false);
+    return false;
+  }
 
   const [enabled, hasPerm] = await Promise.all([
     isTabPageFocusSettingEnabled(),
@@ -582,15 +1246,30 @@ export async function focusActiveMediaOrPageInTab(
   ]);
   if (!enabled || !hasPerm) return false;
 
+  let mainFocused = false;
   try {
     const results = await chrome.scripting.executeScript({
       target: { tabId },
       func: focusPageOrPlayerInDocument
     });
-    return Boolean(results?.[0]?.result);
+    mainFocused = Boolean(results?.[0]?.result);
   } catch {
-    return false;
+    mainFocused = false;
   }
+
+  let hasTerminal = false;
+  try {
+    const terminalResults = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: focusTerminalInDocument
+    });
+    hasTerminal = Array.isArray(terminalResults) && terminalResults.some((r) => Boolean(r?.result));
+  } catch {
+    hasTerminal = false;
+  }
+
+  setKnownTabHasTerminal(tabId, hasTerminal);
+  return mainFocused || hasTerminal;
 }
 
 /**
@@ -630,6 +1309,100 @@ export async function forwardKeyToTab(
       args: [payload]
     });
     return Boolean(results?.[0]?.result);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Forwards a terminal keystroke from the Side Panel into the active tab's web terminal
+ * (across main frame and iframes) while Chrome keeps pane focus inside sidepanel.html.
+ */
+export async function forwardTerminalKeyToTab(
+  tabId: number,
+  payload: ForwardedTerminalKeyPayload,
+  tabUrl?: string
+): Promise<boolean> {
+  if (typeof tabId !== 'number' || typeof chrome === 'undefined' || !chrome.scripting?.executeScript) {
+    return false;
+  }
+
+  let resolvedUrl = tabUrl;
+  if (!resolvedUrl && chrome.tabs?.get) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      resolvedUrl = tab?.pendingUrl || tab?.url;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!isInjectableWebUrl(resolvedUrl)) return false;
+
+  const [enabled, hasPerm] = await Promise.all([
+    isTabPageFocusSettingEnabled(),
+    hasPageScriptingPermission()
+  ]);
+  if (!enabled || !hasPerm) return false;
+
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: handleForwardedTerminalKeyInDocument,
+      args: [payload]
+    });
+    const handled = Array.isArray(results) && results.some((r) => Boolean(r?.result));
+    if (!handled) {
+      setKnownTabHasTerminal(tabId, false);
+    }
+    return handled;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Forwards pasted text from the Side Panel into the active tab's web terminal.
+ */
+export async function forwardTerminalPasteToTab(
+  tabId: number,
+  text: string,
+  tabUrl?: string
+): Promise<boolean> {
+  if (
+    !text ||
+    typeof tabId !== 'number' ||
+    typeof chrome === 'undefined' ||
+    !chrome.scripting?.executeScript
+  ) {
+    return false;
+  }
+
+  let resolvedUrl = tabUrl;
+  if (!resolvedUrl && chrome.tabs?.get) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      resolvedUrl = tab?.pendingUrl || tab?.url;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!isInjectableWebUrl(resolvedUrl)) return false;
+
+  const [enabled, hasPerm] = await Promise.all([
+    isTabPageFocusSettingEnabled(),
+    hasPageScriptingPermission()
+  ]);
+  if (!enabled || !hasPerm) return false;
+
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: handleForwardedTerminalPasteInDocument,
+      args: [text]
+    });
+    return Array.isArray(results) && results.some((r) => Boolean(r?.result));
   } catch {
     return false;
   }

@@ -1562,5 +1562,37 @@ describe('newtab url detection and formatting', () => {
         chrome.history.search = originalHistorySearch;
       }
     });
+
+    it('does not select or overwrite the first typed character when mount focus timers or window focus fire', async () => {
+      vi.useFakeTimers();
+      try {
+        render(<App />);
+        const input = screen.getByPlaceholderText(/type > for commands/i) as HTMLInputElement;
+        const selectSpy = vi.spyOn(input, 'select');
+
+        expect(document.activeElement).toBe(input);
+
+        // User immediately types the first letter within 20ms of opening the new tab
+        await act(async () => {
+          vi.advanceTimersByTime(20);
+          fireEvent.change(input, { target: { value: 'g' } });
+          input.setSelectionRange(1, 1);
+        });
+
+        // 50ms, 150ms focus timers and async window focus event fire while user is typing
+        await act(async () => {
+          vi.advanceTimersByTime(200);
+          window.dispatchEvent(new Event('focus'));
+        });
+
+        // Input text must NOT be selected (which would cause the next keystroke to erase 'g')
+        expect(selectSpy).not.toHaveBeenCalled();
+        expect(input.selectionStart).toBe(1);
+        expect(input.selectionEnd).toBe(1);
+        expect(input.value).toBe('g');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

@@ -41,8 +41,13 @@ import { scrollElementIntoContainerView } from './utils/scrollIntoView';
 import {
   focusActiveMediaOrPageInTab,
   forwardKeyToTab,
+  forwardTerminalKeyToTab,
+  forwardTerminalPasteToTab,
+  getKnownTabHasTerminal,
   isBridgedTabKey,
-  isInjectableWebUrl
+  isBridgedTerminalKey,
+  isInjectableWebUrl,
+  subscribeTabTerminalState
 } from './utils/tabPageFocus';
 import {
   HIGHLIGHTS_STORAGE_KEY,
@@ -135,6 +140,7 @@ export const App: React.FC = () => {
     reconcileTabsWithBookmarks,
     createNewTab,
     focusTab,
+    getMostRecentTabIdForSpace,
     handleRowClick,
     handleFaviconClick,
     handleFaviconDoubleClick,
@@ -148,6 +154,7 @@ export const App: React.FC = () => {
     duplicateTab,
     reloadTab,
     reloadActiveTab,
+    stopLoadingActiveTab,
     isActiveTabLoading,
     activeTabUrl,
     activeTabTitle,
@@ -242,17 +249,25 @@ export const App: React.FC = () => {
   const lastExpandedRevealNonceRef = React.useRef<number>(0);
   const prevSidebarActiveTabIdRef = React.useRef<number | null | undefined>(undefined);
   const pendingBookmarkScrollIdRef = React.useRef<string | null>(null);
+  const activateSpaceMruTabRef = React.useRef<((spaceId: string) => Promise<void>) | null>(null);
 
   // Section Collapsed States
   const [collapsedSections, setCollapsedSections] = useState<{
     quickAccess: boolean;
     workspace: boolean;
+    workspaceBySpaceId?: Record<string, boolean>;
     todayTabs: boolean;
   }>({
     quickAccess: false,
     workspace: false,
+    workspaceBySpaceId: {},
     todayTabs: false
   });
+
+  const isActiveSpaceCollapsed =
+    collapsedSections.workspaceBySpaceId !== undefined
+      ? Boolean(collapsedSections.workspaceBySpaceId[activeSpaceId])
+      : Boolean(collapsedSections.workspace);
 
   useEffect(() => {
     void hydrateFaviconCache();
@@ -321,13 +336,21 @@ export const App: React.FC = () => {
           setSidebarDockSide(res.sidebarDockSide);
         }
         if (res.collapsedSections && typeof res.collapsedSections === 'object') {
+          const incoming = res.collapsedSections as Partial<{
+            quickAccess: boolean;
+            workspace: boolean;
+            workspaceBySpaceId: Record<string, boolean>;
+            todayTabs: boolean;
+          }>;
           setCollapsedSections((prev) => ({
             ...prev,
-            ...(res.collapsedSections as Partial<{
-              quickAccess: boolean;
-              workspace: boolean;
-              todayTabs: boolean;
-            }>)
+            ...incoming,
+            workspaceBySpaceId:
+              incoming.workspaceBySpaceId && typeof incoming.workspaceBySpaceId === 'object'
+                ? { ...incoming.workspaceBySpaceId }
+                : incoming.workspace !== undefined
+                ? undefined
+                : prev.workspaceBySpaceId
           }));
         }
         if (res.openArcticSettings) {
@@ -403,13 +426,21 @@ export const App: React.FC = () => {
           setSidebarDockSide(changes.sidebarDockSide.newValue);
         }
         if (changes.collapsedSections && changes.collapsedSections.newValue && typeof changes.collapsedSections.newValue === 'object') {
+          const incoming = changes.collapsedSections.newValue as Partial<{
+            quickAccess: boolean;
+            workspace: boolean;
+            workspaceBySpaceId: Record<string, boolean>;
+            todayTabs: boolean;
+          }>;
           setCollapsedSections((prev) => ({
             ...prev,
-            ...(changes.collapsedSections.newValue as Partial<{
-              quickAccess: boolean;
-              workspace: boolean;
-              todayTabs: boolean;
-            }>)
+            ...incoming,
+            workspaceBySpaceId:
+              incoming.workspaceBySpaceId && typeof incoming.workspaceBySpaceId === 'object'
+                ? { ...incoming.workspaceBySpaceId }
+                : incoming.workspace !== undefined
+                ? undefined
+                : prev.workspaceBySpaceId
           }));
         }
         if (changes.openArcticSettings && changes.openArcticSettings.newValue) {
@@ -425,11 +456,19 @@ export const App: React.FC = () => {
 
     const handleRuntimeMessage = (message: {
       type?: string;
+      spaceId?: string;
       revealTabId?: number;
       revealBookmarkId?: string;
     }) => {
       if (message && message.type === 'OPEN_ARCTIC_SETTINGS') {
         setIsSettingsOpen(true);
+      }
+      if (
+        message &&
+        message.type === 'ACTIVATE_SPACE_MRU_TAB' &&
+        typeof message.spaceId === 'string'
+      ) {
+        void activateSpaceMruTabRef.current?.(message.spaceId);
       }
       if (
         message &&
@@ -512,16 +551,36 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const toggleSectionCollapse = useCallback((section: 'quickAccess' | 'workspace' | 'todayTabs') => {
-    setCollapsedSections((prev) => {
-      const updated = {
-        ...prev,
-        [section]: !prev[section]
-      };
-      chrome.storage.local.set({ collapsedSections: updated } as LocalSettings);
-      return updated;
-    });
-  }, []);
+  const toggleSectionCollapse = useCallback(
+    (section: 'quickAccess' | 'workspace' | 'todayTabs') => {
+      setCollapsedSections((prev) => {
+        if (section === 'workspace') {
+          const currentBySpace = prev.workspaceBySpaceId ?? {};
+          const wasCollapsed =
+            prev.workspaceBySpaceId !== undefined
+              ? Boolean(currentBySpace[activeSpaceId])
+              : Boolean(prev.workspace);
+          const updated = {
+            ...prev,
+            workspace: false,
+            workspaceBySpaceId: {
+              ...currentBySpace,
+              [activeSpaceId]: !wasCollapsed
+            }
+          };
+          chrome.storage.local.set({ collapsedSections: updated } as LocalSettings);
+          return updated;
+        }
+        const updated = {
+          ...prev,
+          [section]: !prev[section]
+        };
+        chrome.storage.local.set({ collapsedSections: updated } as LocalSettings);
+        return updated;
+      });
+    },
+    [activeSpaceId]
+  );
 
   const handleToggleQuickAccessDensity = useCallback((mode: 'relaxed' | 'compact') => {
     setQuickAccessDensity(mode);
@@ -1148,8 +1207,20 @@ export const App: React.FC = () => {
       );
       if (!isQuickAccessTarget) {
         setCollapsedSections((prev) => {
-          if (!prev.workspace) return prev;
-          const updated = { ...prev, workspace: false };
+          const currentBySpace = prev.workspaceBySpaceId ?? {};
+          const wasCollapsed =
+            prev.workspaceBySpaceId !== undefined
+              ? Boolean(currentBySpace[activeSpaceId])
+              : Boolean(prev.workspace);
+          if (!wasCollapsed) return prev;
+          const updated = {
+            ...prev,
+            workspace: false,
+            workspaceBySpaceId: {
+              ...currentBySpace,
+              [activeSpaceId]: false
+            }
+          };
           chrome.storage.local.set({ collapsedSections: updated });
           return updated;
         });
@@ -1176,6 +1247,7 @@ export const App: React.FC = () => {
     allSpaceBookmarkNodes,
     workspaceNode,
     spaces,
+    activeSpaceId,
     activeFolderIds.workspaceId,
     activeFolderIds.quickAccessId,
     expandFoldersById,
@@ -1232,7 +1304,7 @@ export const App: React.FC = () => {
     workspaceBookmarks,
     quickAccessBookmarks,
     collapsedFolderIds,
-    collapsedSections.workspace,
+    isActiveSpaceCollapsed,
     isInitialTabsLoaded,
     loading,
     revealRequest
@@ -1426,50 +1498,120 @@ export const App: React.FC = () => {
   useFlipAnimation(
     workspaceListRef,
     workspaceOrderSignature,
-    `${activeSpaceId}:${tabsDensity}:${collapsedSections.workspace ? '1' : '0'}`
+    `${activeSpaceId}:${tabsDensity}:${isActiveSpaceCollapsed ? '1' : '0'}`
   );
 
-  // Global keyboard shortcuts & active-tab media/scroll keystroke bridge:
+  const [activeTabHasTerminal, setActiveTabHasTerminal] = useState<boolean>(() =>
+    getKnownTabHasTerminal(activeTabId)
+  );
+
+  useEffect(() => {
+    setActiveTabHasTerminal(getKnownTabHasTerminal(activeTabId));
+    return subscribeTabTerminalState((tabId, hasTerminal) => {
+      if (tabId === activeTabId) {
+        setActiveTabHasTerminal(hasTerminal);
+      }
+    });
+  }, [activeTabId]);
+
+  // Global keyboard shortcuts & active-tab media/scroll/terminal keystroke bridge:
   // - Ctrl+T / Cmd+T: New Tab
   // - Ctrl+R / Cmd+R: Reload active web page
-  // - Escape: Clear multi-selection
-  // - Media & scroll keys (when sidepanel.html body has idle focus): forwarded to active tab
+  // - Escape: Clear multi-selection (or forward to active terminal when nothing is selected)
+  // - Terminal & media/scroll keys (when sidepanel.html body has idle focus): forwarded to active tab
   useEffect(() => {
+    const isMac =
+      typeof navigator !== 'undefined' &&
+      /mac/i.test(navigator.platform || navigator.userAgent || '');
+
+    const hasModalOrEditorOpen =
+      isSettingsOpen ||
+      isScratchpadOpen ||
+      isUrlEditorOpen ||
+      Boolean(contextMenu) ||
+      Boolean(activeReminderTarget) ||
+      showEdgeTriggerPrompt ||
+      Boolean(editingTarget) ||
+      isRenamingWorkspace ||
+      isCreatingRootFolder;
+
+    const isTerminalBridgeActive = () => {
+      const activeEl = document.activeElement;
+      const isIdleSidebarBody =
+        !activeEl || activeEl === document.body || activeEl === document.documentElement;
+      return (
+        isIdleSidebarBody &&
+        !hasModalOrEditorOpen &&
+        activeTabHasTerminal &&
+        tabPageFocusEnabled &&
+        hasEdgeHostPermission &&
+        typeof activeTabId === 'number' &&
+        isInjectableWebUrl(effectiveActiveTabUrl)
+      );
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 't') {
+      const terminalReady = isTerminalBridgeActive();
+      const allowCtrlTerminalOverride = terminalReady && isMac && e.ctrlKey && !e.metaKey;
+
+      if (!allowCtrlTerminalOverride && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 't') {
         e.preventDefault();
         createNewTab();
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'r') {
+      if (!allowCtrlTerminalOverride && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'r') {
         e.preventDefault();
         reloadActiveTab(e.shiftKey);
         return;
       }
 
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) {
+      if (e.defaultPrevented || e.metaKey || e.isComposing) {
         return;
       }
 
-      if (
-        isSettingsOpen ||
-        isScratchpadOpen ||
-        isUrlEditorOpen ||
-        Boolean(contextMenu) ||
-        Boolean(activeReminderTarget) ||
-        showEdgeTriggerPrompt ||
-        Boolean(editingTarget) ||
-        isRenamingWorkspace ||
-        isCreatingRootFolder
-      ) {
+      if (hasModalOrEditorOpen) {
         return;
       }
 
-      if (e.key === 'Escape') {
-        setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
-        setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
-        lastSelectedBookmarkIdRef.current = null;
-        lastSelectedTabIdRef.current = null;
+      if (e.key === 'Escape' && !e.ctrlKey && !e.altKey) {
+        const hadSelection = selectedBookmarkIds.size > 0 || selectedTabIds.size > 0;
+        if (hadSelection) {
+          setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
+          setSelectedTabIds((prev) => (prev.size === 0 ? prev : new Set()));
+          lastSelectedBookmarkIdRef.current = null;
+          lastSelectedTabIdRef.current = null;
+          return;
+        }
+        if (!terminalReady) {
+          return;
+        }
+      }
+
+      if (terminalReady && isBridgedTerminalKey(e)) {
+        e.preventDefault();
+        const now = Date.now();
+        if (e.repeat && now - lastForwardedKeyAtRef.current < 30) {
+          return;
+        }
+        lastForwardedKeyAtRef.current = now;
+
+        void forwardTerminalKeyToTab(
+          activeTabId as number,
+          {
+            key: e.key,
+            code: e.code,
+            keyCode: e.keyCode || 0,
+            ctrlKey: e.ctrlKey,
+            altKey: e.altKey,
+            shiftKey: e.shiftKey,
+            metaKey: e.metaKey
+          },
+          effectiveActiveTabUrl
+        );
+        return;
+      }
+
+      if (e.ctrlKey || e.altKey) {
         return;
       }
 
@@ -1518,13 +1660,26 @@ export const App: React.FC = () => {
       );
     };
 
+    const handlePaste = (e: ClipboardEvent) => {
+      if (!isTerminalBridgeActive()) return;
+      const text = e.clipboardData?.getData('text/plain');
+      if (!text) return;
+      e.preventDefault();
+      void forwardTerminalPasteToTab(activeTabId as number, text, effectiveActiveTabUrl);
+    };
+
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    window.addEventListener('paste', handlePaste);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('paste', handlePaste);
+    };
   }, [
     createNewTab,
     reloadActiveTab,
     isSettingsOpen,
     isScratchpadOpen,
+    isUrlEditorOpen,
     contextMenu,
     activeReminderTarget,
     showEdgeTriggerPrompt,
@@ -1533,9 +1688,12 @@ export const App: React.FC = () => {
     isCreatingRootFolder,
     tabPageFocusEnabled,
     activeTabId,
+    activeTabHasTerminal,
     effectiveActiveTabUrl,
     hasEdgeHostPermission,
-    hasDismissedPageFocusTip
+    hasDismissedPageFocusTip,
+    selectedBookmarkIds,
+    selectedTabIds
   ]);
 
   const handleOpenContextMenu = useCallback((e: React.MouseEvent, items: ContextMenuItem[]) => {
@@ -1972,8 +2130,8 @@ export const App: React.FC = () => {
   );
 
   const visibleWorkspaceBookmarkIds = useMemo(
-    () => (collapsedSections.workspace ? [] : getVisibleBookmarkIds(workspaceBookmarks)),
-    [collapsedSections.workspace, getVisibleBookmarkIds, workspaceBookmarks]
+    () => (isActiveSpaceCollapsed ? [] : getVisibleBookmarkIds(workspaceBookmarks)),
+    [isActiveSpaceCollapsed, getVisibleBookmarkIds, workspaceBookmarks]
   );
   const visibleWorkspaceBookmarkIdsRef = React.useRef<string[]>(visibleWorkspaceBookmarkIds);
   visibleWorkspaceBookmarkIdsRef.current = visibleWorkspaceBookmarkIds;
@@ -2487,6 +2645,92 @@ export const App: React.FC = () => {
     closeSpaceUnpinnedTabs(ids);
   }, [closeSpaceUnpinnedTabs]);
 
+  const collectBookmarkIdsForSpace = useCallback(
+    (targetSpaceId: string): Set<string> => {
+      const ids = new Set<string>();
+      const targetSpace = spaces.find((s) => s.id === targetSpaceId);
+      const homeSpace = spaces.find((s) => s.id === 'home');
+      const rootsToSearch: chrome.bookmarks.BookmarkTreeNode[] = [...allSpaceBookmarkNodes];
+      if (workspaceNode) rootsToSearch.push(workspaceNode);
+      if (quickAccessNode) rootsToSearch.push(quickAccessNode);
+
+      const findNodeById = (
+        nodes: chrome.bookmarks.BookmarkTreeNode[],
+        targetId: string
+      ): chrome.bookmarks.BookmarkTreeNode | null => {
+        for (const node of nodes) {
+          if (node.id === targetId) return node;
+          if (node.children) {
+            const nested = findNodeById(node.children, targetId);
+            if (nested) return nested;
+          }
+        }
+        return null;
+      };
+
+      const walkLeaves = (
+        node: chrome.bookmarks.BookmarkTreeNode | null,
+        skipFolderId?: string
+      ) => {
+        if (!node) return;
+        if (skipFolderId && node.id === skipFolderId) return;
+        if (node.url) {
+          if (!isScratchpadUrl(node.url) && node.title !== 'Scratchpad Backup') {
+            ids.add(node.id);
+          }
+          return;
+        }
+        if (node.children) {
+          for (const child of node.children) {
+            walkLeaves(child, skipFolderId);
+          }
+        }
+      };
+
+      if (targetSpace?.folderId) {
+        const wsFolder = findNodeById(rootsToSearch, targetSpace.folderId);
+        const skipHomeQa =
+          targetSpace.id !== 'home' && homeSpace?.quickAccessFolderId
+            ? homeSpace.quickAccessFolderId
+            : undefined;
+        walkLeaves(wsFolder, skipHomeQa);
+      }
+
+      const targetQaId = targetSpace?.quickAccessFolderId;
+      const shouldIncludeQa =
+        Boolean(targetQaId) &&
+        (targetSpace?.id === 'home' || targetQaId !== homeSpace?.quickAccessFolderId);
+      if (shouldIncludeQa && targetQaId) {
+        const qaFolder = findNodeById(rootsToSearch, targetQaId);
+        walkLeaves(qaFolder);
+      }
+
+      return ids;
+    },
+    [spaces, allSpaceBookmarkNodes, workspaceNode, quickAccessNode]
+  );
+
+  const activateSpaceMruTab = useCallback(
+    async (spaceId: string) => {
+      const spaceBookmarkIds = collectBookmarkIdsForSpace(spaceId);
+      const mruTabId = getMostRecentTabIdForSpace(spaceId, spaceBookmarkIds);
+      if (typeof mruTabId === 'number' && mruTabId !== activeTabId) {
+        await focusTab(mruTabId);
+      }
+    },
+    [activeTabId, collectBookmarkIdsForSpace, focusTab, getMostRecentTabIdForSpace]
+  );
+  activateSpaceMruTabRef.current = activateSpaceMruTab;
+
+  const handleSelectSpace = useCallback(
+    async (spaceId: string) => {
+      const selectPromise = selectSpace(spaceId);
+      await activateSpaceMruTab(spaceId);
+      await selectPromise;
+    },
+    [activateSpaceMruTab, selectSpace]
+  );
+
   const handleCreateNewTabInActiveSpace = useCallback(() => {
     createNewTab(undefined, activeSpaceId);
   }, [createNewTab, activeSpaceId]);
@@ -2608,6 +2852,7 @@ export const App: React.FC = () => {
         activeTabUrl={activeTabUrl}
         isActiveTabLoading={isActiveTabLoading}
         onReloadActiveTab={reloadActiveTab}
+        onStopLoadingActiveTab={stopLoadingActiveTab}
         onNavigateActiveTab={navigateActiveTab}
         onOpenUrlEditor={handleOpenHeaderUrlEditor}
         onGoBackActiveTab={goBackActiveTab}
@@ -2882,21 +3127,21 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={() => toggleSectionCollapse('workspace')}
                 title={
-                  collapsedSections.workspace
+                  isActiveSpaceCollapsed
                     ? `Expand ${spaceDisplayTitle}`
                     : `Collapse ${spaceDisplayTitle}`
                 }
                 aria-label={
-                  collapsedSections.workspace
+                  isActiveSpaceCollapsed
                     ? `Expand ${spaceDisplayTitle}`
                     : `Collapse ${spaceDisplayTitle}`
                 }
-                aria-expanded={!collapsedSections.workspace}
+                aria-expanded={!isActiveSpaceCollapsed}
                 className="flex items-center p-1 -ml-1 rounded-md text-zinc-400 dark:text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-black/5 dark:hover:bg-white/10 transition-colors flex-shrink-0"
               >
                 <ChevronDown
                   className={`w-3 h-3 transition-transform duration-150 ${
-                    collapsedSections.workspace ? '-rotate-90' : 'rotate-0'
+                    isActiveSpaceCollapsed ? '-rotate-90' : 'rotate-0'
                   }`}
                 />
               </button>
@@ -2957,7 +3202,7 @@ export const App: React.FC = () => {
                 title={`Create New Folder in ${spaceDisplayTitle}`}
                 aria-label="New folder"
                 onClick={() => {
-                  if (collapsedSections.workspace) {
+                  if (isActiveSpaceCollapsed) {
                     toggleSectionCollapse('workspace');
                   }
                   setIsCreatingRootFolder(true);
@@ -2970,7 +3215,7 @@ export const App: React.FC = () => {
           </div>
 
           {/* Render Vertical Tree in Grouped Card (5a) */}
-          {!collapsedSections.workspace && (
+          {!isActiveSpaceCollapsed && (
             <>
               <div
                 ref={workspaceListRef}
@@ -3308,7 +3553,7 @@ export const App: React.FC = () => {
       <SpacesSwitcher
         spaces={spaces}
         activeSpaceId={activeSpaceId}
-        onSelectSpace={selectSpace}
+        onSelectSpace={handleSelectSpace}
         onCreateSpace={createSpace}
         onRenameSpace={renameSpace}
         onDeleteSpace={deleteSpace}

@@ -11,6 +11,7 @@ import {
 import { captureVerifiedTabFavicon } from '../utils/faviconCache';
 import {
   blurSidebarActiveElementIfPointer,
+  clearKnownTabTerminalState,
   focusActiveMediaOrPageInTab
 } from '../utils/tabPageFocus';
 import { hasTextFragment, scrollToHighlightInTab } from '../utils/highlight';
@@ -138,6 +139,8 @@ export function useTabBindings(activeSpaceId: string = 'home') {
   windowTabsRef.current = windowTabs;
   const [isInitialTabsLoaded, setIsInitialTabsLoaded] = useState<boolean>(false);
   const [tabSpaceByTabId, setTabSpaceByTabId] = useState<Record<number, string>>({});
+  const tabSpaceByTabIdRef = useRef<Record<number, string>>({});
+  tabSpaceByTabIdRef.current = tabSpaceByTabId;
   const [customTabTitles, setCustomTabTitles] = useState<Record<number, string>>({});
   const customTabTitlesRef = useRef<Record<number, string>>({});
   customTabTitlesRef.current = customTabTitles;
@@ -155,9 +158,39 @@ export function useTabBindings(activeSpaceId: string = 'home') {
   const closingTabIdsRef = useRef<Set<number>>(new Set());
   const faviconRevByTabIdRef = useRef<Record<number, number>>({});
   const tabOpenedAtRef = useRef<Record<number, number>>({});
+  const tabLastActivatedAtRef = useRef<Record<number, number>>({});
+  const lastActivationSeqRef = useRef<number>(0);
+  const lastRecordedActiveTabIdRef = useRef<number | null>(null);
   const recentTabResetRef = useRef<Map<number, { url: string; at: number }>>(new Map());
   const refreshTabsSeqRef = useRef<number>(0);
   const [fileAccessNoticeVisible, setFileAccessNoticeVisible] = useState<boolean>(false);
+
+  const recordTabActivation = useCallback((tabId: number) => {
+    if (
+      lastRecordedActiveTabIdRef.current === tabId &&
+      tabLastActivatedAtRef.current[tabId] !== undefined
+    ) {
+      return;
+    }
+    lastRecordedActiveTabIdRef.current = tabId;
+    const now = Date.now();
+    const stamped = now > lastActivationSeqRef.current ? now : lastActivationSeqRef.current + 1;
+    lastActivationSeqRef.current = stamped;
+    tabLastActivatedAtRef.current[tabId] = stamped;
+    if (chrome?.storage?.session?.set) {
+      void Promise.resolve(
+        chrome.storage.session.set({
+          tabLastActivatedAt: { ...tabLastActivatedAtRef.current }
+        })
+      ).catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof activeTabId === 'number') {
+      recordTabActivation(activeTabId);
+    }
+  }, [activeTabId, recordTabActivation]);
 
   const markRecentTabReset = useCallback((tabId: number, url: string) => {
     const now = Date.now();
@@ -304,7 +337,8 @@ export function useTabBindings(activeSpaceId: string = 'home') {
           'bindingsByBookmarkId',
           'bookmarkIdByTabId',
           'customTabTitles',
-          'unpinnedTabIds'
+          'unpinnedTabIds',
+          'tabLastActivatedAt'
         ]),
         chrome.storage.local.get(['autoArchiveInterval', 'tabOpenedAt', 'tabSpaceByTabId'])
       ]);
@@ -348,6 +382,39 @@ export function useTabBindings(activeSpaceId: string = 'home') {
       }
       if (unpinnedPruned) {
         void syncUnpinnedTabIdsSession();
+      }
+
+      // Hydrate & prune per-tab last-activated timestamps from session storage
+      const storedActivated =
+        (sessionData.tabLastActivatedAt as Record<string, number> | undefined) || {};
+      const mergedActivated: Record<number, number> = {};
+      let activatedDirty = false;
+      for (const [tIdStr, ts] of Object.entries(storedActivated)) {
+        const tId = Number(tIdStr);
+        if (openTabIdSet.has(tId) && typeof ts === 'number' && Number.isFinite(ts)) {
+          mergedActivated[tId] = ts;
+        } else {
+          activatedDirty = true;
+        }
+      }
+      for (const [tIdStr, ts] of Object.entries(tabLastActivatedAtRef.current)) {
+        const tId = Number(tIdStr);
+        if (openTabIdSet.has(tId) && typeof ts === 'number' && Number.isFinite(ts)) {
+          mergedActivated[tId] = Math.max(mergedActivated[tId] || 0, ts);
+        } else {
+          activatedDirty = true;
+        }
+      }
+      let maxActivatedTs = lastActivationSeqRef.current;
+      for (const ts of Object.values(mergedActivated)) {
+        if (ts > maxActivatedTs) maxActivatedTs = ts;
+      }
+      lastActivationSeqRef.current = maxActivatedTs;
+      tabLastActivatedAtRef.current = mergedActivated;
+      if (activatedDirty && chrome?.storage?.session?.set) {
+        void Promise.resolve(
+          chrome.storage.session.set({ tabLastActivatedAt: { ...mergedActivated } })
+        ).catch(() => {});
       }
 
       // Re-merge with latest in-memory refs so a concurrent reconcileTabsWithBookmarks / handleRowClick is never overwritten
@@ -551,6 +618,21 @@ export function useTabBindings(activeSpaceId: string = 'home') {
         chrome.storage.local.set({ tabOpenedAt: { ...tabOpenedAtRef.current } });
       }
 
+      if (tabLastActivatedAtRef.current[removedTabId] !== undefined) {
+        tabLastActivatedAtRef.current[addedTabId] = tabLastActivatedAtRef.current[removedTabId];
+        delete tabLastActivatedAtRef.current[removedTabId];
+        if (lastRecordedActiveTabIdRef.current === removedTabId) {
+          lastRecordedActiveTabIdRef.current = addedTabId;
+        }
+        if (chrome?.storage?.session?.set) {
+          void Promise.resolve(
+            chrome.storage.session.set({
+              tabLastActivatedAt: { ...tabLastActivatedAtRef.current }
+            })
+          ).catch(() => {});
+        }
+      }
+
       setActiveTabId((prev) => (prev === removedTabId ? addedTabId : prev));
 
       setTabSpaceByTabId((prev) => {
@@ -741,6 +823,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
     const handleActivated: Parameters<typeof chrome.tabs.onActivated.addListener>[0] = (activeInfo) => {
       chrome.windows.getCurrent(async (currentWin) => {
         if (currentWin.id === activeInfo.windowId) {
+          recordTabActivation(activeInfo.tabId);
           setActiveTabId(activeInfo.tabId);
           currentWindowIdRef.current = activeInfo.windowId;
           await closeInactiveArcticCommandTabs(
@@ -802,6 +885,20 @@ export function useTabBindings(activeSpaceId: string = 'home') {
       closingTabIdsRef.current.delete(tabId);
       tabsAwaitingRestoreUrlRef.current.delete(tabId);
       recentTabResetRef.current.delete(tabId);
+      clearKnownTabTerminalState(tabId);
+      if (lastRecordedActiveTabIdRef.current === tabId) {
+        lastRecordedActiveTabIdRef.current = null;
+      }
+      if (tabLastActivatedAtRef.current[tabId] !== undefined) {
+        delete tabLastActivatedAtRef.current[tabId];
+        if (!removeInfo?.isWindowClosing && chrome?.storage?.session?.set) {
+          void Promise.resolve(
+            chrome.storage.session.set({
+              tabLastActivatedAt: { ...tabLastActivatedAtRef.current }
+            })
+          ).catch(() => {});
+        }
+      }
       if (unpinnedTabIdsRef.current.delete(tabId)) {
         void syncUnpinnedTabIdsSession();
       }
@@ -1151,7 +1248,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
         chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
       }
     };
-  }, [loadSessionState, migrateReplacedTabId, pruneClosedTabsFromWindow, refreshWindowTabs, scheduleReconcile]);
+  }, [loadSessionState, migrateReplacedTabId, pruneClosedTabsFromWindow, recordTabActivation, refreshWindowTabs, scheduleReconcile]);
 
   /**
    * Map of all window tabs by tabId for instant lookup (audible, mutedInfo, discarded, etc.)
@@ -1230,17 +1327,68 @@ export function useTabBindings(activeSpaceId: string = 'home') {
   /**
    * Focus a tab
    */
-  const focusTab = useCallback(async (tabId: number) => {
-    blurSidebarActiveElementIfPointer();
-    setActiveTabId(tabId);
-    try {
-      const updatedTab = await chrome.tabs.update(tabId, { active: true });
-      const targetUrl = getEffectiveTabUrl(updatedTab) || updatedTab?.url;
-      void focusActiveMediaOrPageInTab(tabId, targetUrl);
-    } catch (err) {
-      console.warn('[Arctic] Could not activate tab:', err);
-    }
-  }, []);
+  const focusTab = useCallback(
+    async (tabId: number) => {
+      blurSidebarActiveElementIfPointer();
+      recordTabActivation(tabId);
+      setActiveTabId(tabId);
+      try {
+        const updatedTab = await chrome.tabs.update(tabId, { active: true });
+        const targetUrl = getEffectiveTabUrl(updatedTab) || updatedTab?.url;
+        void focusActiveMediaOrPageInTab(tabId, targetUrl);
+      } catch (err) {
+        console.warn('[Arctic] Could not activate tab:', err);
+      }
+    },
+    [recordTabActivation]
+  );
+
+  /**
+   * Resolve the most recently activated open tab in the current window belonging to `spaceId`
+   * (either bound to a bookmark in `spaceBookmarkIds` or an unpinned Today's Tab in `spaceId`).
+   */
+  const getMostRecentTabIdForSpace = useCallback(
+    (spaceId: string, spaceBookmarkIds: Set<string>): number | null => {
+      let bestTabId: number | null = null;
+      let bestActivatedAt = -1;
+      let bestOpenedAt = -1;
+      let bestIndex = -1;
+
+      for (const tab of windowTabsRef.current) {
+        if (typeof tab.id !== 'number') continue;
+        if (closingTabIdsRef.current.has(tab.id)) continue;
+        if (isArcticCommandTab(tab)) continue;
+
+        const boundBmId = bookmarkIdByTabIdRef.current[tab.id];
+        const belongsToSpace = boundBmId
+          ? spaceBookmarkIds.has(boundBmId)
+          : (tabSpaceByTabIdRef.current[tab.id] || 'home') === spaceId;
+        if (!belongsToSpace) continue;
+
+        const activatedAt = Math.max(
+          tabLastActivatedAtRef.current[tab.id] || 0,
+          typeof tab.lastAccessed === 'number' ? tab.lastAccessed : 0
+        );
+        const openedAt = tabOpenedAtRef.current[tab.id] || 0;
+        const index = typeof tab.index === 'number' ? tab.index : 0;
+
+        if (
+          bestTabId === null ||
+          activatedAt > bestActivatedAt ||
+          (activatedAt === bestActivatedAt && openedAt > bestOpenedAt) ||
+          (activatedAt === bestActivatedAt && openedAt === bestOpenedAt && index > bestIndex)
+        ) {
+          bestTabId = tab.id;
+          bestActivatedAt = activatedAt;
+          bestOpenedAt = openedAt;
+          bestIndex = index;
+        }
+      }
+
+      return bestTabId;
+    },
+    []
+  );
 
   /**
    * Close one or more tabs optimistically in a single synchronous UI batch.
@@ -1263,6 +1411,10 @@ export function useTabBindings(activeSpaceId: string = 'home') {
       //    so React commits a single instant frame without waiting on Chrome IPC roundtrips.
       for (const id of uniqueIds) {
         closingTabIdsRef.current.add(id);
+        delete tabLastActivatedAtRef.current[id];
+        if (lastRecordedActiveTabIdRef.current === id) {
+          lastRecordedActiveTabIdRef.current = null;
+        }
       }
       pruneClosedTabsFromWindow(uniqueIds);
 
@@ -1843,6 +1995,53 @@ export function useTabBindings(activeSpaceId: string = 'home') {
     },
     [activeTabId, checkAndNotifyFileAccessNeeded]
   );
+
+  /**
+   * Stop/cancel loading the currently active tab (mirrors Chrome's Stop X button)
+   */
+  const stopLoadingActiveTab = useCallback(async () => {
+    let targetTabId = activeTabId;
+    if (typeof targetTabId !== 'number') {
+      try {
+        const [currentTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (currentTab?.id) {
+          targetTabId = currentTab.id;
+        }
+      } catch (err) {
+        if (!isExpectedTabNavigationError(err)) {
+          console.warn('[Arctic] Could not query active tab to stop loading:', err);
+        }
+        return;
+      }
+    }
+
+    if (typeof targetTabId !== 'number') return;
+
+    try {
+      if (chrome?.scripting?.executeScript) {
+        await chrome.scripting.executeScript({
+          target: { tabId: targetTabId },
+          injectImmediately: true,
+          func: () => {
+            window.stop();
+          }
+        });
+        setWindowTabs((prev) =>
+          prev.map((t) =>
+            t.id === targetTabId && t.status === 'loading'
+              ? { ...t, status: 'complete' }
+              : t
+          )
+        );
+      }
+    } catch (err) {
+      if (!isExpectedTabNavigationError(err)) {
+        console.warn('[Arctic] Could not stop loading active tab:', err);
+      }
+    } finally {
+      void refreshWindowTabs();
+    }
+  }, [activeTabId, refreshWindowTabs]);
 
   /**
    * Move / reorder one or more open tabs within window using pre-removal visual slot index
@@ -2765,6 +2964,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
     reconcileTabsWithBookmarks,
     createNewTab,
     focusTab,
+    getMostRecentTabIdForSpace,
     handleRowClick,
     handleFaviconClick,
     handleFaviconDoubleClick,
@@ -2779,6 +2979,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
     duplicateTab,
     reloadTab,
     reloadActiveTab,
+    stopLoadingActiveTab,
     isActiveTabLoading,
     activeTabUrl,
     activeTabTitle,

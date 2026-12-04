@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   RotateCw,
   RefreshCw,
+  X,
   Link2,
   Lock,
   Globe,
@@ -17,6 +18,7 @@ interface HeaderProps {
   activeTabUrl?: string;
   isActiveTabLoading?: boolean;
   onReloadActiveTab: (bypassCache?: boolean) => void;
+  onStopLoadingActiveTab?: () => void;
   onNavigateActiveTab?: (input: string) => void;
   onOpenUrlEditor?: () => void;
   onGoBackActiveTab?: () => void;
@@ -68,6 +70,7 @@ export const Header: React.FC<HeaderProps> = ({
   activeTabUrl = '',
   isActiveTabLoading = false,
   onReloadActiveTab,
+  onStopLoadingActiveTab,
   onNavigateActiveTab,
   onOpenUrlEditor,
   onGoBackActiveTab,
@@ -177,7 +180,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   useEffect(() => {
     setIsReloadMenuOpen(false);
-  }, [activeTabUrl]);
+  }, [activeTabUrl, isActiveTabLoading]);
 
   useEffect(() => {
     if (!isEditingUrl) {
@@ -356,27 +359,43 @@ export const Header: React.FC<HeaderProps> = ({
               )}
             </button>
 
-            {/* Reload Active Tab Button (Right-click for Hard Reload menu) */}
+            {/* Reload / Stop Loading Active Tab Button (Right-click for Hard Reload menu when idle) */}
             <div className="relative flex items-center" ref={reloadDropdownRef}>
-              <button
-                type="button"
-                data-tooltip="Reload (Cmd+R)"
-                data-tooltip-pos="bottom-right"
-                aria-label="Reload"
-                aria-expanded={isReloadMenuOpen}
-                onClick={() => onReloadActiveTab(false)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  toggleReloadMenu();
-                }}
-                className={`p-1 rounded-md transition-colors group ${
-                  isReloadMenuOpen
-                    ? 'bg-black/10 dark:bg-white/10 text-zinc-900 dark:text-white'
-                    : 'text-zinc-400 dark:text-zinc-500 hover:text-zinc-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10'
-                }`}
-              >
-                <RotateCw className="w-3.5 h-3.5 transition-transform duration-300 group-active:rotate-180" />
-              </button>
+              {isActiveTabLoading ? (
+                <button
+                  type="button"
+                  data-tooltip="Stop loading"
+                  data-tooltip-pos="bottom-right"
+                  aria-label="Stop loading"
+                  onClick={() => onStopLoadingActiveTab?.()}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                  }}
+                  className="p-1 rounded-md transition-colors text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-tooltip="Reload (Cmd+R)"
+                  data-tooltip-pos="bottom-right"
+                  aria-label="Reload"
+                  aria-expanded={isReloadMenuOpen}
+                  onClick={() => onReloadActiveTab(false)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    toggleReloadMenu();
+                  }}
+                  className={`p-1 rounded-md transition-colors group ${
+                    isReloadMenuOpen
+                      ? 'bg-black/10 dark:bg-white/10 text-zinc-900 dark:text-white'
+                      : 'text-zinc-400 dark:text-zinc-500 hover:text-zinc-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10'
+                  }`}
+                >
+                  <RotateCw className="w-3.5 h-3.5 transition-transform duration-300 group-active:rotate-180" />
+                </button>
+              )}
 
               {/* Reload Dropdown Menu rendered via portal into document.body to avoid backdrop-filter/stacking context issues */}
               {isReloadMenuOpen &&
