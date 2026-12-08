@@ -15,6 +15,7 @@ import {
   isFileUrl,
   isDirectNavigationUrl,
   normalizeNavigationInput,
+  resolveDotNewRedirect,
   ARCTIC_SCRATCHPAD_PREFIX,
   ARCTIC_GLOBAL_SCRATCHPAD_URL
 } from './url';
@@ -46,9 +47,27 @@ describe('url utilities', () => {
       expect(normalizeUrl(url)).toBe('https://example.com/item?a=1&b=2');
     });
 
-    it('preserves hash routing (#/route) but strips page anchor fragments (#heading)', () => {
+    it('preserves hash routing (#/route) but strips page anchor fragments (#heading) and WICG :~:text= directives containing slashes', () => {
       expect(normalizeUrl('https://app.com/#/dashboard/metrics')).toBe('https://app.com#/dashboard/metrics');
       expect(normalizeUrl('https://example.com/article#section-2')).toBe('https://example.com/article');
+      expect(normalizeUrl('https://example.com/article#:~:text=CI/CD%20pipeline,24/7')).toBe(
+        'https://example.com/article'
+      );
+      expect(normalizeUrl('https://app.com/#/docs/intro:~:text=TCP/IP')).toBe(
+        'https://app.com#/docs/intro'
+      );
+      expect(
+        isUrlNavigatedAway(
+          'https://example.com/article',
+          'https://example.com/article#:~:text=CI/CD'
+        )
+      ).toBe(false);
+      expect(
+        doesTabUrlMatchBookmark(
+          'https://example.com/article',
+          'https://example.com/article#:~:text=CI/CD'
+        )
+      ).toBe(true);
     });
 
     // Negative / Edge cases
@@ -334,6 +353,46 @@ describe('url utilities', () => {
       );
       expect(normalizeNavigationInput('chrome://extensions')).toBe('chrome://extensions');
       expect(normalizeNavigationInput('react hooks tutorial')).toBeNull();
+    });
+
+    it('supports custom ports and direct query/hash suffixes on domains, localhost, and IPv4/IPv6 hosts', () => {
+      expect(isDirectNavigationUrl('localhost:3000')).toBe(true);
+      expect(isDirectNavigationUrl('localhost:5173?debug=1')).toBe(true);
+      expect(isDirectNavigationUrl('127.0.0.1:8080/api')).toBe(true);
+      expect(isDirectNavigationUrl('[::1]:8000/health')).toBe(true);
+      expect(isDirectNavigationUrl('devbox.local:3000')).toBe(true);
+      expect(isDirectNavigationUrl('myapp.test:3000/login')).toBe(true);
+      expect(isDirectNavigationUrl('github.com?tab=repositories')).toBe(true);
+
+      expect(normalizeNavigationInput('http://localhost:3000')).toBe('http://localhost:3000');
+      expect(normalizeNavigationInput('myapp.test:3000/login')).toBe('https://myapp.test:3000/login');
+      expect(normalizeNavigationInput('github.com?tab=repositories')).toBe(
+        'https://github.com?tab=repositories'
+      );
+      expect(normalizeNavigationInput('localhost:5173?debug=1')).toBe(
+        'https://localhost:5173?debug=1'
+      );
+    });
+
+    it('resolves .new document creation redirects cleanly via resolveDotNewRedirect', () => {
+      expect(
+        resolveDotNewRedirect(
+          'https://docs.new/',
+          'https://docs.google.com/document/d/1abc/edit',
+          'Quarterly Roadmap - Google Docs'
+        )
+      ).toEqual({
+        nextOriginalUrl: 'https://docs.google.com/document/d/1abc/edit',
+        bookmarkTitleUpdate: 'Quarterly Roadmap'
+      });
+
+      expect(
+        resolveDotNewRedirect(
+          'https://notion.new',
+          'https://www.notion.so/login',
+          'Login'
+        )
+      ).toBeNull();
     });
   });
 });

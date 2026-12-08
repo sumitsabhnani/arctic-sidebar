@@ -7,6 +7,7 @@ import {
   findMatchingUnboundTabForBookmark,
   getPersistedBindings,
   isArcticCommandTab,
+  prunePersistedBindings,
   reconcileTabsAndBookmarksState,
   removePersistedBindings,
   upsertPersistedBindings
@@ -102,6 +103,67 @@ describe('reconcileBindings utilities', () => {
       await clearAllPersistedBindings();
       expect(mockChrome.__getLocalStorage()[PERSISTED_BINDINGS_STORAGE_KEY]).toBeUndefined();
       expect(await getPersistedBindings()).toEqual({});
+    });
+
+    it('coalesces simultaneous upsert bursts into a single storage.local.set and prunes deleted or expired persisted bindings', async () => {
+      mockChrome.storage.local.set.mockClear();
+
+      await Promise.all([
+        upsertPersistedBindings({
+          'bm-live': {
+            bookmarkId: 'bm-live',
+            tabId: 1,
+            windowId: 1,
+            originalUrl: 'https://a.com',
+            currentUrl: 'https://a.com/1',
+            currentTitle: 'A1',
+            isNavigatedAway: true
+          }
+        }),
+        upsertPersistedBindings({
+          'bm-deleted': {
+            bookmarkId: 'bm-deleted',
+            tabId: 2,
+            windowId: 1,
+            originalUrl: 'https://b.com',
+            currentUrl: 'https://b.com/2',
+            currentTitle: 'B2',
+            isNavigatedAway: true
+          }
+        }),
+        upsertPersistedBindings({
+          'bm-expired': {
+            bookmarkId: 'bm-expired',
+            tabId: 3,
+            windowId: 1,
+            originalUrl: 'https://c.com',
+            currentUrl: 'https://c.com/3',
+            currentTitle: 'C3',
+            isNavigatedAway: true
+          }
+        })
+      ]);
+
+      // All 3 simultaneous upserts coalesced into 1 storage.local.set call
+      expect(mockChrome.storage.local.set).toHaveBeenCalledTimes(1);
+
+      // Mark bm-expired as 10 days old while keeping bm-live fresh
+      const now = Date.now();
+      const raw = mockChrome.__getLocalStorage()[PERSISTED_BINDINGS_STORAGE_KEY] as Record<
+        string,
+        any
+      >;
+      raw['bm-expired'].updatedAt = now - 10 * 24 * 60 * 60 * 1000;
+      mockChrome.__setLocalStorage({ [PERSISTED_BINDINGS_STORAGE_KEY]: raw });
+
+      const pruned = await prunePersistedBindings({
+        validBookmarkIds: new Set(['bm-live', 'bm-expired']),
+        activeBookmarkIds: new Set(),
+        now
+      });
+
+      // bm-deleted (missing from validBookmarkIds) and bm-expired (>7d old & inactive) are pruned; bm-live remains
+      expect(Object.keys(pruned)).toEqual(['bm-live']);
     });
   });
 

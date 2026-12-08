@@ -1,10 +1,27 @@
+function extractRouteHash(rawHash: string): string {
+  if (!rawHash) return '';
+  const directiveIdx = rawHash.toLowerCase().indexOf(':~:');
+  const hashContent = directiveIdx !== -1 ? rawHash.slice(0, directiveIdx) : rawHash;
+  if (hashContent.length <= 1) return '';
+
+  const isHashRoute =
+    hashContent.startsWith('#/') ||
+    hashContent.startsWith('#!/') ||
+    hashContent.includes('/');
+  if (!isHashRoute) return '';
+
+  return hashContent.length > 2 && hashContent.endsWith('/')
+    ? hashContent.slice(0, -1)
+    : hashContent;
+}
+
 /**
  * Strict URL normalization helper for comparing currentUrl vs originalUrl.
  *
  * Rules:
  * 1. Strip trailing slashes (including root slash).
  * 2. Strip tracking query parameters (utm_*, fbclid, gclid, etc.).
- * 3. Strip URL fragments unless hash routing (e.g. #/dashboard).
+ * 3. Strip URL fragments (including `#:~:text=` directives) unless hash routing (e.g. #/dashboard).
  * 4. Gracefully handle http vs https and www. prefixes.
  */
 export function normalizeUrl(url: string): string {
@@ -71,23 +88,8 @@ export function normalizeUrl(url: string): string {
     searchParams.sort();
     const search = searchParams.toString() ? `?${searchParams.toString()}` : '';
 
-    // Fragment handling: preserve hash routing (e.g., #/route or #!/route or hash containing /)
-    let hash = '';
-    if (parsed.hash) {
-      const hashContent = parsed.hash;
-      const isHashRoute =
-        hashContent.startsWith('#/') ||
-        hashContent.startsWith('#!/') ||
-        (hashContent.length > 1 && hashContent.includes('/'));
-
-      if (isHashRoute) {
-        hash = hashContent;
-        if (hash.length > 2 && hash.endsWith('/')) {
-          hash = hash.slice(0, -1);
-        }
-      }
-      // If it's a page anchor like #section-2, strip it out
-    }
+    // Fragment handling: preserve hash routing (e.g., #/route or #!/route) while stripping anchors & :~:text= directives
+    const hash = extractRouteHash(parsed.hash);
 
     const port = parsed.port ? `:${parsed.port}` : '';
 
@@ -225,24 +227,13 @@ export function getCanonicalUrlKey(url: string): string {
       searchParams.delete(key);
     }
 
-    let hash = '';
-    if (parsed.hash) {
-      const hashContent = parsed.hash;
-      const isHashRoute =
-        hashContent.startsWith('#/') ||
-        hashContent.startsWith('#!/') ||
-        (hashContent.length > 1 && hashContent.includes('/'));
-      if (isHashRoute) {
-        hash = hashContent;
-        if (hash.length > 2 && hash.endsWith('/')) {
-          hash = hash.slice(0, -1);
-        }
-      }
-    }
+    let hash = extractRouteHash(parsed.hash);
 
     // Deterministic web-app canonicalizations
     if (hostname === 'mail.google.com') {
-      const rawHashLower = (parsed.hash || '').toLowerCase();
+      const rawHash = parsed.hash || '';
+      const directiveIdx = rawHash.toLowerCase().indexOf(':~:');
+      const rawHashLower = (directiveIdx !== -1 ? rawHash.slice(0, directiveIdx) : rawHash).toLowerCase();
       const isDefaultInboxHash =
         rawHashLower === '' || rawHashLower === '#' || rawHashLower === '#inbox';
       if (
@@ -343,6 +334,53 @@ export function doesTabUrlMatchBookmark(tabUrl: string, bookmarkUrl: string): bo
   if (!tabUrl || !bookmarkUrl) return false;
   if (normalizeUrl(tabUrl) === normalizeUrl(bookmarkUrl)) return true;
   return getCanonicalUrlKey(tabUrl) === getCanonicalUrlKey(bookmarkUrl);
+}
+
+export interface DotNewRedirectResolution {
+  nextOriginalUrl: string;
+  bookmarkTitleUpdate?: string;
+}
+
+/**
+ * Resolves `.new` document creation shortcuts (`docs.new`, `sheets.new`, `slides.new`,
+ * `notion.new`, `gist.new`) once they redirect to the newly created document URL.
+ */
+export function resolveDotNewRedirect(
+  originalUrl: string,
+  currentUrl: string,
+  tabTitle?: string
+): DotNewRedirectResolution | null {
+  if (!originalUrl || !currentUrl) return null;
+  const normOrig = normalizeUrl(originalUrl);
+  const isDotNewRedirect =
+    ((normOrig === 'https://docs.new' || normOrig === 'https://document.new') &&
+      currentUrl.startsWith('https://docs.google.com/document/d/')) ||
+    ((normOrig === 'https://sheets.new' || normOrig === 'https://spreadsheet.new') &&
+      currentUrl.startsWith('https://docs.google.com/spreadsheets/d/')) ||
+    ((normOrig === 'https://slides.new' || normOrig === 'https://presentation.new') &&
+      currentUrl.startsWith('https://docs.google.com/presentation/d/')) ||
+    (normOrig === 'https://notion.new' &&
+      (currentUrl.startsWith('https://www.notion.so/') ||
+        currentUrl.startsWith('https://notion.so/')) &&
+      !currentUrl.includes('/login')) ||
+    (normOrig === 'https://gist.new' && currentUrl.startsWith('https://gist.github.com/'));
+
+  if (!isDotNewRedirect) return null;
+
+  const cleanedTitle = tabTitle
+    ? tabTitle.replace(/ - Google (Docs|Sheets|Slides)$/i, '').trim()
+    : '';
+  const isDefaultPlaceholderTitle =
+    !cleanedTitle ||
+    cleanedTitle.includes('.new') ||
+    cleanedTitle.startsWith('New Google ') ||
+    cleanedTitle === 'New Notion Page' ||
+    cleanedTitle === 'New GitHub Gist';
+
+  return {
+    nextOriginalUrl: currentUrl,
+    ...(!isDefaultPlaceholderTitle ? { bookmarkTitleUpdate: cleanedTitle } : {})
+  };
 }
 
 /**
@@ -465,6 +503,10 @@ const SPECIAL_URL_SCHEME_RE = /^(?:about|view-source|data|blob):/i;
 const UNIX_LOCAL_FILE_PATH_RE =
   /^\/(?:Users|home|var|tmp|opt|mnt|Volumes|Library|Applications|private|etc)\/.+/;
 const WINDOWS_LOCAL_FILE_PATH_RE = /^[a-zA-Z]:[\\/].+/;
+const LOCALHOST_NAVIGATION_RE = /^localhost(:\d+)?([/?#].*)?$/i;
+const IPV4_NAVIGATION_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?([/?#].*)?$/;
+const IPV6_LOCAL_NAVIGATION_RE = /^\[::1\](:\d+)?([/?#].*)?$/;
+const DOMAIN_NAVIGATION_RE = /^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(:\d+)?([/?#].*)?$/i;
 
 /**
  * Checks whether a URL uses the local `file://` scheme.
@@ -487,9 +529,14 @@ export function isDirectNavigationUrl(input: string): boolean {
   if (UNIX_LOCAL_FILE_PATH_RE.test(trimmed) || WINDOWS_LOCAL_FILE_PATH_RE.test(trimmed)) {
     return true;
   }
-  if (/^localhost(:\d+)?(\/.*)?$/i.test(trimmed)) return true;
-  if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?(\/.*)?$/.test(trimmed)) return true;
-  if (!/\s/.test(trimmed) && /^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(\/.*)?$/i.test(trimmed)) {
+  if (
+    LOCALHOST_NAVIGATION_RE.test(trimmed) ||
+    IPV4_NAVIGATION_RE.test(trimmed) ||
+    IPV6_LOCAL_NAVIGATION_RE.test(trimmed)
+  ) {
+    return true;
+  }
+  if (!/\s/.test(trimmed) && DOMAIN_NAVIGATION_RE.test(trimmed)) {
     return true;
   }
   return false;

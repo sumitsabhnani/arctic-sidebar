@@ -1,13 +1,16 @@
 import type { LocalSettings, PersistedTabBinding, SpaceItem, TabBinding } from '../../types';
 import {
   doesTabUrlMatchBookmark,
+  getCanonicalUrlKey,
   getEffectiveTabUrl,
   isScratchpadUrl,
-   isUrlNavigatedAway,
+  isUrlNavigatedAway,
   normalizeUrl
 } from './url';
 
 export const PERSISTED_BINDINGS_STORAGE_KEY = 'persistedBindingsByBookmarkId';
+export const PERSISTED_BINDING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const PERSISTED_BINDINGS_MAX_ENTRIES = 500;
 
 export function isArcticCommandTab(tab: chrome.tabs.Tab): boolean {
   const actualUrl = (tab.url || '').trim().toLowerCase();
@@ -50,6 +53,8 @@ export function isArcticCommandTab(tab: chrome.tabs.Tab): boolean {
 }
 
 let persistedBindingsLock: Promise<void> = Promise.resolve();
+let pendingPersistedUpserts: Record<string, TabBinding> | null = null;
+let pendingPersistedUpsertPromise: Promise<void> | null = null;
 
 function withPersistedBindingsLock<T>(fn: () => Promise<T>): Promise<T> {
   const next = persistedBindingsLock.then(fn, fn);
@@ -75,20 +80,43 @@ export async function getPersistedBindings(): Promise<Record<string, PersistedTa
 export async function upsertPersistedBindings(
   bindingsByBookmarkId: Record<string, TabBinding>
 ): Promise<void> {
-  const entries = Object.values(bindingsByBookmarkId);
-  if (entries.length === 0 || typeof chrome === 'undefined' || !chrome.storage?.local?.set) {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local?.set) {
     return;
   }
 
-  await withPersistedBindingsLock(async () => {
+  const validEntries: Record<string, TabBinding> = {};
+  let validCount = 0;
+  for (const b of Object.values(bindingsByBookmarkId)) {
+    if (b && b.bookmarkId && b.currentUrl) {
+      validEntries[b.bookmarkId] = b;
+      validCount += 1;
+    }
+  }
+  if (validCount === 0) return;
+
+  pendingPersistedUpserts = {
+    ...(pendingPersistedUpserts || {}),
+    ...validEntries
+  };
+
+  if (pendingPersistedUpsertPromise) {
+    await pendingPersistedUpsertPromise;
+    return;
+  }
+
+  pendingPersistedUpsertPromise = withPersistedBindingsLock(async () => {
+    const batch = pendingPersistedUpserts;
+    pendingPersistedUpserts = null;
+    pendingPersistedUpsertPromise = null;
+    if (!batch) return;
+
     try {
       const existing = await getPersistedBindings();
       const next: Record<string, PersistedTabBinding> = { ...existing };
       let hasChanges = false;
       const now = Date.now();
 
-      for (const b of entries) {
-        if (!b.bookmarkId || !b.currentUrl) continue;
+      for (const b of Object.values(batch)) {
         const prev = next[b.bookmarkId];
         if (
           !prev ||
@@ -114,6 +142,82 @@ export async function upsertPersistedBindings(
       }
     } catch {
       // ignore storage errors
+    }
+  });
+
+  await pendingPersistedUpsertPromise;
+}
+
+export async function prunePersistedBindings(options: {
+  validBookmarkIds?: Set<string>;
+  activeBookmarkIds?: Set<string>;
+  maxAgeMs?: number;
+  maxEntries?: number;
+  now?: number;
+}): Promise<Record<string, PersistedTabBinding>> {
+  if (typeof chrome === 'undefined' || !chrome.storage?.local?.set) {
+    return getPersistedBindings();
+  }
+
+  return withPersistedBindingsLock(async () => {
+    try {
+      const existing = await getPersistedBindings();
+      const keys = Object.keys(existing);
+      if (keys.length === 0) return existing;
+
+      const {
+        validBookmarkIds,
+        activeBookmarkIds,
+        maxAgeMs = PERSISTED_BINDING_MAX_AGE_MS,
+        maxEntries = PERSISTED_BINDINGS_MAX_ENTRIES,
+        now = Date.now()
+      } = options;
+      const enforceValidIds = Boolean(validBookmarkIds && validBookmarkIds.size > 0);
+
+      const next: Record<string, PersistedTabBinding> = {};
+      let hasChanges = false;
+
+      for (const [bId, entry] of Object.entries(existing)) {
+        if (!entry || !entry.bookmarkId || !entry.currentUrl) {
+          hasChanges = true;
+          continue;
+        }
+        const isActive = Boolean(activeBookmarkIds?.has(bId));
+        if (!isActive && enforceValidIds && !validBookmarkIds!.has(bId)) {
+          hasChanges = true;
+          continue;
+        }
+        if (
+          !isActive &&
+          typeof entry.updatedAt === 'number' &&
+          now - entry.updatedAt > maxAgeMs
+        ) {
+          hasChanges = true;
+          continue;
+        }
+        next[bId] = entry;
+      }
+
+      const remainingIds = Object.keys(next);
+      if (remainingIds.length > maxEntries) {
+        const sortedIds = remainingIds.sort((a, b) => {
+          const aActive = activeBookmarkIds?.has(a) ? 1 : 0;
+          const bActive = activeBookmarkIds?.has(b) ? 1 : 0;
+          if (aActive !== bActive) return bActive - aActive;
+          return (next[b].updatedAt || 0) - (next[a].updatedAt || 0);
+        });
+        for (let i = maxEntries; i < sortedIds.length; i++) {
+          delete next[sortedIds[i]];
+          hasChanges = true;
+        }
+      }
+
+      if (hasChanges) {
+        await chrome.storage.local.set({ [PERSISTED_BINDINGS_STORAGE_KEY]: next });
+      }
+      return next;
+    } catch {
+      return {};
     }
   });
 }
@@ -470,58 +574,94 @@ export function reconcileTabsAndBookmarksState({
     changed = true;
   };
 
-  // Pass 1: Exact normalized URL match
-  for (const { tab, effectiveUrl } of eligibleTabs) {
-    const tabId = tab.id as number;
-    if (boundTabIds.has(tabId)) continue;
-    const tabNorm = normalizeUrl(effectiveUrl);
-
-    const match = allBookmarkLeaves.find(
-      (b) =>
-        !boundBookmarkIds.has(b.id) &&
-        !excludedBookmarkIds?.has(b.id) &&
-        Boolean(b.url) &&
-        normalizeUrl(b.url!) === tabNorm
-    );
-    if (match) {
-      bindPair(tab, effectiveUrl, match);
+  // Pass 1: Exact normalized URL match — O(T + B)
+  const bookmarksByNormUrl = new Map<string, chrome.bookmarks.BookmarkTreeNode[]>();
+  for (const b of allBookmarkLeaves) {
+    if (boundBookmarkIds.has(b.id) || !b.url) continue;
+    const norm = normalizeUrl(b.url);
+    if (!norm) continue;
+    let bucket = bookmarksByNormUrl.get(norm);
+    if (!bucket) {
+      bucket = [];
+      bookmarksByNormUrl.set(norm, bucket);
     }
+    bucket.push(b);
   }
 
-  // Pass 2: Canonical redirect match (e.g. gmail.com -> mail.google.com/mail/u/0, Docs ?tab=t.0)
-  for (const { tab, effectiveUrl } of eligibleTabs) {
-    const tabId = tab.id as number;
-    if (boundTabIds.has(tabId)) continue;
-
-    const match = allBookmarkLeaves.find(
-      (b) =>
-        !boundBookmarkIds.has(b.id) &&
-        !excludedBookmarkIds?.has(b.id) &&
-        Boolean(b.url) &&
-        doesTabUrlMatchBookmark(effectiveUrl, b.url!)
-    );
-    if (match) {
-      bindPair(tab, effectiveUrl, match);
-    }
-  }
-
-  // Pass 3: Persisted navigated-away URL match (survives browser restarts & extension reloads)
-  for (const { tab, effectiveUrl } of eligibleTabs) {
-    const tabId = tab.id as number;
-    if (boundTabIds.has(tabId)) continue;
-
-    const match = allBookmarkLeaves.find((b) => {
-      if (boundBookmarkIds.has(b.id) || excludedBookmarkIds?.has(b.id) || !b.url) {
-        return false;
+  if (bookmarksByNormUrl.size > 0) {
+    for (const { tab, effectiveUrl } of eligibleTabs) {
+      const tabId = tab.id as number;
+      if (boundTabIds.has(tabId)) continue;
+      const tabNorm = normalizeUrl(effectiveUrl);
+      const bucket = bookmarksByNormUrl.get(tabNorm);
+      const match = bucket?.find((b) => !boundBookmarkIds.has(b.id));
+      if (match) {
+        bindPair(tab, effectiveUrl, match);
       }
-      const persisted = persistedBindings[b.id];
-      if (!persisted || !persisted.currentUrl) return false;
-      if (!doesTabUrlMatchBookmark(persisted.originalUrl, b.url)) return false;
-      return doesTabUrlMatchBookmark(effectiveUrl, persisted.currentUrl);
-    });
+    }
+  }
 
-    if (match) {
-      bindPair(tab, effectiveUrl, match, persistedBindings[match.id]?.currentTitle);
+  // Pass 2: Canonical redirect match (e.g. gmail.com -> mail.google.com/mail/u/0, Docs ?tab=t.0) — O(T + B)
+  if (boundTabIds.size < openTabsById.size && boundBookmarkIds.size < allBookmarkLeaves.length) {
+    const bookmarksByCanonicalKey = new Map<string, chrome.bookmarks.BookmarkTreeNode[]>();
+    for (const b of allBookmarkLeaves) {
+      if (boundBookmarkIds.has(b.id) || !b.url) continue;
+      const canon = getCanonicalUrlKey(b.url);
+      if (!canon) continue;
+      let bucket = bookmarksByCanonicalKey.get(canon);
+      if (!bucket) {
+        bucket = [];
+        bookmarksByCanonicalKey.set(canon, bucket);
+      }
+      bucket.push(b);
+    }
+
+    if (bookmarksByCanonicalKey.size > 0) {
+      for (const { tab, effectiveUrl } of eligibleTabs) {
+        const tabId = tab.id as number;
+        if (boundTabIds.has(tabId)) continue;
+        const tabCanon = getCanonicalUrlKey(effectiveUrl);
+        const bucket = bookmarksByCanonicalKey.get(tabCanon);
+        const match = bucket?.find((b) => !boundBookmarkIds.has(b.id));
+        if (match) {
+          bindPair(tab, effectiveUrl, match);
+        }
+      }
+    }
+  }
+
+  // Pass 3: Persisted navigated-away URL match (survives browser restarts & extension reloads) — O(T + P)
+  if (
+    Object.keys(persistedBindings).length > 0 &&
+    boundBookmarkIds.size < allBookmarkLeaves.length
+  ) {
+    const bookmarksByPersistedCanon = new Map<string, chrome.bookmarks.BookmarkTreeNode[]>();
+    for (const b of allBookmarkLeaves) {
+      if (boundBookmarkIds.has(b.id) || !b.url) continue;
+      const persisted = persistedBindings[b.id];
+      if (!persisted || !persisted.currentUrl) continue;
+      if (!doesTabUrlMatchBookmark(persisted.originalUrl, b.url)) continue;
+      const persistedCanon = getCanonicalUrlKey(persisted.currentUrl);
+      if (!persistedCanon) continue;
+      let bucket = bookmarksByPersistedCanon.get(persistedCanon);
+      if (!bucket) {
+        bucket = [];
+        bookmarksByPersistedCanon.set(persistedCanon, bucket);
+      }
+      bucket.push(b);
+    }
+
+    if (bookmarksByPersistedCanon.size > 0) {
+      for (const { tab, effectiveUrl } of eligibleTabs) {
+        const tabId = tab.id as number;
+        if (boundTabIds.has(tabId)) continue;
+        const tabCanon = getCanonicalUrlKey(effectiveUrl);
+        const bucket = bookmarksByPersistedCanon.get(tabCanon);
+        const match = bucket?.find((b) => !boundBookmarkIds.has(b.id));
+        if (match) {
+          bindPair(tab, effectiveUrl, match, persistedBindings[match.id]?.currentTitle);
+        }
+      }
     }
   }
 

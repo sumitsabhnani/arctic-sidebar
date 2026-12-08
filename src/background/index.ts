@@ -4,13 +4,16 @@ import {
   isFileUrl,
   isScratchpadUrl,
   isUrlNavigatedAway,
-  normalizeUrl
+  normalizeUrl,
+  resolveDotNewRedirect
 } from '../sidepanel/utils/url';
 import {
+  collectBookmarkLeaves,
   fetchAllArcticBookmarkNodes,
   findMatchingUnboundTabForBookmark,
   getPersistedBindings,
   isArcticCommandTab,
+  prunePersistedBindings,
   reconcileTabsAndBookmarksState,
   removePersistedBindings,
   upsertPersistedBindings
@@ -239,6 +242,13 @@ export async function reconcileTabBindingsInBackground(): Promise<void> {
         await upsertPersistedBindings(result.bindingsByBookmarkId);
         scheduleEdgeItemsBroadcast();
       }
+
+      const allLeaves = collectBookmarkLeaves(bookmarkNodes);
+      await prunePersistedBindings({
+        validBookmarkIds:
+          allLeaves.length > 0 ? new Set(allLeaves.map((b) => b.id)) : undefined,
+        activeBookmarkIds: new Set(Object.keys(result.bindingsByBookmarkId))
+      });
     } catch (err) {
       console.warn('[Arctic Background] Error reconciling tab bindings:', err);
     }
@@ -289,12 +299,27 @@ export async function handleTabRemoved(
 
     if (chrome.storage?.session?.get && chrome.storage?.session?.set) {
       try {
-        const data = await chrome.storage.session.get(['customTabTitles']);
+        const data = await chrome.storage.session.get([
+          'customTabTitles',
+          'tabLastActivatedAt'
+        ]);
+        const sessionUpdates: Record<string, unknown> = {};
         const customTitles = data.customTabTitles as Record<number, string> | undefined;
         if (customTitles && customTitles[tabId] !== undefined) {
           const nextTitles = { ...customTitles };
           delete nextTitles[tabId];
-          await chrome.storage.session.set({ customTabTitles: nextTitles });
+          sessionUpdates.customTabTitles = nextTitles;
+        }
+        if (!removeInfo?.isWindowClosing) {
+          const activatedAt = data.tabLastActivatedAt as Record<number, number> | undefined;
+          if (activatedAt && activatedAt[tabId] !== undefined) {
+            const nextActivated = { ...activatedAt };
+            delete nextActivated[tabId];
+            sessionUpdates.tabLastActivatedAt = nextActivated;
+          }
+        }
+        if (Object.keys(sessionUpdates).length > 0) {
+          await chrome.storage.session.set(sessionUpdates);
         }
       } catch {
         // ignore
@@ -337,18 +362,45 @@ export async function handleTabRemoved(
 
 chrome.tabs.onRemoved.addListener(handleTabRemoved);
 
+let backgroundLastActivationSeq = 0;
+
+async function recordBackgroundTabActivation(tabId: number): Promise<void> {
+  if (!chrome.storage?.session?.get || !chrome.storage?.session?.set) return;
+  try {
+    const data = await chrome.storage.session.get(['tabLastActivatedAt']);
+    const existing = (data.tabLastActivatedAt as Record<number, number> | undefined) || {};
+    const now = Date.now();
+    const stamped = now > backgroundLastActivationSeq ? now : backgroundLastActivationSeq + 1;
+    backgroundLastActivationSeq = stamped;
+    if ((existing[tabId] || 0) < stamped) {
+      await chrome.storage.session.set({
+        tabLastActivatedAt: { ...existing, [tabId]: stamped }
+      });
+    }
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Handle tab activation: close any unfocused empty Arctic Command / New Tab pages in the window
  */
 export async function handleTabActivated(
   activeInfo: chrome.tabs.TabActiveInfo
 ): Promise<void> {
-  const session = await getSessionState();
-  await closeInactiveArcticCommandTabs(
-    activeInfo.windowId,
-    activeInfo.tabId,
-    session.bookmarkIdByTabId
-  );
+  const [session, openWinIds] = await Promise.all([
+    getSessionState(),
+    getStoredOpenWindowIds()
+  ]);
+  const isSidePanelOpenInWin = openWinIds.includes(activeInfo.windowId);
+  if (!isSidePanelOpenInWin) {
+    await recordBackgroundTabActivation(activeInfo.tabId);
+    await closeInactiveArcticCommandTabs(
+      activeInfo.windowId,
+      activeInfo.tabId,
+      session.bookmarkIdByTabId
+    );
+  }
   scheduleEdgeItemsBroadcast(activeInfo.windowId);
 }
 
@@ -464,12 +516,28 @@ export async function handleTabReplaced(
 
     if (chrome.storage?.session?.get && chrome.storage?.session?.set) {
       try {
-        const data = await chrome.storage.session.get(['customTabTitles']);
+        const data = await chrome.storage.session.get([
+          'customTabTitles',
+          'tabLastActivatedAt'
+        ]);
+        const sessionUpdates: Record<string, unknown> = {};
         const customTitles = data.customTabTitles as Record<number, string> | undefined;
         if (customTitles && customTitles[removedTabId] !== undefined) {
           const nextTitles = { ...customTitles, [addedTabId]: customTitles[removedTabId] };
           delete nextTitles[removedTabId];
-          await chrome.storage.session.set({ customTabTitles: nextTitles });
+          sessionUpdates.customTabTitles = nextTitles;
+        }
+        const activatedAt = data.tabLastActivatedAt as Record<number, number> | undefined;
+        if (activatedAt && activatedAt[removedTabId] !== undefined) {
+          const nextActivated = {
+            ...activatedAt,
+            [addedTabId]: activatedAt[removedTabId]
+          };
+          delete nextActivated[removedTabId];
+          sessionUpdates.tabLastActivatedAt = nextActivated;
+        }
+        if (Object.keys(sessionUpdates).length > 0) {
+          await chrome.storage.session.set(sessionUpdates);
         }
       } catch {
         // ignore
@@ -587,14 +655,38 @@ export async function handleTabUpdated(
 
     let hasChanged = false;
     const effectiveUrl = changeInfo.url || getEffectiveTabUrl(tab);
+    const nextTitle = changeInfo.title || tab.title;
 
-    if (effectiveUrl && effectiveUrl !== binding.currentUrl) {
-      binding.currentUrl = effectiveUrl;
-      binding.isNavigatedAway = isUrlNavigatedAway(effectiveUrl, binding.originalUrl);
-      hasChanged = true;
+    if (effectiveUrl) {
+      const dotNewRedirect = resolveDotNewRedirect(
+        binding.originalUrl,
+        effectiveUrl,
+        nextTitle
+      );
+      if (dotNewRedirect) {
+        binding.originalUrl = dotNewRedirect.nextOriginalUrl;
+        binding.currentUrl = effectiveUrl;
+        binding.isNavigatedAway = false;
+        hasChanged = true;
+
+        const openWinIds = await getStoredOpenWindowIds();
+        if (openWinIds.length === 0 && chrome.bookmarks?.update) {
+          chrome.bookmarks
+            .update(bookmarkId, {
+              url: dotNewRedirect.nextOriginalUrl,
+              ...(dotNewRedirect.bookmarkTitleUpdate
+                ? { title: dotNewRedirect.bookmarkTitleUpdate }
+                : {})
+            })
+            .catch(() => {});
+        }
+      } else if (effectiveUrl !== binding.currentUrl) {
+        binding.currentUrl = effectiveUrl;
+        binding.isNavigatedAway = isUrlNavigatedAway(effectiveUrl, binding.originalUrl);
+        hasChanged = true;
+      }
     }
 
-    const nextTitle = changeInfo.title || tab.title;
     if (nextTitle && nextTitle !== binding.currentTitle) {
       binding.currentTitle = nextTitle;
       hasChanged = true;
@@ -1455,11 +1547,17 @@ export async function activateQuickAccessFromEdge(
           ]
         : allTabs;
 
+    const excludedTabIds =
+      session.unpinnedTabIds && session.unpinnedTabIds.length > 0
+        ? new Set<number>(session.unpinnedTabIds)
+        : undefined;
+
     const unboundMatch = findMatchingUnboundTabForBookmark({
       bookmark: { id: bookmark.id, url: bookmark.url },
       tabs: orderedTabs,
       boundTabIds: session.bookmarkIdByTabId,
-      persistedBindings
+      persistedBindings,
+      excludedTabIds
     });
 
     if (unboundMatch && typeof unboundMatch.id === 'number') {
@@ -1479,7 +1577,7 @@ export async function activateQuickAccessFromEdge(
       await upsertPersistedBindings({ [bookmark.id]: newBinding });
 
       await chrome.tabs.update(unboundMatch.id, { active: true });
-      activatedTarget = { tabId: unboundMatch.id, url: matchUrl };
+      activatedTarget = { tabId: unboundMatch.id, url: bookmark.url };
       if (typeof unboundMatch.windowId === 'number' && chrome.windows?.update) {
         try {
           await chrome.windows.update(unboundMatch.windowId, { focused: true });
@@ -1488,6 +1586,48 @@ export async function activateQuickAccessFromEdge(
         }
       }
       return true;
+    }
+
+    if (hasTextFragment(bookmark.url)) {
+      const sharedPageTab = orderedTabs.find(
+        (t) =>
+          typeof t.id === 'number' &&
+          !excludedTabIds?.has(t.id) &&
+          !isArcticCommandTab(t) &&
+          doesTabUrlMatchBookmark(getEffectiveTabUrl(t), bookmark.url!)
+      );
+      if (sharedPageTab && typeof sharedPageTab.id === 'number') {
+        const prevBoundBmId = session.bookmarkIdByTabId[sharedPageTab.id];
+        if (prevBoundBmId && prevBoundBmId !== bookmark.id) {
+          delete session.bindingsByBookmarkId[prevBoundBmId];
+          await removePersistedBindings([prevBoundBmId]);
+        }
+        const matchUrl = getEffectiveTabUrl(sharedPageTab) || bookmark.url;
+        const newBinding: TabBinding = {
+          bookmarkId: bookmark.id,
+          tabId: sharedPageTab.id,
+          windowId: sharedPageTab.windowId,
+          originalUrl: bookmark.url,
+          currentUrl: matchUrl,
+          currentTitle: sharedPageTab.title || bookmark.title || '',
+          isNavigatedAway: false
+        };
+        session.bindingsByBookmarkId[bookmark.id] = newBinding;
+        session.bookmarkIdByTabId[sharedPageTab.id] = bookmark.id;
+        await saveSessionState(session);
+        await upsertPersistedBindings({ [bookmark.id]: newBinding });
+
+        await chrome.tabs.update(sharedPageTab.id, { active: true });
+        activatedTarget = { tabId: sharedPageTab.id, url: bookmark.url };
+        if (typeof sharedPageTab.windowId === 'number' && chrome.windows?.update) {
+          try {
+            await chrome.windows.update(sharedPageTab.windowId, { focused: true });
+          } catch {
+            // ignore
+          }
+        }
+        return true;
+      }
     }
 
     const createdTab = await chrome.tabs.create({
@@ -1649,16 +1789,106 @@ export function isScratchpadBookmarkMutation(info?: {
   return isScratchpadUrl(url) || title === 'Scratchpad Backup';
 }
 
-export function handleBookmarkRemoved(
+export async function handleBookmarkRemoved(
   id: string,
   removeInfo?: {
     parentId?: string;
     index?: number;
     node?: chrome.bookmarks.BookmarkTreeNode;
   }
-): void {
-  void removeStoredHighlights(collectBookmarkSubtreeIds(removeInfo?.node, id));
+): Promise<void> {
+  const removedIds = collectBookmarkSubtreeIds(removeInfo?.node, id);
+  void removeStoredHighlights(removedIds);
   if (isScratchpadBookmarkMutation(removeInfo)) return;
+
+  if (removedIds.length > 0) {
+    await withSessionLock(async () => {
+      const session = await getSessionState();
+      const removedSet = new Set(removedIds);
+      const freedTabIds: number[] = [];
+      let changed = false;
+
+      for (const bId of removedIds) {
+        const bound = session.bindingsByBookmarkId[bId];
+        if (bound) {
+          if (typeof bound.tabId === 'number') {
+            freedTabIds.push(bound.tabId);
+            delete session.bookmarkIdByTabId[bound.tabId];
+          }
+          delete session.bindingsByBookmarkId[bId];
+          changed = true;
+        }
+      }
+
+      for (const [tIdStr, bId] of Object.entries(session.bookmarkIdByTabId)) {
+        if (removedSet.has(bId)) {
+          const tId = Number(tIdStr);
+          freedTabIds.push(tId);
+          delete session.bookmarkIdByTabId[tId];
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        await saveSessionState(session);
+      }
+      await removePersistedBindings(removedIds);
+
+      if (freedTabIds.length > 0 && chrome.storage?.local?.get && chrome.storage?.local?.set) {
+        try {
+          const openWinIds = await getStoredOpenWindowIds();
+          if (openWinIds.length === 0) {
+            const local = await chrome.storage.local.get(['activeSpaceId', 'tabSpaceByTabId']);
+            const activeSpaceId =
+              typeof local.activeSpaceId === 'string' && local.activeSpaceId
+                ? local.activeSpaceId
+                : 'home';
+            const tabSpaces = (local.tabSpaceByTabId as Record<number, string>) || {};
+            let spacesChanged = false;
+            const nextSpaces = { ...tabSpaces };
+            for (const tId of freedTabIds) {
+              if (!nextSpaces[tId]) {
+                nextSpaces[tId] = activeSpaceId;
+                spacesChanged = true;
+              }
+            }
+            if (spacesChanged) {
+              await chrome.storage.local.set({ tabSpaceByTabId: nextSpaces });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    });
+  }
+
+  scheduleEdgeItemsBroadcast();
+}
+
+export async function handleBookmarkChangedInBackground(
+  id: string,
+  changeInfo: { title?: string; url?: string }
+): Promise<void> {
+  if (isScratchpadBookmarkMutation(changeInfo)) return;
+
+  if (changeInfo.url) {
+    await withSessionLock(async () => {
+      const session = await getSessionState();
+      const existing = session.bindingsByBookmarkId[id];
+      if (!existing) return;
+
+      const updated: TabBinding = {
+        ...existing,
+        originalUrl: changeInfo.url!,
+        isNavigatedAway: isUrlNavigatedAway(existing.currentUrl, changeInfo.url!)
+      };
+      session.bindingsByBookmarkId[id] = updated;
+      await saveSessionState(session);
+      await upsertPersistedBindings({ [id]: updated });
+    });
+  }
+
   scheduleEdgeItemsBroadcast();
 }
 
@@ -1668,10 +1898,11 @@ if (chrome.bookmarks) {
     if (isScratchpadBookmarkMutation(bookmark)) return;
     onBookmarkMutated();
   });
-  chrome.bookmarks.onRemoved?.addListener(handleBookmarkRemoved);
-  chrome.bookmarks.onChanged?.addListener((_id, changeInfo) => {
-    if (isScratchpadBookmarkMutation(changeInfo)) return;
-    onBookmarkMutated();
+  chrome.bookmarks.onRemoved?.addListener((id, removeInfo) => {
+    void handleBookmarkRemoved(id, removeInfo);
+  });
+  chrome.bookmarks.onChanged?.addListener((id, changeInfo) => {
+    void handleBookmarkChangedInBackground(id, changeInfo);
   });
   chrome.bookmarks.onMoved?.addListener(onBookmarkMutated);
 }
