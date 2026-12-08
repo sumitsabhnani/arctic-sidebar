@@ -1,6 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
-import { useTabBindings } from './useTabBindings';
+import { closeInactiveArcticCommandTabs, useTabBindings } from './useTabBindings';
+import {
+  activateQuickAccessFromEdge,
+  handleBookmarkRemoved as handleBackgroundBookmarkRemoved,
+  handleTabUpdated as handleBackgroundTabUpdated
+} from '../../background/index';
 import { mockChrome } from '../../test/setup';
 
 describe('useTabBindings hook', () => {
@@ -2224,5 +2229,387 @@ describe('useTabBindings hook', () => {
     });
     expect(result.current.getMostRecentTabIdForSpace('work', new Set(['bm-work']))).toBe(21);
     expect(result.current.getMostRecentTabIdForSpace('home', new Set(['bm-home']))).toBe(10);
+  });
+
+  it('unbinds open tabs cleanly into unpinnedTabs when a bookmark or folder is deleted via chrome.bookmarks.onRemoved', async () => {
+    mockChrome.__setTabs([
+      {
+        id: 501,
+        windowId: 10,
+        index: 0,
+        url: 'https://github.com/org/repo',
+        title: 'Repo',
+        active: true
+      } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setSessionStorage({
+      bindingsByBookmarkId: {
+        'bm-inside-folder': {
+          bookmarkId: 'bm-inside-folder',
+          tabId: 501,
+          windowId: 10,
+          originalUrl: 'https://github.com/org/repo',
+          currentUrl: 'https://github.com/org/repo',
+          currentTitle: 'Repo',
+          isNavigatedAway: false
+        }
+      },
+      bookmarkIdByTabId: { 501: 'bm-inside-folder' }
+    });
+    mockChrome.__setLocalStorage({
+      activeSpaceId: 'work',
+      persistedBindingsByBookmarkId: {
+        'bm-inside-folder': {
+          bookmarkId: 'bm-inside-folder',
+          originalUrl: 'https://github.com/org/repo',
+          currentUrl: 'https://github.com/org/repo',
+          currentTitle: 'Repo',
+          isNavigatedAway: false,
+          updatedAt: Date.now()
+        }
+      }
+    });
+
+    const { result } = renderHook(() => useTabBindings('work'));
+    await waitFor(() => {
+      expect(result.current.isInitialTabsLoaded).toBe(true);
+    });
+    expect(result.current.unpinnedTabs).toHaveLength(0);
+
+    // Simulate deleting the parent folder containing bm-inside-folder
+    await act(async () => {
+      const listeners = (
+        mockChrome.bookmarks.onRemoved.addListener as ReturnType<typeof vi.fn>
+      ).mock.calls;
+      for (const [fn] of listeners) {
+        await fn('folder-deleted', {
+          parentId: '12',
+          index: 0,
+          node: {
+            id: 'folder-deleted',
+            title: 'Deleted Folder',
+            children: [
+              {
+                id: 'bm-inside-folder',
+                title: 'Repo',
+                url: 'https://github.com/org/repo'
+              }
+            ]
+          }
+        });
+      }
+    });
+
+    // Open tab 501 immediately transitions into Today's Tabs for active space ('work') instead of disappearing
+    expect(result.current.bindingsByBookmarkId['bm-inside-folder']).toBeUndefined();
+    expect(result.current.bookmarkIdByTabId[501]).toBeUndefined();
+    expect(result.current.tabSpaceByTabId[501]).toBe('work');
+    expect(result.current.unpinnedTabs.map((t) => t.id)).toEqual([501]);
+    expect(
+      (mockChrome.__getLocalStorage().persistedBindingsByBookmarkId as Record<string, unknown>)?.[
+        'bm-inside-folder'
+      ]
+    ).toBeUndefined();
+  });
+
+  it('deduplicates rapid clicks on the same unopened bookmark and preserves concurrent handleRowClick bindings without clobbering', async () => {
+    mockChrome.__setTabs([
+      {
+        id: 1,
+        windowId: 10,
+        index: 0,
+        url: 'https://starter.example.com',
+        title: 'Starter',
+        active: true
+      } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setSessionStorage({});
+
+    const { result } = renderHook(() => useTabBindings('home'));
+    await waitFor(() => {
+      expect(result.current.isInitialTabsLoaded).toBe(true);
+    });
+
+    const bmA: chrome.bookmarks.BookmarkTreeNode = {
+      id: 'bm-concurrent-a',
+      title: 'Site A',
+      url: 'https://a.example.com'
+    };
+    const bmB: chrome.bookmarks.BookmarkTreeNode = {
+      id: 'bm-concurrent-b',
+      title: 'Site B',
+      url: 'https://b.example.com'
+    };
+
+    mockChrome.tabs.create.mockClear();
+
+    // 1. Rapid double-click on unopened bmA + simultaneous click on unopened bmB
+    await act(async () => {
+      await Promise.all([
+        result.current.handleRowClick(bmA),
+        result.current.handleRowClick(bmA),
+        result.current.handleRowClick(bmB)
+      ]);
+    });
+
+    // Only 1 tab created for bmA and 1 for bmB (2 total, never 3), and BOTH bindings survive!
+    expect(mockChrome.tabs.create).toHaveBeenCalledTimes(2);
+    expect(result.current.bindingsByBookmarkId['bm-concurrent-a']).toBeDefined();
+    expect(result.current.bindingsByBookmarkId['bm-concurrent-b']).toBeDefined();
+    expect(result.current.unpinnedTabs.map((t) => t.id)).toEqual([1]);
+  });
+
+  it('does not resurrect a closing bound tab if a stale session storage update arrives while tabs.remove is in flight', async () => {
+    mockChrome.__setTabs([
+      {
+        id: 1,
+        windowId: 10,
+        index: 0,
+        url: 'https://keep.example.com',
+        title: 'Keep',
+        active: true
+      } as chrome.tabs.Tab,
+      {
+        id: 2,
+        windowId: 10,
+        index: 1,
+        url: 'https://closing.example.com',
+        title: 'Closing',
+        active: false
+      } as chrome.tabs.Tab
+    ]);
+    const staleBinding = {
+      bookmarkId: 'bm-closing',
+      tabId: 2,
+      windowId: 10,
+      originalUrl: 'https://closing.example.com',
+      currentUrl: 'https://closing.example.com',
+      currentTitle: 'Closing',
+      isNavigatedAway: false
+    };
+    mockChrome.__setSessionStorage({
+      bindingsByBookmarkId: { 'bm-closing': staleBinding },
+      bookmarkIdByTabId: { 2: 'bm-closing' }
+    });
+
+    const { result } = renderHook(() => useTabBindings('home'));
+    await waitFor(() => {
+      expect(result.current.bookmarkIdByTabId[2]).toBe('bm-closing');
+    });
+
+    let finishRemove!: () => void;
+    mockChrome.tabs.remove.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishRemove = resolve;
+        })
+    );
+
+    let closePromise!: Promise<void>;
+    act(() => {
+      closePromise = result.current.closeMultipleTabs([2]);
+    });
+
+    // Simulate an external/late storage.session write still containing the closing tab 2
+    await act(async () => {
+      await mockChrome.storage.session.set({
+        bindingsByBookmarkId: { 'bm-closing': staleBinding },
+        bookmarkIdByTabId: { 2: 'bm-closing' }
+      });
+    });
+
+    // Tab 2 must remain stripped during and after tabs.remove completion
+    expect(result.current.bindingsByBookmarkId['bm-closing']).toBeUndefined();
+    expect(result.current.bookmarkIdByTabId[2]).toBeUndefined();
+
+    await act(async () => {
+      mockChrome.__setTabs([
+        {
+          id: 1,
+          windowId: 10,
+          index: 0,
+          url: 'https://keep.example.com',
+          title: 'Keep',
+          active: true
+        } as chrome.tabs.Tab
+      ]);
+      finishRemove();
+      await closePromise;
+    });
+
+    expect(result.current.bindingsByBookmarkId['bm-closing']).toBeUndefined();
+    expect(result.current.bookmarkIdByTabId[2]).toBeUndefined();
+    expect(
+      (mockChrome.__getSessionStorage().bindingsByBookmarkId as Record<string, unknown>)?.[
+        'bm-closing'
+      ]
+    ).toBeUndefined();
+  });
+
+  it('syncs cross-window tabSpaceByTabId changes from chrome.storage.local and updates getMostRecentTabIdForSpace synchronously in moveTabsToSpace', async () => {
+    mockChrome.__setTabs([
+      {
+        id: 10,
+        windowId: 10,
+        index: 0,
+        url: 'https://alpha.example.com',
+        title: 'Alpha',
+        active: true
+      } as chrome.tabs.Tab,
+      {
+        id: 11,
+        windowId: 10,
+        index: 1,
+        url: 'https://beta.example.com',
+        title: 'Beta',
+        active: false
+      } as chrome.tabs.Tab
+    ]);
+
+    const { result } = renderHook(() => useTabBindings('home'));
+    await waitFor(() => {
+      expect(result.current.isInitialTabsLoaded).toBe(true);
+    });
+
+    // Same-tick check: moveTabsToSpace updates tabSpaceByTabIdRef immediately so getMostRecentTabIdForSpace sees it right away
+    let sameTickMru: number | null = null;
+    await act(async () => {
+      await result.current.moveTabsToSpace([11], 'work');
+      sameTickMru = result.current.getMostRecentTabIdForSpace('work', new Set());
+    });
+    expect(sameTickMru).toBe(11);
+
+    // Simulate Window 2 writing a space assignment for tab 99 into chrome.storage.local
+    await act(async () => {
+      await mockChrome.storage.local.set({
+        tabSpaceByTabId: { 11: 'work', 99: 'research' }
+      });
+    });
+    expect(result.current.tabSpaceByTabId[99]).toBe('research');
+
+    // Creating a new tab in Window 1 preserves Window 2's tab 99 assignment
+    await act(async () => {
+      await result.current.createNewTab('https://gamma.example.com', 'home');
+    });
+    expect(result.current.tabSpaceByTabId[99]).toBe('research');
+  });
+
+  it('protects newly spawned command.html when currentActiveTab moved to newtab.html redirect stub and respects unpinnedTabIds/.new redirects in background helpers', async () => {
+    // 1. Stale activeTabId (10) resolves after user pressed Cmd+T (tab 11 = newtab.html, spawning tab 12 = command.html)
+    mockChrome.__setTabs([
+      {
+        id: 10,
+        windowId: 10,
+        url: 'https://github.com',
+        title: 'GitHub',
+        active: false
+      } as chrome.tabs.Tab,
+      {
+        id: 11,
+        windowId: 10,
+        url: 'chrome-extension://mock-extension-id/newtab.html',
+        title: 'New Tab',
+        active: true
+      } as chrome.tabs.Tab,
+      {
+        id: 12,
+        windowId: 10,
+        url: 'chrome-extension://mock-extension-id/command.html',
+        title: 'Arctic Command',
+        active: false
+      } as chrome.tabs.Tab
+    ]);
+
+    const closed = await closeInactiveArcticCommandTabs(10, 10, {});
+    expect(closed).toEqual([]);
+    expect(mockChrome.__getTabs().map((t) => t.id)).toEqual([10, 11, 12]);
+
+    // 2. activateQuickAccessFromEdge skips tabs in session.unpinnedTabIds instead of hijacking them
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              { id: 'bm-qa-docs', title: 'Docs', url: 'https://docs.example.com' },
+              { id: 'bm-dotnew', title: 'New Google Doc', url: 'https://docs.new' }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setTabs([
+      {
+        id: 40,
+        windowId: 10,
+        url: 'https://docs.example.com',
+        title: 'Duplicate Temp Tab',
+        active: true
+      } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setSessionStorage({
+      bindingsByBookmarkId: {},
+      bookmarkIdByTabId: {},
+      unpinnedTabIds: [40]
+    });
+
+    await activateQuickAccessFromEdge('bm-qa-docs', 10, false);
+    const sessionAfterEdge = mockChrome.__getSessionStorage();
+    // Must open a dedicated bound tab instead of stealing unpinned tab 40
+    expect((sessionAfterEdge.bindingsByBookmarkId as Record<string, any>)['bm-qa-docs'].tabId).not.toBe(
+      40
+    );
+    expect((sessionAfterEdge.bookmarkIdByTabId as Record<number, string>)[40]).toBeUndefined();
+
+    // 3. Background handleTabUpdated resolves docs.new redirect without marking isNavigatedAway = true,
+    //    and handleBackgroundBookmarkRemoved cleans up session bindings when deleted
+    mockChrome.__setSessionStorage({
+      bindingsByBookmarkId: {
+        'bm-dotnew': {
+          bookmarkId: 'bm-dotnew',
+          tabId: 88,
+          windowId: 10,
+          originalUrl: 'https://docs.new',
+          currentUrl: 'https://docs.new',
+          currentTitle: 'New Google Doc',
+          isNavigatedAway: false
+        }
+      },
+      bookmarkIdByTabId: { 88: 'bm-dotnew' }
+    });
+    await handleBackgroundTabUpdated(
+      88,
+      {
+        url: 'https://docs.google.com/document/d/9xyz/edit',
+        title: 'Design Doc - Google Docs',
+        status: 'complete'
+      },
+      {
+        id: 88,
+        windowId: 10,
+        url: 'https://docs.google.com/document/d/9xyz/edit',
+        title: 'Design Doc - Google Docs',
+        active: true
+      } as chrome.tabs.Tab
+    );
+
+    const updatedDotNew = (
+      mockChrome.__getSessionStorage().bindingsByBookmarkId as Record<string, any>
+    )['bm-dotnew'];
+    expect(updatedDotNew.originalUrl).toBe('https://docs.google.com/document/d/9xyz/edit');
+    expect(updatedDotNew.isNavigatedAway).toBe(false);
+
+    await handleBackgroundBookmarkRemoved('bm-dotnew', {
+      node: { id: 'bm-dotnew', title: 'Design Doc', url: updatedDotNew.originalUrl }
+    });
+    expect(
+      (mockChrome.__getSessionStorage().bindingsByBookmarkId as Record<string, any>)['bm-dotnew']
+    ).toBeUndefined();
+    expect(
+      (mockChrome.__getSessionStorage().bookmarkIdByTabId as Record<number, string>)[88]
+    ).toBeUndefined();
   });
 });
