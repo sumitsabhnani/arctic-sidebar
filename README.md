@@ -14,10 +14,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-2.5.2-blue.svg" alt="Version 2.5.2" />
+  <img src="https://img.shields.io/badge/version-2.6.0-blue.svg" alt="Version 2.6.0" />
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License MIT" />
   <img src="https://img.shields.io/badge/manifest-v3-orange.svg" alt="Manifest V3" />
-  <img src="https://img.shields.io/badge/tests-537%20passed-brightgreen.svg" alt="Tests" />
+  <img src="https://img.shields.io/badge/tests-546%20passed-brightgreen.svg" alt="Tests" />
   <img src="https://img.shields.io/badge/privacy-100%25_local_%26_tracker--free-teal.svg" alt="Privacy" />
 </p>
 
@@ -80,6 +80,7 @@ Install Arctic directly from the official **Chrome Web Store**:
 * **14 Curated Palettes:** Includes Comfort Mid-Tone palettes (*Nordic Dusk*, *Everforest Mist*, *Velvet Frappé*, *Warm Oatmeal*) alongside classic accents (*Crystal Aqua*, *Aqua Lagoon*, *Arctic Aurora*, *Coral Breeze*, *Glacier Blue*, *Midnight Amethyst*, *Forest Sage*, *Warm Terracotta*, *Slate Grey*, and *Pure Monochrome*).
 
 ### 🎯 Arc-Style Ergonomics & Hidden Gems
+* **On-Page Selection Pill & Inline Google Translate:** Select text on any webpage to copy text, copy a deep `#:~:text=` highlight link, search the web (or open selected URLs), save the quote to your active Space, or open an inline Google Translate popup with automatic Chrome & page language detection—with every pill button individually toggleable in Settings.
 * **Center-Screen URL Editor & Right-Click `Edit URL`:** Click the sidebar address bar or right-click any saved tab, Quick Access tile, or open/sleeping tab and choose **Edit URL** to inspect and edit the full URL (plus structured `?key=value` query parameters) in a sleek centered floating bar—without opening, waking, or copying the tab first.
 * **Favicon Click to Reset:** Deep in a website on a pinned tab? Clicking its favicon instantly resets the tab back to your original saved root URL (just like Arc!). Double-clicking reloads.
 * **Double-Click to Rename:** Clean up 100-character cluttered web titles. Double-click any tab, folder, or space title to give it a clean, custom name.
@@ -125,7 +126,7 @@ cd arctic-sidebar
 # Install dependencies
 npm install
 
-# Run automated test suite (537 tests)
+# Run automated test suite (546 tests)
 npm test
 
 # Build for production
