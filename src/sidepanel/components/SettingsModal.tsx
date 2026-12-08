@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
   X,
   Palette,
@@ -19,10 +19,64 @@ import {
   PanelLeftClose,
   Keyboard,
   Quote,
+  Search,
+  Languages,
+  Copy,
+  Link2,
+  Bookmark,
   ExternalLink
 } from 'lucide-react';
-import type { BookmarkFolderOption, ColorThemeId, EdgeTriggerMode, ThemeMode } from '../../types';
+import type {
+  BookmarkFolderOption,
+  ColorThemeId,
+  EdgeTriggerMode,
+  HighlightPillActionKey,
+  HighlightPillActions,
+  ThemeMode
+} from '../../types';
+import {
+  DEFAULT_HIGHLIGHT_PILL_ACTIONS,
+  normalizeHighlightPillActions
+} from '../utils/highlight';
 import { COLOR_THEMES } from '../utils/theme';
+
+const HIGHLIGHT_PILL_ACTION_ITEMS: ReadonlyArray<{
+  key: HighlightPillActionKey;
+  label: string;
+  hint: string;
+  Icon: React.ComponentType<{ className?: string; 'aria-hidden'?: boolean | 'true' | 'false' }>;
+}> = [
+  {
+    key: 'copyText',
+    label: 'Copy Text',
+    hint: 'Plain selected text',
+    Icon: Copy
+  },
+  {
+    key: 'copyLink',
+    label: 'Copy Link',
+    hint: 'Deep quote link',
+    Icon: Link2
+  },
+  {
+    key: 'searchOrOpenLink',
+    label: 'Search Web',
+    hint: 'Web search or open URL',
+    Icon: Search
+  },
+  {
+    key: 'saveHighlight',
+    label: 'Save Highlight',
+    hint: 'Save quote to Space',
+    Icon: Bookmark
+  },
+  {
+    key: 'translate',
+    label: 'Translate',
+    hint: 'Google Translate popup',
+    Icon: Languages
+  }
+];
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -37,6 +91,7 @@ interface SettingsModalProps {
   edgeTriggerMode?: EdgeTriggerMode;
   tabPageFocusEnabled?: boolean;
   highlightPillEnabled?: boolean;
+  highlightPillActions?: HighlightPillActions;
   allFolders: BookmarkFolderOption[];
   activeFolderIds: {
     quickAccessId: string | null;
@@ -54,6 +109,7 @@ interface SettingsModalProps {
   onChangeEdgeTriggerMode?: (mode: EdgeTriggerMode) => void;
   onToggleTabPageFocus?: (enabled: boolean) => void;
   onToggleHighlightPill?: (enabled: boolean) => void;
+  onChangeHighlightPillActions?: (actions: HighlightPillActions) => void;
   onSelectQuickAccessFolder: (id: string) => void;
   onSelectWorkspaceFolder: (id: string) => void;
   onResetFolders: () => void;
@@ -73,6 +129,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   edgeTriggerMode = 'push',
   tabPageFocusEnabled = false,
   highlightPillEnabled = false,
+  highlightPillActions,
   allFolders,
   activeFolderIds,
   autoArchiveInterval,
@@ -86,6 +143,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChangeEdgeTriggerMode,
   onToggleTabPageFocus,
   onToggleHighlightPill,
+  onChangeHighlightPillActions,
   onSelectQuickAccessFolder,
   onSelectWorkspaceFolder,
   onResetFolders,
@@ -97,6 +155,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [sidebarShortcut, setSidebarShortcut] = useState<string>('');
   const hibernateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMountedRef = useRef<boolean>(true);
+  const pillFieldsetId = useId();
+  const resolvedPillActions = normalizeHighlightPillActions(highlightPillActions);
+  const enabledPillActionCount = HIGHLIGHT_PILL_ACTION_ITEMS.reduce(
+    (acc, item) => acc + (resolvedPillActions[item.key] ? 1 : 0),
+    0
+  );
+  const allPillActionsEnabled =
+    enabledPillActionCount === HIGHLIGHT_PILL_ACTION_ITEMS.length;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -657,34 +723,106 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* On-Page Highlight Pill Toggle */}
+          {/* On-Page Highlight Pill Toggle & Per-Button Configuration */}
           {onToggleHighlightPill && (
-            <div className="flex items-center justify-between pt-2 border-t border-black/[0.06] dark:border-white/[0.06]">
-              <div className="flex flex-col pr-2">
-                <span className="font-semibold text-zinc-900 dark:text-white flex items-center gap-1.5">
-                  <Quote className="w-3.5 h-3.5 theme-accent-text" />
-                  On-Page Highlight Pill (Share &amp; Save Quotes)
-                </span>
-                <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                  Show a floating pill when selecting text on any webpage to copy text, copy a deep highlight link, or save the quote to your active Space.
-                </span>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-label="On-Page Highlight Pill (Share & Save Quotes)"
-                aria-checked={highlightPillEnabled}
-                onClick={() => onToggleHighlightPill(!highlightPillEnabled)}
-                className={`relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                  highlightPillEnabled ? 'theme-accent-bg' : 'bg-zinc-300 dark:bg-zinc-700'
-                }`}
-              >
-                <span
-                  className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
-                    highlightPillEnabled ? 'translate-x-4' : 'translate-x-0'
+            <div className="flex flex-col space-y-2 pt-2 border-t border-black/[0.06] dark:border-white/[0.06]">
+              <div className="flex items-center justify-between">
+                <div className="flex flex-col pr-2">
+                  <span className="font-semibold text-zinc-900 dark:text-white flex items-center gap-1.5">
+                    <Quote className="w-3.5 h-3.5 theme-accent-text" />
+                    On-Page Highlight Pill (Share &amp; Save Quotes)
+                  </span>
+                  <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Show a floating action toolbar when selecting text on any webpage, and choose which buttons appear.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="On-Page Highlight Pill (Share & Save Quotes)"
+                  aria-checked={highlightPillEnabled}
+                  onClick={() => onToggleHighlightPill(!highlightPillEnabled)}
+                  className={`relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)] focus-visible:ring-offset-1 ${
+                    highlightPillEnabled ? 'theme-accent-bg' : 'bg-zinc-300 dark:bg-zinc-700'
                   }`}
-                />
-              </button>
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-sm ring-0 transition duration-200 ease-in-out ${
+                      highlightPillEnabled ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {highlightPillEnabled && onChangeHighlightPillActions && (
+                <fieldset className="relative min-w-0 border-0 p-0 m-0 flex flex-col space-y-1.5 pt-1">
+                  <legend className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300 pr-16 p-0">
+                    Visible Pill Buttons ({enabledPillActionCount}/{HIGHLIGHT_PILL_ACTION_ITEMS.length})
+                  </legend>
+                  {!allPillActionsEnabled && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeHighlightPillActions({ ...DEFAULT_HIGHLIGHT_PILL_ACTIONS })
+                      }
+                      className="absolute top-1 right-0 text-[10.5px] font-medium theme-accent-text hover:underline cursor-pointer"
+                    >
+                      Select all
+                    </button>
+                  )}
+                  <div className="flex flex-col space-y-1">
+                    {HIGHLIGHT_PILL_ACTION_ITEMS.map(({ key, label, hint, Icon }) => {
+                      const inputId = `${pillFieldsetId}-${key}`;
+                      const checked = Boolean(resolvedPillActions[key]);
+                      return (
+                        <div
+                          key={key}
+                          className={`flex items-center gap-2 pl-2 rounded-lg border transition-colors ${
+                            checked
+                              ? 'theme-active-card text-zinc-900 dark:text-white'
+                              : 'border-black/5 dark:border-white/5 bg-black/[0.02] dark:bg-white/[0.02] text-zinc-500 dark:text-zinc-400 hover:border-black/15 dark:hover:border-white/15'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            id={inputId}
+                            name={`highlight-pill-${key}`}
+                            checked={checked}
+                            onChange={(e) =>
+                              onChangeHighlightPillActions({
+                                ...resolvedPillActions,
+                                [key]: e.target.checked
+                              })
+                            }
+                            style={{ accentColor: 'var(--theme-accent)' }}
+                            className="h-3.5 w-3.5 rounded cursor-pointer flex-shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2"
+                          />
+                          <label
+                            htmlFor={inputId}
+                            className="flex items-center justify-between gap-2 flex-1 min-w-0 py-1.5 pr-2 cursor-pointer select-none"
+                          >
+                            <span className="flex items-center gap-1.5 font-medium text-[11px] truncate">
+                              <Icon className="w-3 h-3 flex-shrink-0 opacity-80" aria-hidden="true" />
+                              <span>{label}</span>
+                            </span>
+                            <span className="text-[10px] text-zinc-400 dark:text-zinc-500 truncate">
+                              {hint}
+                            </span>
+                          </label>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {enabledPillActionCount === 0 && (
+                    <p
+                      role="status"
+                      className="text-[10.5px] px-2 py-1 rounded-md bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-300 leading-normal"
+                    >
+                      No buttons selected — choose at least one button to display the selection pill on webpages.
+                    </p>
+                  )}
+                </fieldset>
+              )}
             </div>
           )}
 

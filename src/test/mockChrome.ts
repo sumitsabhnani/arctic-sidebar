@@ -102,6 +102,8 @@ export function createMockChrome() {
   const runtimeMessageListeners = new Set<(message: unknown, sender: chrome.runtime.MessageSender, sendResponse: (response?: unknown) => void) => void>();
   const runtimeConnectListeners = new Set<(port: chrome.runtime.Port) => void>();
   let hostPermissionsGranted = false;
+  let uiLanguageState = 'en-US';
+  let acceptLanguagesState: string[] = ['en-US', 'en'];
   let registeredScripts: chrome.scripting.RegisteredContentScript[] = [];
   let commandsState: chrome.commands.Command[] = [
     {
@@ -855,6 +857,19 @@ export function createMockChrome() {
         return true;
       })
     },
+    i18n: {
+      getUILanguage: vi.fn(() => uiLanguageState),
+      getAcceptLanguages: vi.fn(async (cb?: (languages: string[]) => void) => {
+        const list = [...acceptLanguagesState];
+        if (typeof cb === 'function') cb(list);
+        return list;
+      }),
+      detectLanguage: vi.fn(async () => ({
+        isReliable: false,
+        languages: [] as chrome.i18n.DetectedLanguage[]
+      })),
+      getMessage: vi.fn((name: string) => name)
+    },
     scripting: {
       getRegisteredContentScripts: vi.fn(async (filter?: { ids?: string[] }) => {
         if (filter?.ids) {
@@ -881,6 +896,10 @@ export function createMockChrome() {
     // Test helpers to inspect or reset internal states
     __setHostPermissionsGranted: (granted: boolean) => {
       hostPermissionsGranted = granted;
+    },
+    __setI18nLanguages: (uiLanguage: string, acceptLanguages?: string[]) => {
+      uiLanguageState = uiLanguage;
+      acceptLanguagesState = acceptLanguages ? [...acceptLanguages] : [uiLanguage];
     },
     __setCommands: (commands: chrome.commands.Command[]) => {
       commandsState = cloneTree(commands);
@@ -966,6 +985,8 @@ export function createMockChrome() {
       runtimeMessageListeners.clear();
       runtimeConnectListeners.clear();
       hostPermissionsGranted = false;
+      uiLanguageState = 'en-US';
+      acceptLanguagesState = ['en-US', 'en'];
       registeredScripts = [];
       commandsState = [
         {

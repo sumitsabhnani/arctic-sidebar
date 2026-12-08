@@ -247,11 +247,13 @@ describe('SettingsModal component', () => {
 
   it('renders On-Page Highlight Pill switch when onToggleHighlightPill is provided and toggles value', () => {
     const onToggleHighlightPill = vi.fn();
+    const onChangeHighlightPillActions = vi.fn();
     render(
       <SettingsModal
         {...defaultProps}
         highlightPillEnabled={false}
         onToggleHighlightPill={onToggleHighlightPill}
+        onChangeHighlightPillActions={onChangeHighlightPillActions}
       />
     );
 
@@ -259,9 +261,106 @@ describe('SettingsModal component', () => {
       name: 'On-Page Highlight Pill (Share & Save Quotes)'
     });
     expect(pillSwitch).toHaveAttribute('aria-checked', 'false');
+    // Sub-checklist stays collapsed when master feature toggle is off
+    expect(screen.queryByText(/Visible Pill Buttons/i)).toBeNull();
 
     fireEvent.click(pillSwitch);
     expect(onToggleHighlightPill).toHaveBeenCalledWith(true);
+  });
+
+  it('allows independently configuring which buttons appear on the On-Page Highlight Pill when enabled', () => {
+    const onToggleHighlightPill = vi.fn();
+    const onChangeHighlightPillActions = vi.fn();
+    const { rerender } = render(
+      <SettingsModal
+        {...defaultProps}
+        highlightPillEnabled={true}
+        highlightPillActions={{
+          searchOrOpenLink: true,
+          translate: true,
+          copyText: true,
+          copyLink: true,
+          saveHighlight: true
+        }}
+        onToggleHighlightPill={onToggleHighlightPill}
+        onChangeHighlightPillActions={onChangeHighlightPillActions}
+      />
+    );
+
+    expect(screen.getByText('Visible Pill Buttons (5/5)')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Select all' })).toBeNull();
+
+    const checkboxes = screen.getAllByRole('checkbox');
+    expect(checkboxes.map((cb) => cb.getAttribute('name'))).toEqual([
+      'highlight-pill-copyText',
+      'highlight-pill-copyLink',
+      'highlight-pill-searchOrOpenLink',
+      'highlight-pill-saveHighlight',
+      'highlight-pill-translate'
+    ]);
+
+    const translateCheckbox = screen.getByRole('checkbox', { name: /Translate/i });
+    expect(translateCheckbox).toBeChecked();
+    fireEvent.click(translateCheckbox);
+    expect(onChangeHighlightPillActions).toHaveBeenCalledWith({
+      searchOrOpenLink: true,
+      translate: false,
+      copyText: true,
+      copyLink: true,
+      saveHighlight: true
+    });
+
+    // Re-render with subset (2/5) -> shows Select all button
+    onChangeHighlightPillActions.mockClear();
+    rerender(
+      <SettingsModal
+        {...defaultProps}
+        highlightPillEnabled={true}
+        highlightPillActions={{
+          searchOrOpenLink: false,
+          translate: true,
+          copyText: false,
+          copyLink: false,
+          saveHighlight: true
+        }}
+        onToggleHighlightPill={onToggleHighlightPill}
+        onChangeHighlightPillActions={onChangeHighlightPillActions}
+      />
+    );
+
+    expect(screen.getByText('Visible Pill Buttons (2/5)')).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /Search Web/i })).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: /Save Highlight/i })).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: /Translate/i })).toBeChecked();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
+    expect(onChangeHighlightPillActions).toHaveBeenCalledWith({
+      searchOrOpenLink: true,
+      translate: true,
+      copyText: true,
+      copyLink: true,
+      saveHighlight: true
+    });
+
+    // Re-render with 0/5 selected -> displays helpful empty-selection notice
+    rerender(
+      <SettingsModal
+        {...defaultProps}
+        highlightPillEnabled={true}
+        highlightPillActions={{
+          searchOrOpenLink: false,
+          translate: false,
+          copyText: false,
+          copyLink: false,
+          saveHighlight: false
+        }}
+        onToggleHighlightPill={onToggleHighlightPill}
+        onChangeHighlightPillActions={onChangeHighlightPillActions}
+      />
+    );
+
+    expect(screen.getByText('Visible Pill Buttons (0/5)')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/No buttons selected/i);
   });
 
   it('closes modal when Escape key is pressed and skips background shortcut polling when document is hidden', async () => {

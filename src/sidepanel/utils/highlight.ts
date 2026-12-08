@@ -1,8 +1,45 @@
-import type { StoredHighlightMeta } from '../../types';
+import type { HighlightPillActions, StoredHighlightMeta } from '../../types';
 import { hasPageScriptingPermission, isInjectableWebUrl } from './tabPageFocus';
 import { getDomainFromUrl } from './url';
 
 export const HIGHLIGHTS_STORAGE_KEY = 'highlightsByBookmarkId';
+
+export const DEFAULT_HIGHLIGHT_PILL_ACTIONS: HighlightPillActions = {
+  searchOrOpenLink: true,
+  translate: true,
+  copyText: true,
+  copyLink: true,
+  saveHighlight: true
+};
+
+export function normalizeHighlightPillActions(raw: unknown): HighlightPillActions {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_HIGHLIGHT_PILL_ACTIONS };
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    searchOrOpenLink:
+      typeof obj.searchOrOpenLink === 'boolean'
+        ? obj.searchOrOpenLink
+        : DEFAULT_HIGHLIGHT_PILL_ACTIONS.searchOrOpenLink,
+    translate:
+      typeof obj.translate === 'boolean'
+        ? obj.translate
+        : DEFAULT_HIGHLIGHT_PILL_ACTIONS.translate,
+    copyText:
+      typeof obj.copyText === 'boolean'
+        ? obj.copyText
+        : DEFAULT_HIGHLIGHT_PILL_ACTIONS.copyText,
+    copyLink:
+      typeof obj.copyLink === 'boolean'
+        ? obj.copyLink
+        : DEFAULT_HIGHLIGHT_PILL_ACTIONS.copyLink,
+    saveHighlight:
+      typeof obj.saveHighlight === 'boolean'
+        ? obj.saveHighlight
+        : DEFAULT_HIGHLIGHT_PILL_ACTIONS.saveHighlight
+  };
+}
 
 /**
  * Percent-encodes a single token for WICG Scroll-to-Text Fragment (`#:~:text=...`).

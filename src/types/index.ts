@@ -61,6 +61,16 @@ export interface SiteSearchEngine {
 
 export type EdgeTriggerMode = 'push' | 'hover';
 
+export interface HighlightPillActions {
+  searchOrOpenLink: boolean;
+  translate: boolean;
+  copyText: boolean;
+  copyLink: boolean;
+  saveHighlight: boolean;
+}
+
+export type HighlightPillActionKey = keyof HighlightPillActions;
+
 export interface CachedFaviconEntry {
   dataUrl?: string;
   iconUrl?: string;
@@ -103,6 +113,7 @@ export interface LocalSettings {
   edgeTriggerEnabled?: boolean;
   edgeTriggerMode?: EdgeTriggerMode;
   highlightPillEnabled?: boolean;
+  highlightPillActions?: HighlightPillActions;
   tabPageFocusEnabled?: boolean;
   hasDismissedPageFocusTip?: boolean;
   sidebarDockSide?: 'left' | 'right';
