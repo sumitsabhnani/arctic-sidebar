@@ -1,6 +1,6 @@
 {
   "name": "arctic-sidebar",
-  "version": "2.5.2",
+  "version": "2.6.0",
   "description": "Arctic: Vertical Sidebar & Tabs Chrome Extension",
   "type": "module",
   "scripts": {
