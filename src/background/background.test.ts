@@ -1946,5 +1946,45 @@ describe('Background service worker reminder lifecycle', () => {
         );
       expect(highlightPillInjections).toHaveLength(0);
     });
+
+    it('handles TRANSLATE_SELECTED_TEXT via Google Translate using Chrome language settings', async () => {
+      mockChrome.__setI18nLanguages('de-DE', ['de-DE', 'de', 'en-US']);
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          sentences: [{ trans: 'Hallo Welt', orig: 'Hello world' }],
+          src: 'en'
+        })
+      })) as unknown as typeof fetch;
+
+      try {
+        const response = await new Promise<{
+          ok: boolean;
+          translatedText?: string;
+          detectedSourceLang?: string;
+          targetLang?: string;
+        }>((resolve) => {
+          handleRuntimeMessage(
+            {
+              type: 'TRANSLATE_SELECTED_TEXT',
+              text: 'Hello world',
+              targetLang: 'auto',
+              pageLanguage: 'en'
+            },
+            { tab: { id: 1, windowId: 10 } as chrome.tabs.Tab },
+            (resp) => resolve(resp as { ok: boolean; translatedText?: string })
+          );
+        });
+
+        expect(response.ok).toBe(true);
+        expect(response.translatedText).toBe('Hallo Welt');
+        expect(response.detectedSourceLang).toBe('en');
+        expect(response.targetLang).toBe('de');
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
   });
 });

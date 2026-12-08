@@ -20,6 +20,7 @@ import type {
   ColorThemeId,
   ThemeMode,
   EdgeTriggerMode,
+  HighlightPillActions,
   StoredHighlightMeta
 } from '../types';
 import {
@@ -50,9 +51,11 @@ import {
   subscribeTabTerminalState
 } from './utils/tabPageFocus';
 import {
+  DEFAULT_HIGHLIGHT_PILL_ACTIONS,
   HIGHLIGHTS_STORAGE_KEY,
   getActiveTabHighlightSelection,
   hasTextFragment,
+  normalizeHighlightPillActions,
   removeStoredHighlights,
   scrollToHighlightInTab
 } from './utils/highlight';
@@ -227,6 +230,9 @@ export const App: React.FC = () => {
   const [edgeTriggerMode, setEdgeTriggerMode] = useState<EdgeTriggerMode>('push');
   const [tabPageFocusEnabled, setTabPageFocusEnabled] = useState<boolean>(true);
   const [highlightPillEnabled, setHighlightPillEnabled] = useState<boolean>(true);
+  const [highlightPillActions, setHighlightPillActions] = useState<HighlightPillActions>(() => ({
+    ...DEFAULT_HIGHLIGHT_PILL_ACTIONS
+  }));
   const [highlightsByBookmarkId, setHighlightsByBookmarkId] = useState<
     Record<string, StoredHighlightMeta>
   >({});
@@ -284,6 +290,7 @@ export const App: React.FC = () => {
         'edgeTriggerMode',
         'tabPageFocusEnabled',
         'highlightPillEnabled',
+        'highlightPillActions',
         HIGHLIGHTS_STORAGE_KEY,
         'hasDismissedPageFocusTip',
         'sidebarDockSide',
@@ -323,6 +330,9 @@ export const App: React.FC = () => {
         }
         if (typeof res.highlightPillEnabled === 'boolean') {
           setHighlightPillEnabled(res.highlightPillEnabled);
+        }
+        if (res.highlightPillActions && typeof res.highlightPillActions === 'object') {
+          setHighlightPillActions(normalizeHighlightPillActions(res.highlightPillActions));
         }
         if (res[HIGHLIGHTS_STORAGE_KEY] && typeof res[HIGHLIGHTS_STORAGE_KEY] === 'object') {
           setHighlightsByBookmarkId(
@@ -407,6 +417,11 @@ export const App: React.FC = () => {
           typeof changes.highlightPillEnabled.newValue === 'boolean'
         ) {
           setHighlightPillEnabled(changes.highlightPillEnabled.newValue);
+        }
+        if (changes.highlightPillActions !== undefined) {
+          setHighlightPillActions(
+            normalizeHighlightPillActions(changes.highlightPillActions.newValue)
+          );
         }
         if (changes[HIGHLIGHTS_STORAGE_KEY]) {
           setHighlightsByBookmarkId(
@@ -900,6 +915,12 @@ export const App: React.FC = () => {
     },
     [hasEdgeHostPermission]
   );
+
+  const handleChangeHighlightPillActions = useCallback((nextActions: HighlightPillActions) => {
+    const normalized = normalizeHighlightPillActions(nextActions);
+    setHighlightPillActions(normalized);
+    chrome.storage.local.set({ highlightPillActions: normalized } as LocalSettings);
+  }, []);
 
   const handleCopyActiveTabUrl = useCallback(
     async (_fallbackUrl: string): Promise<{ copiedHighlight?: boolean } | void> => {
@@ -3580,6 +3601,7 @@ export const App: React.FC = () => {
         edgeTriggerMode={edgeTriggerMode}
         tabPageFocusEnabled={tabPageFocusEnabled && hasEdgeHostPermission}
         highlightPillEnabled={highlightPillEnabled && hasEdgeHostPermission}
+        highlightPillActions={highlightPillActions}
         allFolders={allFolders}
         activeFolderIds={activeFolderIds}
         autoArchiveInterval={autoArchiveInterval}
@@ -3593,6 +3615,7 @@ export const App: React.FC = () => {
         onChangeEdgeTriggerMode={handleChangeEdgeTriggerMode}
         onToggleTabPageFocus={handleToggleTabPageFocus}
         onToggleHighlightPill={handleToggleHighlightPill}
+        onChangeHighlightPillActions={handleChangeHighlightPillActions}
         onSelectQuickAccessFolder={setQuickAccessFolderId}
         onSelectWorkspaceFolder={setWorkspaceFolderId}
         onResetFolders={resetToDefaultFolders}
