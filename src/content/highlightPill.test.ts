@@ -97,6 +97,19 @@ describe('highlightPill content script (on-page floating selection pill)', () =>
     expect(copyBtn).not.toBeNull();
     expect(saveBtn).not.toBeNull();
 
+    // Verify default left-to-right toolbar button order:
+    // 1. Copy Text, 2. Copy Link, 3. Search Web, 4. Save Highlight, 5. Translate
+    const orderedPillButtons = Array.from(
+      capturedShadowRoots[0].querySelectorAll('.arctic-hl-pill > button.arctic-hl-btn')
+    ).map((b) => b.textContent);
+    expect(orderedPillButtons).toEqual([
+      'Copy Text',
+      'Copy Link',
+      'Search Web',
+      'Save Highlight',
+      'Translate'
+    ]);
+
     // 1. Click "Copy Text" -> writes raw selected text to clipboard and shows "Copied Text!"
     copyTextBtn.click();
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
@@ -455,5 +468,286 @@ describe('highlightPill content script (on-page floating selection pill)', () =>
       Element.prototype.scrollIntoView = origScrollIntoView;
       getEntriesSpy.mockRestore();
     }
+  });
+
+  it('opens Google Translate popup from selection pill, auto-detects source/target languages, supports target language switching, copies translation, and handles retry/open in Google Translate', async () => {
+    mockChrome.__setLocalStorage({
+      highlightPillEnabled: true,
+      theme: 'dark'
+    });
+
+    let shouldFailNext = false;
+    mockChrome.runtime.onMessage.addListener(
+      (
+        msg: unknown,
+        _sender: chrome.runtime.MessageSender,
+        sendResponse: (resp?: unknown) => void
+      ) => {
+        const m = msg as {
+          type?: string;
+          text?: string;
+          targetLang?: string;
+          pageLanguage?: string;
+        };
+        if (m?.type === 'TRANSLATE_SELECTED_TEXT') {
+          if (shouldFailNext) {
+            shouldFailNext = false;
+            sendResponse({
+              ok: false,
+              targetLang: 'en',
+              preferredLanguages: ['en', 'de'],
+              error: 'Network offline'
+            });
+            return;
+          }
+          if (m.targetLang === 'es') {
+            sendResponse({
+              ok: true,
+              translatedText: 'Buenos días a todos',
+              detectedSourceLang: 'de',
+              targetLang: 'es',
+              preferredLanguages: ['en', 'de'],
+              googleTranslateUrl:
+                'https://translate.google.com/?sl=de&tl=es&text=Guten%20Morgen%20zusammen&op=translate'
+            });
+            return;
+          }
+          sendResponse({
+            ok: true,
+            translatedText: 'Good morning everyone <script>alert(1)</script>',
+            detectedSourceLang: 'de',
+            targetLang: 'en',
+            preferredLanguages: ['en', 'de'],
+            dictionary: [{ pos: 'phrase', terms: ['good morning all', 'hello everyone'] }],
+            googleTranslateUrl:
+              'https://translate.google.com/?sl=de&tl=en&text=Guten%20Morgen%20zusammen&op=translate'
+          });
+        }
+      }
+    );
+
+    await import('./highlightPill');
+    await new Promise((r) => setTimeout(r, 10));
+
+    const article = document.createElement('article');
+    article.setAttribute('lang', 'de-DE');
+    const p = document.createElement('p');
+    p.textContent = 'Guten Morgen zusammen';
+    article.appendChild(p);
+    document.body.appendChild(article);
+
+    const range = document.createRange();
+    range.selectNodeContents(p);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    document.dispatchEvent(
+      new MouseEvent('mouseup', { bubbles: true, clientX: 240, clientY: 160 })
+    );
+    await new Promise((r) => setTimeout(r, 25));
+
+    const root = capturedShadowRoots[capturedShadowRoots.length - 1];
+    const translateBtn = root.querySelector(
+      'button.arctic-hl-translate-btn'
+    ) as HTMLButtonElement;
+    expect(translateBtn).not.toBeNull();
+    expect(translateBtn.textContent).toContain('Translate');
+    expect(translateBtn.getAttribute('aria-expanded')).toBe('false');
+
+    // 1. Click Translate -> opens popup, sends TRANSLATE_SELECTED_TEXT with auto target & pageLanguage
+    mockChrome.runtime.sendMessage.mockClear();
+    translateBtn.click();
+
+    expect(mockChrome.runtime.sendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'TRANSLATE_SELECTED_TEXT',
+        text: 'Guten Morgen zusammen',
+        targetLang: 'auto',
+        pageLanguage: 'de-DE'
+      }),
+      expect.any(Function)
+    );
+
+    const popup = root.querySelector('.arctic-hl-translate-popup') as HTMLDivElement;
+    expect(popup).not.toBeNull();
+    expect(translateBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(translateBtn.getAttribute('data-active')).toBe('true');
+
+    // Displays detected source language ("German"), auto-selected target ("en"), XSS-safe translated text, and dictionary terms
+    const sourceLangEl = popup.querySelector('.arctic-hl-source-lang') as HTMLSpanElement;
+    const targetSelect = popup.querySelector('.arctic-hl-target-select') as HTMLSelectElement;
+    const translatedTextEl = popup.querySelector('.arctic-hl-translated-text') as HTMLDivElement;
+    expect(sourceLangEl.textContent).toBe('German');
+    expect(targetSelect.value).toBe('en');
+    // User's Chrome preferred languages ('en', 'de') appear at the very top of the dropdown
+    expect(targetSelect.options[0].value).toBe('en');
+    expect(targetSelect.options[1].value).toBe('de');
+    expect(translatedTextEl.querySelector('script')).toBeNull();
+    expect(translatedTextEl.textContent).toBe(
+      'Good morning everyone <script>alert(1)</script>'
+    );
+    expect(popup.querySelector('.arctic-hl-dict-terms')?.textContent).toContain(
+      'good morning all'
+    );
+
+    // Scrolling while popup is open does NOT unmount the popup
+    window.dispatchEvent(new Event('scroll'));
+    expect(root.querySelector('.arctic-hl-translate-popup')).not.toBeNull();
+
+    // 2. Copy translation inside popup -> writes translated text to clipboard and keeps popup open
+    const popupCopyBtn = popup.querySelector(
+      'button.arctic-hl-copy-trans-btn'
+    ) as HTMLButtonElement;
+    popupCopyBtn.click();
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+      'Good morning everyone <script>alert(1)</script>'
+    );
+    expect(popupCopyBtn.textContent).toContain('Copied!');
+    expect(root.querySelector('.arctic-hl-translate-popup')).not.toBeNull();
+
+    // 3. Switch target language in dropdown to Spanish ('es') -> re-translates in place (with error + Retry check)
+    shouldFailNext = true;
+    targetSelect.value = 'es';
+    targetSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+    const retryBtn = popup.querySelector('button.arctic-hl-retry-btn') as HTMLButtonElement;
+    expect(retryBtn).not.toBeNull();
+    expect(popup.textContent).toContain('Network offline');
+
+    // Click Retry -> succeeds and updates translated text to Spanish
+    retryBtn.click();
+    expect(popup.querySelector('.arctic-hl-translated-text')?.textContent).toBe(
+      'Buenos días a todos'
+    );
+    expect(targetSelect.value).toBe('es');
+
+    // 4. Close button ('×') closes popup while keeping the selection pill available
+    const closeBtn = popup.querySelector('button.arctic-hl-popup-close') as HTMLButtonElement;
+    closeBtn.click();
+    expect(root.querySelector('.arctic-hl-translate-popup')).toBeNull();
+    expect(translateBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(document.getElementById('arctic-highlight-pill-host')).not.toBeNull();
+
+    // Re-opening hits session cache for instant display, and clicking "Google Translate" opens full web view
+    translateBtn.click();
+    const reopenedPopup = root.querySelector('.arctic-hl-translate-popup') as HTMLDivElement;
+    expect(reopenedPopup).not.toBeNull();
+    const openGtBtn = reopenedPopup.querySelector(
+      'button.arctic-hl-open-gt-btn'
+    ) as HTMLButtonElement;
+    mockChrome.runtime.sendMessage.mockClear();
+    openGtBtn.click();
+    expect(mockChrome.runtime.sendMessage).toHaveBeenCalledWith(
+      {
+        type: 'OPEN_SELECTED_LINK',
+        url: 'https://translate.google.com/?sl=de&tl=en&text=Guten%20Morgen%20zusammen&op=translate'
+      },
+      expect.any(Function)
+    );
+    expect(document.getElementById('arctic-highlight-pill-host')).toBeNull();
+  });
+
+  it('filters visible buttons and dividers dynamically based on highlightPillActions and unmounts when zero buttons are selected', async () => {
+    mockChrome.__setLocalStorage({
+      highlightPillEnabled: true,
+      highlightPillActions: {
+        searchOrOpenLink: false,
+        translate: true,
+        copyText: false,
+        copyLink: false,
+        saveHighlight: true
+      },
+      theme: 'dark'
+    });
+
+    mockChrome.runtime.onMessage.addListener(
+      (
+        msg: unknown,
+        _sender: chrome.runtime.MessageSender,
+        sendResponse: (resp?: unknown) => void
+      ) => {
+        const m = msg as { type?: string };
+        if (m?.type === 'TRANSLATE_SELECTED_TEXT') {
+          sendResponse({
+            ok: true,
+            translatedText: 'Hello world',
+            detectedSourceLang: 'fr',
+            targetLang: 'en',
+            preferredLanguages: ['en']
+          });
+        }
+      }
+    );
+
+    await import('./highlightPill');
+    await new Promise((r) => setTimeout(r, 10));
+
+    const p = document.createElement('p');
+    p.textContent = 'Bonjour tout le monde';
+    document.body.appendChild(p);
+
+    const range = document.createRange();
+    range.selectNodeContents(p);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    document.dispatchEvent(
+      new MouseEvent('mouseup', { bubbles: true, clientX: 200, clientY: 140 })
+    );
+    await new Promise((r) => setTimeout(r, 25));
+
+    const root = capturedShadowRoots[capturedShadowRoots.length - 1];
+    const getVisibleButtons = () =>
+      Array.from(root.querySelectorAll('button.arctic-hl-btn')).filter(
+        (b) => !(b as HTMLButtonElement).hidden && (b as HTMLButtonElement).closest('.arctic-hl-pill')
+      ) as HTMLButtonElement[];
+    const getVisibleSeps = () =>
+      Array.from(root.querySelectorAll('.arctic-hl-sep')).filter(
+        (s) => !(s as HTMLDivElement).hidden
+      ) as HTMLDivElement[];
+
+    // Only Save Highlight + Translate visible -> 2 buttons in configured order and strictly 1 divider between them
+    expect(getVisibleButtons().map((b) => b.textContent)).toEqual(['Save Highlight', 'Translate']);
+    expect(getVisibleSeps()).toHaveLength(1);
+
+    // Open Translate popup, then live-update storage to disable Translate and leave only Copy Text
+    const translateBtn = root.querySelector('button.arctic-hl-translate-btn') as HTMLButtonElement;
+    translateBtn.click();
+    expect(root.querySelector('.arctic-hl-translate-popup')).not.toBeNull();
+
+    await chrome.storage.local.set({
+      highlightPillActions: {
+        searchOrOpenLink: false,
+        translate: false,
+        copyText: true,
+        copyLink: false,
+        saveHighlight: false
+      }
+    });
+
+    // Translate popup closes automatically, only Copy Text remains with 0 dividers
+    expect(root.querySelector('.arctic-hl-translate-popup')).toBeNull();
+    expect(getVisibleButtons().map((b) => b.textContent)).toEqual(['Copy Text']);
+    expect(getVisibleSeps()).toHaveLength(0);
+
+    // Unchecking all 5 buttons unmounts the pill cleanly and prevents empty ghost pill on selection
+    await chrome.storage.local.set({
+      highlightPillActions: {
+        searchOrOpenLink: false,
+        translate: false,
+        copyText: false,
+        copyLink: false,
+        saveHighlight: false
+      }
+    });
+    expect(document.getElementById('arctic-highlight-pill-host')).toBeNull();
+
+    document.dispatchEvent(
+      new MouseEvent('mouseup', { bubbles: true, clientX: 200, clientY: 140 })
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    expect(document.getElementById('arctic-highlight-pill-host')).toBeNull();
   });
 });

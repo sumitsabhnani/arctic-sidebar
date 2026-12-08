@@ -51,6 +51,7 @@ import {
   stripTextFragmentFromUrl,
   upsertStoredHighlight
 } from '../sidepanel/utils/highlight';
+import { translateTextWithGoogle } from '../sidepanel/utils/translate';
 import { reconcileScratchpadStorageAndBookmark } from '../sidepanel/hooks/useScratchpad';
 import { closeInactiveArcticCommandTabs } from '../sidepanel/hooks/useTabBindings';
 import {
@@ -2572,6 +2573,11 @@ export function handleRuntimeMessage(
     urls?: string[];
     url?: string;
     query?: string;
+    text?: string;
+    targetLang?: string;
+    sourceLang?: string;
+    pageLanguage?: string;
+    navigatorLanguages?: string[];
     pageUrl?: string;
     pageTitle?: string;
     quote?: string;
@@ -2581,6 +2587,22 @@ export function handleRuntimeMessage(
   sendResponse: (response?: unknown) => void
 ): boolean {
   if (!message || typeof message !== 'object') return false;
+
+  if (message.type === 'TRANSLATE_SELECTED_TEXT' && typeof message.text === 'string') {
+    void (async () => {
+      const result = await translateTextWithGoogle({
+        text: message.text as string,
+        targetLang: typeof message.targetLang === 'string' ? message.targetLang : undefined,
+        sourceLang: typeof message.sourceLang === 'string' ? message.sourceLang : undefined,
+        pageLanguage: typeof message.pageLanguage === 'string' ? message.pageLanguage : undefined,
+        navigatorLanguages: Array.isArray(message.navigatorLanguages)
+          ? message.navigatorLanguages.filter((l): l is string => typeof l === 'string')
+          : undefined
+      });
+      sendResponse(result);
+    })();
+    return true;
+  }
 
   if (message.type === 'OPEN_SELECTED_LINK' && typeof message.url === 'string') {
     void openSelectedLinkFromPage(message.url, sender?.tab).then((result) => {
