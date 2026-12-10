@@ -11,6 +11,7 @@ interface OpenTabsSectionProps {
   unpinnedTabs: chrome.tabs.Tab[];
   hasOpenActiveSpaceTabs?: boolean;
   activeTabId: number | null;
+  suppressActiveTabAutoScroll?: boolean;
   activeSpaceId?: string;
   isInitialTabsLoaded?: boolean;
   spaces?: SpaceItem[];
@@ -57,6 +58,7 @@ export const OpenTabsSection: React.FC<OpenTabsSectionProps> = React.memo(({
   unpinnedTabs,
   hasOpenActiveSpaceTabs = false,
   activeTabId,
+  suppressActiveTabAutoScroll = false,
   activeSpaceId,
   isInitialTabsLoaded = true,
   spaces = [],
@@ -452,6 +454,11 @@ export const OpenTabsSection: React.FC<OpenTabsSectionProps> = React.memo(({
     } else if (activeTabId !== prevActiveTabIdRef.current) {
       prevActiveTabIdRef.current = activeTabId;
       if (typeof activeTabId === 'number') {
+        if (suppressActiveTabAutoScroll && !pendingFromRevealRef.current) {
+          justScrolledAddedTabIdRef.current = null;
+          pendingScrollTabIdRef.current = null;
+          return;
+        }
         if (justScrolledAddedTabIdRef.current === activeTabId) {
           justScrolledAddedTabIdRef.current = null;
           if (!pendingFromRevealRef.current) {
@@ -494,6 +501,7 @@ export const OpenTabsSection: React.FC<OpenTabsSectionProps> = React.memo(({
     scrollElementIntoContainerView(rowEl);
   }, [
     activeTabId,
+    suppressActiveTabAutoScroll,
     unpinnedTabs,
     activeSpaceId,
     isInitialTabsLoaded,

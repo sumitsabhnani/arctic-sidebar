@@ -1196,4 +1196,125 @@ describe('useBookmarks hook', () => {
     expect(result.current.spaces[0].name).toBe('Main');
     expect(result.current.spaces[0].folderId).toBe('12');
   });
+
+  it('never resurrects an optimistically deleted bookmark when an older in-flight loadBookmarks resolves, and prunes moveNodeToSpace synchronously', async () => {
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      { id: 'bm-1', title: 'First URL', url: 'https://first.example.com' },
+                      { id: 'bm-2', title: 'Second URL', url: 'https://second.example.com' },
+                      { id: 'bm-3', title: 'Third URL', url: 'https://third.example.com' }
+                    ]
+                  },
+                  {
+                    id: '20',
+                    title: 'Engineering',
+                    children: [
+                      { id: '21', title: 'Quick Access', children: [] },
+                      { id: 'bm-eng', title: 'Eng Wiki', url: 'https://eng.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({});
+    mockChrome.__setSyncStorage({});
+
+    const { result } = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(
+      (result.current.workspaceNode?.children || []).filter((c) => c.url).map((c) => c.id)
+    ).toEqual(['bm-1', 'bm-2', 'bm-3']);
+
+    // Hold removeTree open so an in-flight refreshBookmarks() reads a stale Chrome tree still containing bm-2
+    let finishRemoveTree!: () => void;
+    const origRemoveTree = chrome.bookmarks.removeTree;
+    const removeTreeSpy = vi.spyOn(chrome.bookmarks, 'removeTree').mockImplementation(
+      (id: string) =>
+        new Promise<void>((resolve) => {
+          finishRemoveTree = () => {
+            void origRemoveTree(id).then(() => resolve());
+          };
+        }) as unknown as Promise<void>
+    );
+
+    let deletePromise!: Promise<void>;
+    act(() => {
+      deletePromise = result.current.removeBookmarkOrFolder('bm-2');
+    });
+
+    // Optimistically pruned immediately in frame 0
+    expect(
+      (result.current.workspaceNode?.children || []).filter((c) => c.url).map((c) => c.id)
+    ).toEqual(['bm-1', 'bm-3']);
+
+    // Simulate a concurrent loadBookmarks() finishing BEFORE removeTree mutates Chrome's backend tree
+    await act(async () => {
+      await result.current.refreshBookmarks({ skipFolderListRefresh: true });
+    });
+
+    // bm-2 must NOT flash back into workspaceNode!
+    expect(
+      (result.current.workspaceNode?.children || []).filter((c) => c.url).map((c) => c.id)
+    ).toEqual(['bm-1', 'bm-3']);
+
+    removeTreeSpy.mockRestore();
+    await act(async () => {
+      finishRemoveTree();
+      await deletePromise;
+    });
+
+    expect(
+      (result.current.workspaceNode?.children || []).filter((c) => c.url).map((c) => c.id)
+    ).toEqual(['bm-1', 'bm-3']);
+
+    // Moving bm-1 to Work space also optimistically prunes bm-1 synchronously in frame 0 before IPC resolves
+    let finishMove!: () => void;
+    const origMove = chrome.bookmarks.move;
+    const moveSpy = vi.spyOn(chrome.bookmarks, 'move').mockImplementation(
+      (id: string, destination: chrome.bookmarks.BookmarkDestinationArg) =>
+        new Promise<chrome.bookmarks.BookmarkTreeNode>((resolve) => {
+          finishMove = () => {
+            void Promise.resolve(origMove(id, destination)).then(resolve);
+          };
+        }) as unknown as Promise<chrome.bookmarks.BookmarkTreeNode>
+    );
+
+    let movePromise!: Promise<void>;
+    act(() => {
+      movePromise = result.current.moveNodeToSpace('bm-1', '20');
+    });
+
+    expect(
+      (result.current.workspaceNode?.children || []).filter((c) => c.url).map((c) => c.id)
+    ).toEqual(['bm-3']);
+
+    moveSpy.mockRestore();
+    await act(async () => {
+      finishMove();
+      await movePromise;
+    });
+  });
 });
