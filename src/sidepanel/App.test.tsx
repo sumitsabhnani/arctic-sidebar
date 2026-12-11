@@ -1798,4 +1798,102 @@ describe('Sidepanel App Integration', () => {
       })
     );
   });
+
+  it('does not yank sidebar scroll to Chrome next-activated bound bookmark tab when closing the active unpinned tab', async () => {
+    const { fireEvent } = await import('@testing-library/react');
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      { id: 'bm-top', title: 'Pinned Top Bookmark', url: 'https://pinned.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setTabs([
+      {
+        id: 10,
+        windowId: 10,
+        index: 0,
+        url: 'https://pinned.example.com',
+        title: 'Pinned Top Bookmark',
+        active: false
+      } as chrome.tabs.Tab,
+      {
+        id: 20,
+        windowId: 10,
+        index: 1,
+        url: 'https://ephemeral.example.com',
+        title: 'Ephemeral Active Tab',
+        active: true
+      } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setSessionStorage({
+      bindingsByBookmarkId: {
+        'bm-top': {
+          bookmarkId: 'bm-top',
+          tabId: 10,
+          windowId: 10,
+          originalUrl: 'https://pinned.example.com',
+          currentUrl: 'https://pinned.example.com',
+          currentTitle: 'Pinned Top Bookmark',
+          isNavigatedAway: false
+        }
+      },
+      bookmarkIdByTabId: { 10: 'bm-top' }
+    });
+    mockChrome.__setLocalStorage({
+      hasDismissedLeftSideTip: true,
+      tabSpaceByTabId: { 20: 'home' }
+    });
+    mockChrome.__setSyncStorage({});
+
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    const scrollIntoViewSpy = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    try {
+      render(<App />);
+      const ephemeralRow = (await screen.findByText('Ephemeral Active Tab')).closest(
+        '[role="button"]'
+      )!;
+      expect(await screen.findByText('Pinned Top Bookmark')).toBeInTheDocument();
+      scrollIntoViewSpy.mockClear();
+
+      // Close the active unpinned tab via right-click -> Close Tab; mockChrome activates tab 10 ('bm-top')
+      await act(async () => {
+        fireEvent.contextMenu(ephemeralRow);
+      });
+      const closeBtn = await screen.findByText('Close Tab');
+      await act(async () => {
+        fireEvent.click(closeBtn);
+        await chrome.tabs.update(10, { active: true });
+      });
+
+      expect(screen.queryByText('Ephemeral Active Tab')).not.toBeInTheDocument();
+      // Sidebar must NOT auto-scroll/yank to Pinned Top Bookmark on close-induced activation!
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
 });

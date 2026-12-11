@@ -134,6 +134,7 @@ export const App: React.FC = () => {
     bookmarkIdByTabId,
     tabsByTabId,
     activeTabId,
+    suppressActiveTabAutoScroll,
     unpinnedTabs,
     isInitialTabsLoaded,
     tabSpaceByTabId,
@@ -1283,7 +1284,11 @@ export const App: React.FC = () => {
       prevSidebarActiveTabIdRef.current = activeTabId;
     } else if (activeTabId !== prevSidebarActiveTabIdRef.current) {
       prevSidebarActiveTabIdRef.current = activeTabId;
-      if (typeof activeTabId === 'number' && bookmarkIdByTabId[activeTabId]) {
+      if (
+        !suppressActiveTabAutoScroll &&
+        typeof activeTabId === 'number' &&
+        bookmarkIdByTabId[activeTabId]
+      ) {
         pendingBookmarkScrollIdRef.current = bookmarkIdByTabId[activeTabId];
       }
     }
@@ -1321,6 +1326,7 @@ export const App: React.FC = () => {
     }
   }, [
     activeTabId,
+    suppressActiveTabAutoScroll,
     bookmarkIdByTabId,
     workspaceBookmarks,
     quickAccessBookmarks,
@@ -2624,8 +2630,9 @@ export const App: React.FC = () => {
         return next;
       });
       try {
-        await unpinBookmarkTab(bookmark, activeSpaceId);
-        await removeBookmarkOrFolder(bookmark.id);
+        const unpinPromise = unpinBookmarkTab(bookmark, activeSpaceId);
+        const removePromise = removeBookmarkOrFolder(bookmark.id);
+        await Promise.all([unpinPromise, removePromise]);
       } catch (err) {
         console.warn('[Arctic] Could not unpin bookmark:', err);
       }
@@ -3510,6 +3517,7 @@ export const App: React.FC = () => {
           unpinnedTabs={visibleUnpinnedTabs}
           hasOpenActiveSpaceTabs={hasOpenActiveSpaceTabs}
           activeTabId={activeTabId}
+          suppressActiveTabAutoScroll={suppressActiveTabAutoScroll}
           activeSpaceId={activeSpaceId}
           isInitialTabsLoaded={isInitialTabsLoaded}
           spaces={spaces}

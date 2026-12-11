@@ -34,37 +34,18 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
   onCloseRef.current = onClose;
 
   const triggerElementRef = useRef<HTMLElement | null>(null);
-  const submenuHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const suppressHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const suppressSyntheticHoverRef = useRef<boolean>(false);
-  const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
   const prevExpandedSubmenuRef = useRef<number | null>(null);
   const pendingFocusSubmenuParentIdxRef = useRef<number | null>(null);
   const prevTargetPointRef = useRef<{ x: number; y: number }>({ x, y });
-
-  const clearSubmenuHoverTimer = () => {
-    if (submenuHoverTimerRef.current) {
-      clearTimeout(submenuHoverTimerRef.current);
-      submenuHoverTimerRef.current = null;
-    }
-  };
 
   useEffect(() => {
     if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
       triggerElementRef.current = document.activeElement;
     }
-    return () => {
-      clearSubmenuHoverTimer();
-      if (suppressHoverTimerRef.current) {
-        clearTimeout(suppressHoverTimerRef.current);
-        suppressHoverTimerRef.current = null;
-      }
-    };
   }, []);
 
   // Reset expanded submenu when menu coordinates or items change
   useEffect(() => {
-    clearSubmenuHoverTimer();
     pendingFocusSubmenuParentIdxRef.current = null;
     setExpandedSubmenuIdx(null);
   }, [x, y, items]);
@@ -114,20 +95,32 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
     const nextOrigin = `${originY} ${originX}`;
     setCoords((prev) => {
       const shifted = prev.x !== adjustedX || prev.y !== adjustedY;
-      if (submenuChanged && shifted) {
-        suppressSyntheticHoverRef.current = true;
-        if (suppressHoverTimerRef.current) {
-          clearTimeout(suppressHoverTimerRef.current);
-        }
-        suppressHoverTimerRef.current = setTimeout(() => {
-          suppressSyntheticHoverRef.current = false;
-          suppressHoverTimerRef.current = null;
-        }, 200);
-      }
       return !shifted && prev.origin === nextOrigin
         ? prev
         : { x: adjustedX, y: adjustedY, origin: nextOrigin };
     });
+
+    if (submenuChanged && expandedSubmenuIdx !== null && el.scrollHeight > el.clientHeight) {
+      const subContainer = el.querySelector<HTMLElement>(
+        `[data-submenu-for="${expandedSubmenuIdx}"]`
+      );
+      const parentBtn = el.querySelector<HTMLElement>(
+        `button[data-menu-item-idx="${expandedSubmenuIdx}"]`
+      );
+      if (subContainer && parentBtn) {
+        const elRect = el.getBoundingClientRect();
+        const subRect = subContainer.getBoundingClientRect();
+        const parentRect = parentBtn.getBoundingClientRect();
+        if (subRect.bottom > elRect.bottom - 4) {
+          const maxShiftKeepParentVisible = Math.max(0, parentRect.top - elRect.top - 4);
+          const neededShift = subRect.bottom - elRect.bottom + 8;
+          const delta = Math.min(neededShift, maxShiftKeepParentVisible);
+          if (delta > 0) {
+            el.scrollTop += delta;
+          }
+        }
+      }
+    }
 
     if (
       expandedSubmenuIdx !== null &&
@@ -320,7 +313,6 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
           if (item && !item.disabled && item.submenu && item.submenu.length > 0) {
             e.preventDefault();
             e.stopPropagation();
-            clearSubmenuHoverTimer();
             pendingFocusSubmenuParentIdxRef.current = itemIdx;
             setExpandedSubmenuIdx(itemIdx);
             if (expandedSubmenuIdxRef.current === itemIdx) {
@@ -339,7 +331,6 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
         const parentIdx = expandedSubmenuIdxRef.current;
         e.preventDefault();
         e.stopPropagation();
-        clearSubmenuHoverTimer();
         pendingFocusSubmenuParentIdxRef.current = null;
         setExpandedSubmenuIdx(null);
         const parentBtn = menuEl.querySelector<HTMLButtonElement>(
@@ -485,13 +476,6 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
     <div
       ref={menuRef}
       tabIndex={-1}
-      onMouseMove={(e) => {
-        const prev = lastMousePosRef.current;
-        if (prev && (prev.x !== e.clientX || prev.y !== e.clientY)) {
-          suppressSyntheticHoverRef.current = false;
-        }
-        lastMousePosRef.current = { x: e.clientX, y: e.clientY };
-      }}
       style={{
         top: `${coords.y}px`,
         left: `${coords.x}px`,
@@ -514,25 +498,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
               aria-haspopup={hasSubmenu ? 'menu' : undefined}
               aria-expanded={hasSubmenu ? isSubmenuOpen : undefined}
               disabled={item.disabled}
-              onMouseEnter={() => {
-                if (suppressSyntheticHoverRef.current) return;
-                clearSubmenuHoverTimer();
-                if (item.disabled) return;
-                if (hasSubmenu) {
-                  submenuHoverTimerRef.current = setTimeout(() => {
-                    submenuHoverTimerRef.current = null;
-                    setExpandedSubmenuIdx(idx);
-                  }, 110);
-                } else if (expandedSubmenuIdx !== null) {
-                  submenuHoverTimerRef.current = setTimeout(() => {
-                    submenuHoverTimerRef.current = null;
-                    setExpandedSubmenuIdx(null);
-                  }, 150);
-                }
-              }}
-              onMouseLeave={clearSubmenuHoverTimer}
               onClick={() => {
-                clearSubmenuHoverTimer();
                 if (hasSubmenu) {
                   setExpandedSubmenuIdx((prev) => (prev === idx ? null : idx));
                   return;
@@ -576,7 +542,6 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
             {hasSubmenu && isSubmenuOpen && item.submenu && (
               <div
                 data-submenu-for={idx}
-                onMouseEnter={clearSubmenuHoverTimer}
                 className="ml-3 pl-2 my-0.5 border-l-2 border-zinc-200 dark:border-white/10 space-y-0.5 animate-in fade-in slide-in-from-top-1 duration-100"
               >
                 {item.submenu.map((sub, subIdx) => (
@@ -588,7 +553,6 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
                       type="button"
                       data-submenu-item-idx={subIdx}
                       disabled={sub.disabled}
-                      onMouseEnter={clearSubmenuHoverTimer}
                       onClick={() => {
                         sub.action?.();
                         onClose();

@@ -74,6 +74,34 @@ async function collectSubtreeBookmarkIds(nodeId: string): Promise<string[]> {
   }
 }
 
+function pruneIdsFromBookmarkNode(
+  node: chrome.bookmarks.BookmarkTreeNode | null,
+  removeSet: ReadonlySet<string>
+): chrome.bookmarks.BookmarkTreeNode | null {
+  if (!node) return null;
+  if (removeSet.has(node.id)) return null;
+  if (!node.children || removeSet.size === 0) return node;
+
+  let changed = false;
+  const nextChildren: chrome.bookmarks.BookmarkTreeNode[] = [];
+  for (const child of node.children) {
+    if (removeSet.has(child.id)) {
+      changed = true;
+      continue;
+    }
+    const prunedChild = pruneIdsFromBookmarkNode(child, removeSet);
+    if (!prunedChild) {
+      changed = true;
+      continue;
+    }
+    if (prunedChild !== child) {
+      changed = true;
+    }
+    nextChildren.push(prunedChild);
+  }
+  return changed ? { ...node, children: nextChildren } : node;
+}
+
 export function useBookmarks() {
   const [quickAccessNode, setQuickAccessNode] = useState<chrome.bookmarks.BookmarkTreeNode | null>(null);
   const [workspaceNode, setWorkspaceNode] = useState<chrome.bookmarks.BookmarkTreeNode | null>(null);
@@ -97,6 +125,7 @@ export function useBookmarks() {
 
   const isMountedRef = useRef<boolean>(true);
   const internalMutationCountRef = useRef<number>(0);
+  const deletingNodeIdsRef = useRef<Set<string>>(new Set());
   const isLoadingRef = useRef<boolean>(false);
   const pendingReloadRef = useRef<boolean>(false);
   const pendingFolderListRefreshRef = useRef<boolean>(false);
@@ -945,6 +974,9 @@ export function useBookmarks() {
           }
         }
       }
+      if (resolvedQaNode && deletingNodeIdsRef.current.size > 0) {
+        resolvedQaNode = pruneIdsFromBookmarkNode(resolvedQaNode, deletingNodeIdsRef.current);
+      }
       if (resolvedQaNode) {
         resolvedQaNode = stampBookmarkTreeIndices(resolvedQaNode);
       }
@@ -964,6 +996,9 @@ export function useBookmarks() {
           resolvedWsNode = defaultIds.homeSubtree;
         }
       }
+      if (resolvedWsNode && deletingNodeIdsRef.current.size > 0) {
+        resolvedWsNode = pruneIdsFromBookmarkNode(resolvedWsNode, deletingNodeIdsRef.current);
+      }
       if (resolvedWsNode) {
         resolvedWsNode = stampBookmarkTreeIndices(resolvedWsNode);
       }
@@ -974,9 +1009,13 @@ export function useBookmarks() {
       const combinedSpaceNodes: chrome.bookmarks.BookmarkTreeNode[] = [];
       const seenNodeIds = new Set<string>();
       const pushSpaceNode = (n?: chrome.bookmarks.BookmarkTreeNode | null) => {
-        if (n && !seenNodeIds.has(n.id)) {
-          seenNodeIds.add(n.id);
-          combinedSpaceNodes.push(stampBookmarkTreeIndices(n));
+        const filtered =
+          n && deletingNodeIdsRef.current.size > 0
+            ? pruneIdsFromBookmarkNode(n, deletingNodeIdsRef.current)
+            : n;
+        if (filtered && !seenNodeIds.has(filtered.id)) {
+          seenNodeIds.add(filtered.id);
+          combinedSpaceNodes.push(stampBookmarkTreeIndices(filtered));
         }
       };
 
@@ -1515,25 +1554,21 @@ export function useBookmarks() {
         }
       }
 
-      const pruneNode = (
+      for (const id of uniqueIds) {
+        deletingNodeIdsRef.current.add(id);
+      }
+
+      const pruneAndStamp = (
         node: chrome.bookmarks.BookmarkTreeNode | null
       ): chrome.bookmarks.BookmarkTreeNode | null => {
-        if (!node) return null;
-        if (removeSet.has(node.id)) return null;
-        if (!node.children) return node;
-        return {
-          ...node,
-          children: node.children
-            .filter((child) => !removeSet.has(child.id))
-            .map((child) => pruneNode(child)!)
-            .filter(Boolean)
-        };
+        const pruned = pruneIdsFromBookmarkNode(node, removeSet);
+        return pruned && pruned !== node ? stampBookmarkTreeIndices(pruned) : pruned;
       };
 
-      setWorkspaceNode((prev) => pruneNode(prev));
-      setQuickAccessNode((prev) => pruneNode(prev));
+      setWorkspaceNode((prev) => pruneAndStamp(prev));
+      setQuickAccessNode((prev) => pruneAndStamp(prev));
       setAllSpaceBookmarkNodes((prev) =>
-        prev.map((node) => pruneNode(node)!).filter(Boolean)
+        prev.map((node) => pruneAndStamp(node)!).filter(Boolean)
       );
 
       beginInternalMutation();
@@ -1562,6 +1597,9 @@ export function useBookmarks() {
           }
         }
       } finally {
+        for (const id of uniqueIds) {
+          deletingNodeIdsRef.current.delete(id);
+        }
         endInternalMutation();
       }
       await loadBookmarks({ skipFolderListRefresh: allTargetsAreUrlBookmarks });
@@ -1580,12 +1618,31 @@ export function useBookmarks() {
   // Move a bookmark or folder to another Space's root folder
   const moveNodeToSpace = useCallback(
     async (nodeId: string, targetSpaceFolderId: string) => {
+      if (!nodeId || !targetSpaceFolderId || nodeId === targetSpaceFolderId) return;
+      const movingSet = new Set([nodeId]);
+      const isLeavingActiveView =
+        targetSpaceFolderId !== activeFolderIdsRef.current.workspaceId &&
+        targetSpaceFolderId !== activeFolderIdsRef.current.quickAccessId;
+
+      if (isLeavingActiveView) {
+        deletingNodeIdsRef.current.add(nodeId);
+        setWorkspaceNode((prev) => {
+          const pruned = pruneIdsFromBookmarkNode(prev, movingSet);
+          return pruned && pruned !== prev ? stampBookmarkTreeIndices(pruned) : pruned;
+        });
+        setQuickAccessNode((prev) => {
+          const pruned = pruneIdsFromBookmarkNode(prev, movingSet);
+          return pruned && pruned !== prev ? stampBookmarkTreeIndices(pruned) : pruned;
+        });
+      }
+
       beginInternalMutation();
       try {
         await chrome.bookmarks.move(nodeId, { parentId: targetSpaceFolderId });
       } catch (err) {
         console.warn('[Arctic] Could not move item to space:', err);
       } finally {
+        deletingNodeIdsRef.current.delete(nodeId);
         endInternalMutation();
       }
       await loadBookmarks();

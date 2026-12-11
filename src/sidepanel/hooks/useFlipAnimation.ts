@@ -18,6 +18,16 @@ interface ExitGhostEntry {
   anim: Animation;
 }
 
+const SCROLLBAR_WIDTH_TOLERANCE_PX = 16;
+const MAX_EXIT_GHOSTS = 16;
+const MAX_ANIMATED_DELTA_PX = 1200;
+
+function resolveScrollParent(el: HTMLElement | null): HTMLElement | null {
+  if (!el) return null;
+  const parent = el.parentElement?.closest('.overflow-y-auto') as HTMLElement | null;
+  return parent && parent !== el ? parent : null;
+}
+
 function parseFolderCollapseMap(orderSignature: string): Map<string, string> {
   const map = new Map<string, string>();
   if (!orderSignature) return map;
@@ -65,6 +75,7 @@ export function useFlipAnimation(
   const prevResetKeyRef = useRef<string | undefined>(resetKey);
   const prevContainerWidthRef = useRef<number | null>(null);
   const prevContainerHeightRef = useRef<number | null>(null);
+  const lastParentScrollTopRef = useRef<number | null>(null);
   const activeAnimationsRef = useRef<Map<HTMLElement, Animation>>(new Map());
   const activeExitGhostsRef = useRef<Set<ExitGhostEntry>>(new Set());
   const containerHeightAnimRef = useRef<Animation | null>(null);
@@ -113,6 +124,94 @@ export function useFlipAnimation(
       }
     };
   }, [containerRef]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const scrollParent = resolveScrollParent(container);
+    const handleParentScroll = () => {
+      if (scrollParent) {
+        lastParentScrollTopRef.current = scrollParent.scrollTop;
+      }
+    };
+    if (scrollParent) {
+      lastParentScrollTopRef.current = scrollParent.scrollTop;
+      scrollParent.addEventListener('scroll', handleParentScroll, { passive: true });
+    }
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver === 'function') {
+      observer = new ResizeObserver(() => {
+        if (!container.isConnected) return;
+        const heightAnim = containerHeightAnimRef.current;
+        const isHeightRunning =
+          heightAnim !== null &&
+          heightAnim.playState !== 'idle' &&
+          heightAnim.playState !== 'finished';
+        if (
+          activeAnimationsRef.current.size > 0 ||
+          activeExitGhostsRef.current.size > 0 ||
+          isHeightRunning
+        ) {
+          return;
+        }
+
+        const rect = container.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return;
+
+        const prevH = prevContainerHeightRef.current;
+        const prevW = prevContainerWidthRef.current;
+        if (
+          prevH !== null &&
+          prevW !== null &&
+          Math.abs(rect.height - prevH) < 0.5 &&
+          Math.abs(rect.width - prevW) < 0.5
+        ) {
+          return;
+        }
+
+        const sLeft = container.scrollLeft || 0;
+        const sTop = container.scrollTop || 0;
+        const nextPos = new Map<string, RelativePos>();
+        const nextSnap = new Map<string, ElementSnapshot>();
+        const els = container.querySelectorAll<HTMLElement>('[data-flip-id]');
+        els.forEach((el) => {
+          const id = el.dataset.flipId;
+          if (!id) return;
+          const elRect = el.getBoundingClientRect();
+          if (elRect.width === 0 && elRect.height === 0) return;
+          const pos: RelativePos = {
+            left: elRect.left - rect.left + sLeft,
+            top: elRect.top - rect.top + sTop
+          };
+          nextPos.set(id, pos);
+          nextSnap.set(id, {
+            el,
+            pos,
+            width: elRect.width,
+            height: elRect.height
+          });
+        });
+
+        prevContainerWidthRef.current = rect.width;
+        prevContainerHeightRef.current = rect.height;
+        prevPositionsRef.current = nextPos;
+        prevSnapshotsRef.current = nextSnap;
+        if (scrollParent) {
+          lastParentScrollTopRef.current = scrollParent.scrollTop;
+        }
+      });
+      observer.observe(container);
+    }
+
+    return () => {
+      if (scrollParent) {
+        scrollParent.removeEventListener('scroll', handleParentScroll);
+      }
+      observer?.disconnect();
+    };
+  }, [containerRef, resetKey]);
 
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -163,6 +262,7 @@ export function useFlipAnimation(
       prevFolderStatesRef.current = new Map();
       prevContainerWidthRef.current = null;
       prevContainerHeightRef.current = null;
+      lastParentScrollTopRef.current = null;
       prevResetKeyRef.current = resetKey;
       return;
     }
@@ -242,9 +342,13 @@ export function useFlipAnimation(
 
     // 3. Batch-read true, untransformed resting layout positions relative to container content box.
     const containerRect = container.getBoundingClientRect();
-    const hasContainerResized =
-      prevContainerWidthRef.current !== null &&
-      Math.abs(containerRect.width - prevContainerWidthRef.current) > 0.5;
+    const widthDelta =
+      prevContainerWidthRef.current !== null
+        ? Math.abs(containerRect.width - prevContainerWidthRef.current)
+        : 0;
+    const hasContainerResized = widthDelta > SCROLLBAR_WIDTH_TOLERANCE_PX;
+    const isScrollbarWidthShiftOnly =
+      widthDelta > 0.5 && widthDelta <= SCROLLBAR_WIDTH_TOLERANCE_PX;
     prevContainerWidthRef.current = containerRect.width;
 
     const shouldSkipAnimation = isResetOrReducedMotion || hasContainerResized;
@@ -290,10 +394,16 @@ export function useFlipAnimation(
         ? prevPos.top + (animatedPos.top - restingPos.top)
         : prevPos.top;
 
-      const dx = startLeft - restingPos.left;
+      const rawDx = startLeft - restingPos.left;
       const dy = startTop - restingPos.top;
+      const dx =
+        isScrollbarWidthShiftOnly && Math.abs(rawDx) <= widthDelta + 0.5 ? 0 : rawDx;
 
-      if ((Math.abs(dx) > 1 || Math.abs(dy) > 1) && Math.abs(dx) < 420 && Math.abs(dy) < 420) {
+      if (
+        (Math.abs(dx) > 1 || Math.abs(dy) > 1) &&
+        Math.abs(dx) < MAX_ANIMATED_DELTA_PX &&
+        Math.abs(dy) < MAX_ANIMATED_DELTA_PX
+      ) {
         pendingAnimations.push({ el, dx, dy });
       }
     });
@@ -307,7 +417,9 @@ export function useFlipAnimation(
         }
       });
 
-      if (removedSnapshots.length > 0 && removedSnapshots.length <= 6) {
+      if (removedSnapshots.length > 0 && removedSnapshots.length <= MAX_EXIT_GHOSTS) {
+        const borderLeft = container.clientLeft || 0;
+        const borderTop = container.clientTop || 0;
         removedSnapshots.forEach((snap) => {
           try {
             const ghost = snap.el.cloneNode(true) as HTMLElement;
@@ -333,14 +445,14 @@ export function useFlipAnimation(
               });
 
             ghost.style.position = 'absolute';
-            ghost.style.left = `${snap.pos.left}px`;
-            ghost.style.top = `${snap.pos.top}px`;
+            ghost.style.left = `${snap.pos.left - borderLeft}px`;
+            ghost.style.top = `${snap.pos.top - borderTop}px`;
             ghost.style.width = `${snap.width}px`;
             ghost.style.height = `${snap.height}px`;
             ghost.style.margin = '0';
             ghost.style.pointerEvents = 'none';
             ghost.style.zIndex = '0';
-            ghost.style.transformOrigin = 'left center';
+            ghost.style.transformOrigin = 'top center';
 
             if (
               activeExitGhosts.size === 0 &&
@@ -355,12 +467,13 @@ export function useFlipAnimation(
             container.appendChild(ghost);
             const ghostAnim = ghost.animate(
               [
-                { opacity: 1, transform: 'scale(1) translateX(0px)' },
-                { opacity: 0, transform: 'scale(0.96) translateX(-6px)' }
+                { opacity: 1, transform: 'scale(1) translateY(0px)' },
+                { opacity: 0.22, transform: 'scale(0.985) translateY(-3px)', offset: 0.45 },
+                { opacity: 0, transform: 'scale(0.97) translateY(-6px)' }
               ],
               {
-                duration: 150,
-                easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+                duration: 135,
+                easing: 'cubic-bezier(0.25, 1, 0.5, 1)',
                 fill: 'forwards'
               }
             );
@@ -402,8 +515,8 @@ export function useFlipAnimation(
             { transform: 'translate(0, 0)' }
           ],
           {
-            duration: 190,
-            easing: 'cubic-bezier(0.22, 1, 0.36, 1)'
+            duration: 200,
+            easing: 'cubic-bezier(0.25, 1, 0.5, 1)'
           }
         );
         if (anim) {
@@ -422,7 +535,9 @@ export function useFlipAnimation(
     });
 
     // 6. Smoothly contract container height when items are removed or collapsed so sections below
-    //    glide upward in lockstep instead of snapping 1 frame ahead of moving rows.
+    //    glide upward in lockstep instead of snapping 1 frame ahead of moving rows, and restore any
+    //    clamped ancestor scrollTop so rows above glide smoothly at the bottom of the scroll list.
+    const scrollParent = resolveScrollParent(container);
     const startHeight = inFlightContainerHeight ?? prevContainerHeightRef.current;
     if (
       !shouldSkipAnimation &&
@@ -430,17 +545,19 @@ export function useFlipAnimation(
       startHeight !== null &&
       containerRect.width > 0 &&
       startHeight > containerRect.height + 1 &&
-      startHeight - containerRect.height < 420
+      startHeight - containerRect.height < MAX_ANIMATED_DELTA_PX
     ) {
       try {
+        const shrinkDelta = startHeight - containerRect.height;
+        const preClampScrollTop = lastParentScrollTopRef.current;
         const heightAnim = container.animate(
           [
             { height: `${startHeight}px`, overflow: 'hidden' },
             { height: `${containerRect.height}px`, overflow: 'hidden' }
           ],
           {
-            duration: 190,
-            easing: 'cubic-bezier(0.22, 1, 0.36, 1)'
+            duration: 200,
+            easing: 'cubic-bezier(0.25, 1, 0.5, 1)'
           }
         );
         if (heightAnim) {
@@ -452,12 +569,25 @@ export function useFlipAnimation(
           };
           heightAnim.onfinish = clearHeightAnim;
           heightAnim.oncancel = clearHeightAnim;
+
+          if (scrollParent && preClampScrollTop !== null) {
+            const currentParentScrollTop = scrollParent.scrollTop;
+            const clampedDelta = preClampScrollTop - currentParentScrollTop;
+            if (clampedDelta > 0.5 && clampedDelta <= shrinkDelta + 4) {
+              scrollParent.scrollTop = preClampScrollTop;
+            }
+          }
         }
       } catch {
         // Ignore environments without full Web Animations API support
       }
     }
 
+    if (scrollParent) {
+      lastParentScrollTopRef.current = scrollParent.scrollTop;
+    } else {
+      lastParentScrollTopRef.current = null;
+    }
     if (containerRect.width > 0 || containerRect.height > 0) {
       prevContainerHeightRef.current = containerRect.height;
     }
