@@ -440,4 +440,180 @@ describe('useFlipAnimation', () => {
       HTMLElement.prototype.animate = origProtoAnimate;
     }
   });
+
+  it('restores clamped ancestor scrollTop during height contraction and keeps animating across 5px scrollbar width toggles', () => {
+    function ScrollableFlipHarness({ items, resetKey }: { items: string[]; resetKey?: string }) {
+      const listRef = useRef<HTMLDivElement>(null);
+      useFlipAnimation(listRef, items.join(','), resetKey);
+      return (
+        <div className="overflow-y-auto" data-testid="scroll-parent">
+          <div ref={listRef} data-testid="flip-list">
+            {items.map((id) => (
+              <div key={id} data-flip-id={id} data-testid={`row-${id}`}>
+                {id}
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender, getByTestId } = render(
+      <ScrollableFlipHarness items={['A', 'B', 'C', 'D']} resetKey="sb:init" />
+    );
+    const scrollParent = getByTestId('scroll-parent');
+    const container = getByTestId('flip-list');
+    const mock = setupMockFlipDom(container);
+    mock.attachRowMocks();
+
+    let currentRowCount = 4;
+    let currentWidth = 295; // with 5px scrollbar
+    let simulatedScrollTop = 120;
+
+    Object.defineProperty(scrollParent, 'scrollTop', {
+      configurable: true,
+      get: () => simulatedScrollTop,
+      set: (val: number) => {
+        simulatedScrollTop = val;
+      }
+    });
+    Object.defineProperty(container, 'clientLeft', { configurable: true, value: 1 });
+    Object.defineProperty(container, 'clientTop', { configurable: true, value: 1 });
+
+    vi.spyOn(container, 'getBoundingClientRect').mockImplementation(() => {
+      // Simulate Chromium clamping scrollTop synchronously during layout when content shrinks at bottom
+      if (currentRowCount === 3 && simulatedScrollTop === 120) {
+        simulatedScrollTop = 120 - ROW_HEIGHT;
+      }
+      return {
+        left: 0,
+        top: 100,
+        right: currentWidth,
+        bottom: 100 + currentRowCount * ROW_HEIGHT,
+        width: currentWidth,
+        height: currentRowCount * ROW_HEIGHT,
+        x: 0,
+        y: 100,
+        toJSON: () => ({})
+      } as DOMRect;
+    });
+
+    container.animate = vi.fn(
+      () =>
+        ({
+          playState: 'running',
+          cancel: vi.fn(),
+          onfinish: null,
+          oncancel: null
+        }) as unknown as Animation
+    );
+
+    const origProtoAnimate = HTMLElement.prototype.animate;
+    HTMLElement.prototype.animate = vi.fn(
+      () =>
+        ({
+          playState: 'running',
+          cancel: vi.fn(),
+          onfinish: null,
+          oncancel: null
+        }) as unknown as Animation
+    );
+
+    try {
+      rerender(<ScrollableFlipHarness items={['A', 'B', 'C', 'D']} resetKey="sb:ready" />);
+      mock.attachRowMocks();
+      scrollParent.dispatchEvent(new Event('scroll'));
+
+      // Delete row C AND simulate 5px scrollbar disappearing (295px -> 300px)
+      currentRowCount = 3;
+      currentWidth = 300;
+      rerender(<ScrollableFlipHarness items={['A', 'B', 'D']} resetKey="sb:ready" />);
+
+      // 1. 5px scrollbar width shift must NOT skip FLIP animation on row D
+      const dAnim = mock.animRecords.find((r) => r.el.dataset.flipId === 'D');
+      expect(dAnim).toBeDefined();
+      expect(dAnim?.dy).toBe(ROW_HEIGHT);
+      expect(dAnim?.dx).toBe(0);
+
+      // 2. Exit ghost subtracts container clientLeft/clientTop (1px border) so frame 0 has 0px shift
+      const ghost = container.querySelector('[data-flip-exit-ghost="true"]') as HTMLElement | null;
+      expect(ghost).not.toBeNull();
+      expect(ghost?.style.top).toBe(`${2 * ROW_HEIGHT - 1}px`);
+      expect(ghost?.style.left).toBe('-1px');
+
+      // 3. Clamped scrollTop (84) was restored back to 120 once container.animate locked startHeight
+      expect(scrollParent.scrollTop).toBe(120);
+    } finally {
+      HTMLElement.prototype.animate = origProtoAnimate;
+    }
+  });
+
+  it('refreshes resting snapshots via ResizeObserver when non-signature layout height changes while idle', () => {
+    let resizeCb = null as (() => void) | null;
+    const origRO = globalThis.ResizeObserver;
+    (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+      constructor(cb: () => void) {
+        resizeCb = cb;
+      }
+      observe() {}
+      disconnect() {}
+    };
+
+    try {
+      const { rerender, getByTestId } = render(
+        <FlipListHarness items={['A', 'B', 'C']} resetKey="ro:init" />
+      );
+      const container = getByTestId('flip-list');
+      const mock = setupMockFlipDom(container);
+      mock.attachRowMocks();
+
+      let extraTopBannerHeight = 0;
+      vi.spyOn(container, 'getBoundingClientRect').mockImplementation(
+        () =>
+          ({
+            left: 0,
+            top: 100,
+            right: 300,
+            bottom: 100 + extraTopBannerHeight + 3 * ROW_HEIGHT,
+            width: 300,
+            height: extraTopBannerHeight + 3 * ROW_HEIGHT,
+            x: 0,
+            y: 100,
+            toJSON: () => ({})
+          }) as DOMRect
+      );
+      ['A', 'B', 'C'].forEach((id) => {
+        const row = getByTestId(`row-${id}`);
+        vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => {
+          const siblings = Array.from(container.querySelectorAll<HTMLElement>('[data-flip-id]'));
+          const idx = siblings.indexOf(row);
+          const top = 100 + extraTopBannerHeight + Math.max(0, idx) * ROW_HEIGHT;
+          return {
+            left: 0,
+            top,
+            right: 300,
+            bottom: top + ROW_HEIGHT,
+            width: 300,
+            height: ROW_HEIGHT,
+            x: 0,
+            y: top,
+            toJSON: () => ({})
+          } as DOMRect;
+        });
+      });
+
+      rerender(<FlipListHarness items={['A', 'B', 'C']} resetKey="ro:ready" />);
+
+      // Simulate an inline "+ New Folder" form opening above A (+40px) without changing orderSignature
+      extraTopBannerHeight = 40;
+      resizeCb?.();
+
+      // Now delete B: A stayed at 40px (must NOT jump from stale 0px!), and C glides from 40+72 -> 40+36 (dy = +36)
+      rerender(<FlipListHarness items={['A', 'C']} resetKey="ro:ready" />);
+      expect(mock.animRecords.find((r) => r.el.dataset.flipId === 'A')).toBeUndefined();
+      expect(mock.animRecords.find((r) => r.el.dataset.flipId === 'C')?.dy).toBe(ROW_HEIGHT);
+    } finally {
+      (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = origRO;
+    }
+  });
 });

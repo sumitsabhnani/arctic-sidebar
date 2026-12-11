@@ -738,4 +738,82 @@ describe('OpenTabsSection component', () => {
     const clearUnpinnedBtn = screen.getByText('Clear unpinned tabs').closest('button')!;
     expect(clearUnpinnedBtn).toBeDisabled();
   });
+
+  it('keeps scroll position steady when activeTabId changes due to tab closure (suppressActiveTabAutoScroll), while still honoring explicit revealRequest', () => {
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    const scrollIntoViewMock = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewMock;
+
+    try {
+      const threeTabs: chrome.tabs.Tab[] = [
+        ...mockTabs,
+        {
+          id: 103,
+          index: 2,
+          windowId: 1,
+          highlighted: false,
+          active: false,
+          pinned: false,
+          incognito: false,
+          url: 'https://third.example.com',
+          title: 'Third Tab'
+        } as chrome.tabs.Tab
+      ];
+
+      const { rerender } = render(
+        <div className="overflow-y-auto">
+          <OpenTabsSection
+            {...defaultProps}
+            unpinnedTabs={threeTabs}
+            activeTabId={103}
+            suppressActiveTabAutoScroll={false}
+          />
+        </div>
+      );
+      scrollIntoViewMock.mockClear();
+
+      // Closing active tab 103 causes Chrome to activate 101 with suppressActiveTabAutoScroll=true -> NO scroll yank!
+      rerender(
+        <div className="overflow-y-auto">
+          <OpenTabsSection
+            {...defaultProps}
+            unpinnedTabs={mockTabs}
+            activeTabId={101}
+            suppressActiveTabAutoScroll={true}
+          />
+        </div>
+      );
+      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+
+      // Explicit user switch afterward (suppressActiveTabAutoScroll=false) to 102 DOES scroll into view
+      rerender(
+        <div className="overflow-y-auto">
+          <OpenTabsSection
+            {...defaultProps}
+            unpinnedTabs={mockTabs}
+            activeTabId={102}
+            suppressActiveTabAutoScroll={false}
+          />
+        </div>
+      );
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+
+      // Explicit Command Bar revealRequest always scrolls even if suppressActiveTabAutoScroll is still true
+      scrollIntoViewMock.mockClear();
+      rerender(
+        <div className="overflow-y-auto">
+          <OpenTabsSection
+            {...defaultProps}
+            unpinnedTabs={mockTabs}
+            activeTabId={101}
+            suppressActiveTabAutoScroll={true}
+            revealRequest={{ tabId: 101, nonce: 42 }}
+          />
+        </div>
+      );
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
 });

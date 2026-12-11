@@ -186,6 +186,9 @@ export function useTabBindings(activeSpaceId: string = 'home') {
   const [activeTabId, setActiveTabIdState] = useState<number | null>(null);
   const activeTabIdRef = useRef<number | null>(null);
   activeTabIdRef.current = activeTabId;
+  const [suppressActiveTabAutoScroll, setSuppressActiveTabAutoScroll] = useState<boolean>(false);
+  const closingActiveTabSuppressUntilRef = useRef<number>(0);
+  const suppressedCloseTargetTabIdRef = useRef<number | null>(null);
   const [windowTabs, setWindowTabs] = useState<chrome.tabs.Tab[]>([]);
   const windowTabsRef = useRef<chrome.tabs.Tab[]>([]);
   windowTabsRef.current = windowTabs;
@@ -227,8 +230,32 @@ export function useTabBindings(activeSpaceId: string = 'home') {
   const [fileAccessNoticeVisible, setFileAccessNoticeVisible] = useState<boolean>(false);
 
   const setActiveTabId = useCallback(
-    (next: number | null | ((prev: number | null) => number | null)) => {
-      const resolved = typeof next === 'function' ? next(activeTabIdRef.current) : next;
+    (
+      next: number | null | ((prev: number | null) => number | null),
+      options?: { explicitUserSwitch?: boolean }
+    ) => {
+      const prev = activeTabIdRef.current;
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      if (options?.explicitUserSwitch) {
+        closingActiveTabSuppressUntilRef.current = 0;
+        suppressedCloseTargetTabIdRef.current = null;
+        setSuppressActiveTabAutoScroll(false);
+      } else if (resolved !== prev) {
+        const now = Date.now();
+        const withinCloseWindow =
+          now < closingActiveTabSuppressUntilRef.current ||
+          closingTabIdsRef.current.size > 0;
+        if (withinCloseWindow) {
+          suppressedCloseTargetTabIdRef.current = resolved;
+          if (closingTabIdsRef.current.size === 0) {
+            closingActiveTabSuppressUntilRef.current = 0;
+          }
+          setSuppressActiveTabAutoScroll(true);
+        } else if (resolved !== suppressedCloseTargetTabIdRef.current) {
+          suppressedCloseTargetTabIdRef.current = null;
+          setSuppressActiveTabAutoScroll(false);
+        }
+      }
       activeTabIdRef.current = resolved;
       setActiveTabIdState(resolved);
     },
@@ -1036,6 +1063,9 @@ export function useTabBindings(activeSpaceId: string = 'home') {
 
     // Listen to tab removal
     const handleRemoved = (tabId: number, removeInfo?: chrome.tabs.TabRemoveInfo) => {
+      if (activeTabIdRef.current === tabId && !removeInfo?.isWindowClosing) {
+        closingActiveTabSuppressUntilRef.current = Date.now() + 900;
+      }
       closingTabIdsRef.current.delete(tabId);
       tabsAwaitingRestoreUrlRef.current.delete(tabId);
       recentTabResetRef.current.delete(tabId);
@@ -1648,7 +1678,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
             void scrollToHighlightInTab(newTab.id, url);
           }
         }
-        setActiveTabId(newTab.id);
+        setActiveTabId(newTab.id, { explicitUserSwitch: true });
         commitTabSpaces((prev) => ({ ...prev, [newTab.id!]: targetSpace }));
       }
       await refreshWindowTabs();
@@ -1667,7 +1697,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
     async (tabId: number) => {
       blurSidebarActiveElementIfPointer();
       recordTabActivation(tabId);
-      setActiveTabId(tabId);
+      setActiveTabId(tabId, { explicitUserSwitch: true });
       try {
         const updatedTab = await chrome.tabs.update(tabId, { active: true });
         const targetUrl = getEffectiveTabUrl(updatedTab) || updatedTab?.url;
@@ -1741,6 +1771,12 @@ export function useTabBindings(activeSpaceId: string = 'home') {
 
       // 1. Synchronously mark tabs as closing, prune windowTabs, and clear bindings at t=0ms
       //    so React commits a single instant frame without waiting on Chrome IPC roundtrips.
+      if (
+        activeTabIdRef.current !== null &&
+        closedSet.has(activeTabIdRef.current)
+      ) {
+        closingActiveTabSuppressUntilRef.current = Date.now() + 900;
+      }
       for (const id of uniqueIds) {
         closingTabIdsRef.current.add(id);
         delete tabLastActivatedAtRef.current[id];
@@ -2198,14 +2234,21 @@ export function useTabBindings(activeSpaceId: string = 'home') {
         }
       }
 
-      await removePersistedBindings([bookmark.id]);
-      await persistSession(nextBindings, nextByTab);
+      bindingsByBookmarkIdRef.current = nextBindings;
+      bookmarkIdByTabIdRef.current = nextByTab;
+      setBindingsByBookmarkId(nextBindings);
+      setBookmarkIdByTabId(nextByTab);
 
       if (typeof targetTabId === 'number') {
         unpinnedTabIdsRef.current.add(targetTabId);
         void syncUnpinnedTabIdsSession();
         commitTabSpaces((prev) => ({ ...prev, [targetTabId]: targetSpace }));
-      } else if (bookmark.url) {
+      }
+
+      await removePersistedBindings([bookmark.id]);
+      await persistSession(nextBindings, nextByTab);
+
+      if (typeof targetTabId !== 'number' && bookmark.url) {
         creatingManualTabCountRef.current += 1;
         let newTab: chrome.tabs.Tab;
         try {
@@ -2217,7 +2260,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
           unpinnedTabIdsRef.current.add(newTab.id);
           tabsAwaitingRestoreUrlRef.current.delete(newTab.id);
           void syncUnpinnedTabIdsSession();
-          setActiveTabId(newTab.id);
+          setActiveTabId(newTab.id, { explicitUserSwitch: true });
           commitTabSpaces((prev) => ({ ...prev, [newTab.id!]: targetSpace }));
         }
       }
@@ -2263,7 +2306,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
         tabsAwaitingRestoreUrlRef.current.delete(dupId);
         void syncUnpinnedTabIdsSession();
         if (duplicatedTab.active) {
-          setActiveTabId(dupId);
+          setActiveTabId(dupId, { explicitUserSwitch: true });
         }
         commitTabSpaces((prev) => ({ ...prev, [dupId]: targetSpace }));
       }
@@ -2821,7 +2864,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
                 }
               }
               recordTabActivation(existingBinding.tabId);
-              setActiveTabId(existingBinding.tabId);
+              setActiveTabId(existingBinding.tabId, { explicitUserSwitch: true });
               void focusActiveMediaOrPageInTab(
                 existingBinding.tabId,
                 getEffectiveTabUrl(tab) || existingBinding.currentUrl || bookmark.url!
@@ -2919,7 +2962,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
             }
           }
           recordTabActivation(tabId);
-          setActiveTabId(tabId);
+          setActiveTabId(tabId, { explicitUserSwitch: true });
           void focusActiveMediaOrPageInTab(tabId, matchUrl);
           if (hasTextFragment(bookmark.url!)) {
             void scrollToHighlightInTab(tabId, bookmark.url!);
@@ -2971,7 +3014,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
               }
             }
             recordTabActivation(tabId);
-            setActiveTabId(tabId);
+            setActiveTabId(tabId, { explicitUserSwitch: true });
             void focusActiveMediaOrPageInTab(tabId, matchUrl);
             void scrollToHighlightInTab(tabId, bookmark.url!);
             await refreshWindowTabs();
@@ -3015,7 +3058,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
 
           await persistSession(newBindings, newByTab);
           recordTabActivation(tabId);
-          setActiveTabId(tabId);
+          setActiveTabId(tabId, { explicitUserSwitch: true });
           void focusActiveMediaOrPageInTab(tabId, bookmark.url!);
           await refreshWindowTabs();
         }
@@ -3116,7 +3159,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
               ...bookmarkIdByTabIdRef.current
             };
             await persistSession(nextBindings, nextByTab);
-            setActiveTabId(existingBinding.tabId);
+            setActiveTabId(existingBinding.tabId, { explicitUserSwitch: true });
             void focusActiveMediaOrPageInTab(existingBinding.tabId, bookmark.url);
             await refreshWindowTabs();
             return;
@@ -3394,6 +3437,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
     bookmarkIdByTabId,
     tabsByTabId,
     activeTabId,
+    suppressActiveTabAutoScroll,
     unpinnedTabs,
     isInitialTabsLoaded,
     tabSpaceByTabId,

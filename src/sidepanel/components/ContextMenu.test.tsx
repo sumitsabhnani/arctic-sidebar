@@ -140,24 +140,48 @@ describe('ContextMenu component', () => {
     vi.useRealTimers();
   });
 
-  it('expands submenu smoothly on hover intent and does not close when background tabs finish loading', async () => {
+  it('does not auto-expand or auto-collapse submenus on hover, toggling only on explicit click while ignoring background tab loads', async () => {
     vi.useFakeTimers();
     const handleClose = vi.fn();
     const items: ContextMenuItem[] = [
       {
         label: 'Move to Space',
         submenu: [{ label: 'Work', action: vi.fn() }]
+      },
+      {
+        label: 'Copy Link',
+        action: vi.fn()
       }
     ];
 
     render(<ContextMenu x={60} y={60} items={items} onClose={handleClose} />);
 
-    // Hovering Move to Space opens submenu after short intent delay
-    fireEvent.mouseOver(screen.getByText('Move to Space').closest('button')!);
+    // Hovering Move to Space must NOT auto-open submenu even after resting for 600ms
+    const moveBtn = screen.getByText('Move to Space').closest('button')!;
+    fireEvent.mouseOver(moveBtn);
+    fireEvent.mouseEnter(moveBtn);
     act(() => {
-      vi.advanceTimersByTime(130);
+      vi.advanceTimersByTime(600);
+    });
+    expect(screen.queryByText('Work')).not.toBeInTheDocument();
+
+    // Explicit click opens submenu
+    fireEvent.click(moveBtn);
+    expect(screen.getByText('Work')).toBeInTheDocument();
+
+    // Hovering a sibling item must NOT auto-collapse the open submenu
+    const copyBtn = screen.getByText('Copy Link').closest('button')!;
+    fireEvent.mouseOver(copyBtn);
+    fireEvent.mouseEnter(copyBtn);
+    act(() => {
+      vi.advanceTimersByTime(600);
     });
     expect(screen.getByText('Work')).toBeInTheDocument();
+
+    // Clicking Move to Space again collapses submenu without closing the menu
+    fireEvent.click(moveBtn);
+    expect(screen.queryByText('Work')).not.toBeInTheDocument();
+    expect(handleClose).not.toHaveBeenCalled();
 
     // Background tab status/url updates must NOT abruptly dismiss the open menu
     const { mockChrome } = await import('../../test/setup');
@@ -267,8 +291,7 @@ describe('ContextMenu component', () => {
     }
   });
 
-  it('keeps submenu open when grazing a sibling item and moving into submenu, and ignores other-window Chrome tab events', () => {
-    vi.useFakeTimers();
+  it('switches between multiple submenus only on click and ignores other-window Chrome tab events', () => {
     const origGetCurrent = chrome.windows.getCurrent;
     chrome.windows.getCurrent = vi.fn((cb?: (win: chrome.windows.Window) => void) => {
       const win = { id: 10 } as chrome.windows.Window;
@@ -294,6 +317,10 @@ describe('ContextMenu component', () => {
     const handleClose = vi.fn();
     const items: ContextMenuItem[] = [
       {
+        label: 'New Document',
+        submenu: [{ label: 'Google Doc', action: vi.fn() }]
+      },
+      {
         label: 'Move to Space',
         submenu: [{ label: 'Work', action: vi.fn() }]
       },
@@ -303,15 +330,17 @@ describe('ContextMenu component', () => {
     try {
       render(<ContextMenu x={60} y={60} items={items} onClose={handleClose} />);
 
-      // Open submenu
-      fireEvent.click(screen.getByText('Move to Space'));
-      expect(screen.getByText('Work')).toBeInTheDocument();
+      // Click New Document submenu
+      fireEvent.click(screen.getByText('New Document'));
+      expect(screen.getByText('Google Doc')).toBeInTheDocument();
 
-      // Briefly enter sibling item (starts 150ms collapse timer), then enter submenu option within 50ms
-      fireEvent.mouseEnter(screen.getByText('Delete Tab').closest('button')!);
-      vi.advanceTimersByTime(50);
-      fireEvent.mouseEnter(screen.getByText('Work').closest('button')!);
-      vi.advanceTimersByTime(200);
+      // Hovering Move to Space does NOT switch open submenu; clicking it DOES switch
+      fireEvent.mouseEnter(screen.getByText('Move to Space').closest('button')!);
+      expect(screen.getByText('Google Doc')).toBeInTheDocument();
+      expect(screen.queryByText('Work')).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByText('Move to Space'));
+      expect(screen.queryByText('Google Doc')).not.toBeInTheDocument();
       expect(screen.getByText('Work')).toBeInTheDocument();
 
       // Tab activation in another window (windowId 99 !== 10) or single-tab highlight shift must NOT close menu
@@ -326,7 +355,6 @@ describe('ContextMenu component', () => {
       chrome.windows.getCurrent = origGetCurrent;
       (chrome.tabs as unknown as { onHighlighted: unknown }).onHighlighted = origOnHighlighted;
       addActSpy.mockRestore();
-      vi.useRealTimers();
     }
   });
 });
