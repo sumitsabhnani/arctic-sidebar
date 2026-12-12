@@ -148,7 +148,7 @@ describe('OpenTabsSection component', () => {
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith('https://news.ycombinator.com');
   });
 
-  it('renders tab row buttons in consistent order: Pin -> Copy link -> Bell -> Close', () => {
+  it('renders tab row hover buttons in consistent order: Pin -> Copy link -> Reload tab -> Close', () => {
     const onOpenReminderPopover = vi.fn();
     render(
       <OpenTabsSection
@@ -161,14 +161,14 @@ describe('OpenTabsSection component', () => {
     const firstTabRow = screen.getByText('Hacker News').closest('[role="button"]')!;
     const actionButtons = Array.from(
       firstTabRow.querySelectorAll(
-        'button[data-tooltip="Pin to Active Space"], button[data-tooltip="Copy link"], button[data-tooltip="Set reminder"], button[data-tooltip="Close tab (Cmd+W)"]'
+        'button[data-tooltip="Pin to Active Space"], button[data-tooltip="Copy link"], button[data-tooltip="Reload tab"], button[data-tooltip="Close tab (Cmd+W)"]'
       )
     );
 
     expect(actionButtons.length).toBe(4);
     expect(actionButtons[0]).toHaveAttribute('data-tooltip', 'Pin to Active Space');
     expect(actionButtons[1]).toHaveAttribute('data-tooltip', 'Copy link');
-    expect(actionButtons[2]).toHaveAttribute('data-tooltip', 'Set reminder');
+    expect(actionButtons[2]).toHaveAttribute('data-tooltip', 'Reload tab');
     expect(actionButtons[3]).toHaveAttribute('data-tooltip', 'Close tab (Cmd+W)');
   });
 
@@ -269,7 +269,7 @@ describe('OpenTabsSection component', () => {
     expect(spinSvg).toBeInTheDocument();
   });
 
-  it('provides Move Tab to Space in context menu when multiple spaces are available', () => {
+  it('provides Move to Space in context menu excluding the active space when multiple spaces exist', () => {
     const onMoveTabToSpace = vi.fn();
     const mockSpaces = [
       { id: 'home', name: 'Home', folderId: 'f-home', colorTheme: 'glacier-blue' },
@@ -279,6 +279,7 @@ describe('OpenTabsSection component', () => {
     render(
       <OpenTabsSection
         {...defaultProps}
+        activeSpaceId="home"
         spaces={mockSpaces}
         onMoveTabToSpace={onMoveTabToSpace}
       />
@@ -289,12 +290,13 @@ describe('OpenTabsSection component', () => {
 
     expect(defaultProps.onOpenContextMenu).toHaveBeenCalled();
     const menuItems = defaultProps.onOpenContextMenu.mock.calls[0][1];
-    const moveItem = menuItems.find((item: { label: string }) => item.label === 'Move Tab to Space');
+    const moveItem = menuItems.find((item: { label: string }) => item.label === 'Move to Space');
     expect(moveItem).toBeDefined();
-    expect(moveItem.submenu).toHaveLength(2);
+    expect(moveItem.submenu).toHaveLength(1);
+    expect(moveItem.submenu[0].label).toBe('Work');
 
     // Trigger submenu move to Work space
-    moveItem.submenu[1].action();
+    moveItem.submenu[0].action();
     expect(onMoveTabToSpace).toHaveBeenCalledWith(101, 'work');
   });
 
@@ -814,6 +816,105 @@ describe('OpenTabsSection component', () => {
       expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
+  it('renders + split-button dropdown with New Tab and document shortcuts, supports keyboard navigation, and closes Clear dropdown on toggle', () => {
+    const onNewTab = vi.fn();
+    const onCreateNewTabWithUrl = vi.fn();
+
+    render(
+      <OpenTabsSection
+        {...defaultProps}
+        onNewTab={onNewTab}
+        onCreateNewTabWithUrl={onCreateNewTabWithUrl}
+      />
+    );
+
+    // 1. Default click on + button creates a New Tab without opening the dropdown
+    const plusBtn = screen.getByRole('button', { name: /^new tab$/i });
+    fireEvent.click(plusBtn);
+    expect(onNewTab).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('Google Doc')).not.toBeInTheDocument();
+
+    // 2. Open Clear options first, then click Create options chevron -> Clear menu closes and Create menu opens
+    fireEvent.click(screen.getByTitle('Clear options'));
+    expect(screen.getByText('Clear all tabs')).toBeInTheDocument();
+
+    const createOptionsBtn = screen.getByTitle('Create options');
+    fireEvent.click(createOptionsBtn);
+    expect(screen.queryByText('Clear all tabs')).not.toBeInTheDocument();
+    expect(screen.getByText('New Tab')).toBeInTheDocument();
+    expect(screen.getByText('Google Doc')).toBeInTheDocument();
+    expect(screen.getByText('Google Sheet')).toBeInTheDocument();
+    expect(screen.getByText('Google Slides')).toBeInTheDocument();
+    expect(screen.getByText('Notion Page')).toBeInTheDocument();
+    expect(screen.getByText('GitHub Gist')).toBeInTheDocument();
+
+    // 3. ArrowDown focuses first option (New Tab), ArrowDown again focuses Google Doc, Escape closes and restores focus to Create options button
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(screen.getByText('New Tab').closest('button'));
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(screen.getByText('Google Doc').closest('button'));
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByText('Google Doc')).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(createOptionsBtn);
+
+    // 4. Reopen and select Google Doc -> opens https://docs.new via onCreateNewTabWithUrl and closes dropdown
+    fireEvent.click(createOptionsBtn);
+    const createMenuEl = document.body.querySelector('.arctic-new-tab-dropdown-menu') as HTMLDivElement;
+    expect(createMenuEl).not.toBeNull();
+    expect(createMenuEl.className).not.toContain('bg-white');
+    expect(createOptionsBtn.className).toContain('outline-none');
+
+    fireEvent.click(screen.getByText('Google Doc'));
+    expect(onCreateNewTabWithUrl).toHaveBeenCalledWith('https://docs.new');
+    expect(screen.queryByText('Google Doc')).not.toBeInTheDocument();
+  });
+
+  it('positions + and Clear dropdowns cleanly above trigger with bottom-right transformOrigin when near the bottom Spaces dock', () => {
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerHeight', { value: 600, configurable: true });
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
+      return {
+        width: 44,
+        height: 24,
+        top: 500,
+        bottom: 524,
+        left: 260,
+        right: 304,
+        x: 260,
+        y: 500,
+        toJSON: () => ({})
+      } as DOMRect;
+    });
+
+    try {
+      render(
+        <OpenTabsSection
+          {...defaultProps}
+          onNewTab={vi.fn()}
+          onCreateNewTabWithUrl={vi.fn()}
+        />
+      );
+
+      fireEvent.click(screen.getByTitle('Create options'));
+      const newMenuEl = document.body.querySelector('.arctic-new-tab-dropdown-menu') as HTMLDivElement;
+      expect(newMenuEl).not.toBeNull();
+      expect(newMenuEl.dataset.placementY).toBe('above');
+      expect(newMenuEl.style.transformOrigin).toBe('bottom right');
+
+      fireEvent.click(screen.getByTitle('Clear options'));
+      const clearMenuEl = document.body.querySelector('.arctic-clear-dropdown-menu') as HTMLDivElement;
+      expect(clearMenuEl).not.toBeNull();
+      expect(clearMenuEl.dataset.placementY).toBe('above');
+      expect(clearMenuEl.style.transformOrigin).toBe('bottom right');
+      expect(clearMenuEl.className).not.toContain('bg-white');
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, 'innerHeight', { value: origInnerHeight, configurable: true });
     }
   });
 });

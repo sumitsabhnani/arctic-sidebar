@@ -29,7 +29,7 @@ import {
   useIsRecentlyMoved,
   useResetOnDragEnd
 } from '../utils/dnd';
-import type { ContextMenuItem } from './ContextMenu';
+import { buildMenuSections, type ContextMenuItem } from './ContextMenu';
 
 function getDescendantBookmarkIds(folder: chrome.bookmarks.BookmarkTreeNode): string[] {
   let ids: string[] = [];
@@ -359,103 +359,111 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
     const otherSpaces = spaces.filter((s) => s.id !== activeSpaceId);
     const runningTabIdsUnderFolder = onDiscardTab ? getRunningTabIdsUnderFolder() : [];
 
-    const items: ContextMenuItem[] = [
-      ...(onBookmarkCurrentPage
-        ? [
-            {
-              label: 'Pin Current Tab Here',
-              icon: <BookmarkPlus className="w-3.5 h-3.5" />,
-              action: () => onBookmarkCurrentPage(node.id)
+    const items = buildMenuSections([
+      [
+        ...(onBookmarkCurrentPage
+          ? [
+              {
+                label: 'Pin Current Tab Here',
+                icon: <BookmarkPlus className="w-3.5 h-3.5" />,
+                action: () => onBookmarkCurrentPage(node.id)
+              }
+            ]
+          : []),
+        {
+          label: 'New Subfolder',
+          icon: <FolderPlus className="w-3.5 h-3.5" />,
+          action: () => handleStartCreateSubfolder()
+        },
+        ...(onCreateGoogleDoc
+          ? [
+              {
+                label: 'New Document',
+                icon: <FileText className="w-3.5 h-3.5" />,
+                submenu: [
+                  {
+                    label: 'Google Doc',
+                    icon: <FileText className="w-3.5 h-3.5" />,
+                    action: () => onCreateGoogleDoc(node.id, 'https://docs.new', 'New Google Doc')
+                  },
+                  {
+                    label: 'Google Sheet',
+                    icon: <Table className="w-3.5 h-3.5" />,
+                    action: () =>
+                      onCreateGoogleDoc(node.id, 'https://sheets.new', 'New Google Sheet')
+                  },
+                  {
+                    label: 'Google Slides',
+                    icon: <Presentation className="w-3.5 h-3.5" />,
+                    action: () =>
+                      onCreateGoogleDoc(node.id, 'https://slides.new', 'New Google Slides')
+                  },
+                  {
+                    label: 'Notion Page',
+                    icon: <BookOpen className="w-3.5 h-3.5" />,
+                    action: () =>
+                      onCreateGoogleDoc(node.id, 'https://notion.new', 'New Notion Page')
+                  },
+                  {
+                    label: 'GitHub Gist',
+                    icon: <Code className="w-3.5 h-3.5" />,
+                    action: () =>
+                      onCreateGoogleDoc(node.id, 'https://gist.new', 'New GitHub Gist')
+                  }
+                ]
+              }
+            ]
+          : [])
+      ],
+      [
+        {
+          label: 'Rename Folder',
+          icon: <Edit2 className="w-3.5 h-3.5" />,
+          action: () => {
+            if (onStartRename) {
+              onStartRename('folder', node.id, node.title || '');
+            } else {
+              setLocalRenameTitle(node.title || '');
+              setLocalIsRenaming(true);
             }
-          ]
-        : []),
-      {
-        label: 'New Subfolder',
-        icon: <FolderPlus className="w-3.5 h-3.5" />,
-        action: () => handleStartCreateSubfolder()
-      },
-      ...(onCreateGoogleDoc
-        ? [
-            {
-              label: 'New Document',
-              icon: <FileText className="w-3.5 h-3.5" />,
-              submenu: [
-                {
-                  label: 'Google Doc',
-                  icon: <FileText className="w-3.5 h-3.5" />,
-                  action: () => onCreateGoogleDoc(node.id, 'https://docs.new', 'New Google Doc')
-                },
-                {
-                  label: 'Google Sheet',
-                  icon: <Table className="w-3.5 h-3.5" />,
-                  action: () => onCreateGoogleDoc(node.id, 'https://sheets.new', 'New Google Sheet')
-                },
-                {
-                  label: 'Google Slides',
-                  icon: <Presentation className="w-3.5 h-3.5" />,
-                  action: () => onCreateGoogleDoc(node.id, 'https://slides.new', 'New Google Slides')
-                },
-                {
-                  label: 'Notion Page',
-                  icon: <BookOpen className="w-3.5 h-3.5" />,
-                  action: () => onCreateGoogleDoc(node.id, 'https://notion.new', 'New Notion Page')
-                },
-                {
-                  label: 'GitHub Gist',
-                  icon: <Code className="w-3.5 h-3.5" />,
-                  action: () => onCreateGoogleDoc(node.id, 'https://gist.new', 'New GitHub Gist')
-                }
-              ]
-            }
-          ]
-        : []),
-      ...(onMoveToSpace && otherSpaces.length > 0
-        ? [
-            {
-              label: 'Move Folder to Space',
-              icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
-              submenu: otherSpaces.map((sp) => ({
-                label: sp.name,
-                icon: <Folder className="w-3.5 h-3.5" />,
-                action: () => onMoveToSpace(node.id, sp.folderId)
-              }))
-            }
-          ]
-        : []),
-      ...(runningTabIdsUnderFolder.length > 0 && onDiscardTab
-        ? [
-            {
-              label: `Archive All Tabs in Folder (${runningTabIdsUnderFolder.length} open)`,
-              icon: <Archive className="w-3.5 h-3.5" />,
-              action: () => handleArchiveAllTabs(runningTabIdsUnderFolder)
-            }
-          ]
-        : []),
-      {
-        label: 'Rename Folder',
-        icon: <Edit2 className="w-3.5 h-3.5" />,
-        action: () => {
-          if (onStartRename) {
-            onStartRename('folder', node.id, node.title || '');
-          } else {
-            setLocalRenameTitle(node.title || '');
-            setLocalIsRenaming(true);
           }
         },
-        dividerBefore: true
-      },
-      ...(onDeleteBookmark
-        ? [
-            {
-              label: 'Delete Folder',
-              icon: <Trash2 className="w-3.5 h-3.5" />,
-              action: () => onDeleteBookmark(node.id),
-              danger: true,
-              dividerBefore: true
-            }
-          ]
-        : [])
-    ];
+        ...(onMoveToSpace && otherSpaces.length > 0
+          ? [
+              {
+                label: 'Move Folder to Space',
+                icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
+                submenu: otherSpaces.map((sp) => ({
+                  label: sp.name,
+                  icon: <Folder className="w-3.5 h-3.5" />,
+                  action: () => onMoveToSpace(node.id, sp.folderId)
+                }))
+              }
+            ]
+          : []),
+        ...(runningTabIdsUnderFolder.length > 0 && onDiscardTab
+          ? [
+              {
+                label: `Archive All Tabs in Folder (${runningTabIdsUnderFolder.length} open)`,
+                icon: <Archive className="w-3.5 h-3.5" />,
+                action: () => handleArchiveAllTabs(runningTabIdsUnderFolder)
+              }
+            ]
+          : [])
+      ],
+      [
+        ...(onDeleteBookmark
+          ? [
+              {
+                label: 'Delete Folder',
+                icon: <Trash2 className="w-3.5 h-3.5" />,
+                action: () => onDeleteBookmark(node.id),
+                danger: true
+              }
+            ]
+          : [])
+      ]
+    ]);
 
     onOpenContextMenu(e, items);
   };

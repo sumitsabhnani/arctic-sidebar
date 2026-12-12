@@ -883,9 +883,14 @@ describe('AppFeatures: Left-Side Positioning, Notes, Multi-Select', () => {
     expect(pinnedRowText).toBeInTheDocument();
     expect(screen.getByText('No unpinned tabs open.')).toBeInTheDocument();
 
-    // Right-click the pinned bookmark row and click "Unpin Tab"
+    // Right-click the pinned bookmark row -> expand Pin / Move submenu -> click "Unpin Tab"
     const pinnedRow = pinnedRowText.closest('[role="button"]')!;
     fireEvent.contextMenu(pinnedRow);
+
+    const pinMoveTrigger = await screen.findByText('Pin / Move');
+    await act(async () => {
+      fireEvent.click(pinMoveTrigger);
+    });
 
     const unpinMenuItem = await screen.findByText('Unpin Tab');
     await act(async () => {

@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import { spawnFloatingMenuExitGhost } from './ContextMenu';
 import {
   RotateCw,
   RefreshCw,
@@ -111,6 +112,11 @@ export const Header: React.FC<HeaderProps> = ({
     if (isReloadMenuOpen) {
       setIsReloadMenuOpen(false);
     } else {
+      if (typeof document !== 'undefined') {
+        document
+          .querySelectorAll('[data-floating-menu-exit="true"]')
+          .forEach((n) => n.remove());
+      }
       const rect = reloadDropdownRef.current?.getBoundingClientRect();
       if (rect) {
         setMenuCoords({
@@ -121,6 +127,14 @@ export const Header: React.FC<HeaderProps> = ({
       setIsReloadMenuOpen(true);
     }
   };
+
+  useLayoutEffect(() => {
+    if (!isReloadMenuOpen) return;
+    const menuEl = dropdownMenuRef.current;
+    return () => {
+      spawnFloatingMenuExitGhost(menuEl, 'floatingMenuExit');
+    };
+  }, [isReloadMenuOpen]);
 
   useEffect(() => {
     if (!isReloadMenuOpen) return;
@@ -387,7 +401,7 @@ export const Header: React.FC<HeaderProps> = ({
                     e.preventDefault();
                     toggleReloadMenu();
                   }}
-                  className={`p-1 rounded-md transition-colors group ${
+                  className={`p-1 rounded-md transition-colors group outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] ${
                     isReloadMenuOpen
                       ? 'bg-black/10 dark:bg-white/10 text-zinc-900 dark:text-white'
                       : 'text-zinc-400 dark:text-zinc-500 hover:text-zinc-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10'
@@ -403,13 +417,15 @@ export const Header: React.FC<HeaderProps> = ({
                 createPortal(
                   <div
                     ref={dropdownMenuRef}
+                    data-placement-y="below"
                     style={{
                       position: 'fixed',
                       top: `${menuCoords.top}px`,
                       right: `${menuCoords.right}px`,
+                      transformOrigin: 'top right',
                       zIndex: 99999
                     }}
-                    className="reload-dropdown-menu w-64 rounded-xl bg-white dark:bg-[#18181b] border border-zinc-200 dark:border-zinc-700/80 shadow-[0_16px_48px_rgba(0,0,0,0.25)] dark:shadow-[0_16px_48px_rgba(0,0,0,0.85)] p-1.5 animate-in fade-in zoom-in-95 duration-100 select-none text-zinc-900 dark:text-zinc-100"
+                    className="reload-dropdown-menu w-64 rounded-xl border p-1.5 select-none text-zinc-900 dark:text-zinc-100"
                   >
                     <button
                       type="button"
@@ -417,18 +433,18 @@ export const Header: React.FC<HeaderProps> = ({
                         onReloadActiveTab(false);
                         setIsReloadMenuOpen(false);
                       }}
-                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-left transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-800 active:bg-zinc-200/80 dark:active:bg-zinc-700/80 group"
+                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-left transition-colors duration-150 hover:bg-black/[0.06] dark:hover:bg-white/10 active:bg-black/10 dark:active:bg-white/15 outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] group"
                     >
                       <div className="flex items-center space-x-2.5 min-w-0">
                         <RotateCw className="w-4 h-4 text-zinc-600 dark:text-zinc-300 group-hover:text-zinc-900 dark:group-hover:text-white transition-colors flex-shrink-0" />
                         <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">Normal Reload</span>
                       </div>
-                      <kbd className="ml-2 px-1.5 py-0.5 text-[10px] font-mono font-medium rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 shadow-2xs flex-shrink-0">
+                      <kbd className="ml-2 px-1.5 py-0.5 text-[10px] font-mono font-medium rounded bg-black/[0.05] dark:bg-white/[0.06] text-zinc-600 dark:text-zinc-300 border border-black/[0.08] dark:border-white/[0.1] shadow-2xs flex-shrink-0">
                         ⌘R
                       </kbd>
                     </button>
 
-                    <div className="my-1 border-t border-zinc-200/80 dark:border-zinc-800" />
+                    <div className="my-1 border-t border-black/[0.08] dark:border-white/[0.08]" />
 
                     <button
                       type="button"
@@ -436,7 +452,7 @@ export const Header: React.FC<HeaderProps> = ({
                         onReloadActiveTab(true);
                         setIsReloadMenuOpen(false);
                       }}
-                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-left transition-colors hover:bg-cyan-50 dark:hover:bg-cyan-950/40 active:bg-cyan-100/70 dark:active:bg-cyan-900/40 group"
+                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-lg text-left transition-colors duration-150 hover:bg-cyan-500/10 dark:hover:bg-cyan-400/15 active:bg-cyan-500/15 dark:active:bg-cyan-400/20 outline-none focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] group"
                     >
                       <div className="flex items-center space-x-2.5 min-w-0">
                         <RefreshCw className="w-4 h-4 text-cyan-600 dark:text-cyan-400 group-hover:rotate-180 transition-transform duration-300 flex-shrink-0" />
@@ -449,7 +465,7 @@ export const Header: React.FC<HeaderProps> = ({
                           </span>
                         </div>
                       </div>
-                      <kbd className="ml-2 px-1.5 py-0.5 text-[10px] font-mono font-medium rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700 shadow-2xs flex-shrink-0">
+                      <kbd className="ml-2 px-1.5 py-0.5 text-[10px] font-mono font-medium rounded bg-black/[0.05] dark:bg-white/[0.06] text-zinc-600 dark:text-zinc-300 border border-black/[0.08] dark:border-white/[0.1] shadow-2xs flex-shrink-0">
                         ⇧⌘R
                       </kbd>
                     </button>
