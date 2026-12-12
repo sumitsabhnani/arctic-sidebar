@@ -32,7 +32,7 @@ import {
   useIsRecentlyMoved,
   useResetOnDragEnd
 } from '../utils/dnd';
-import type { ContextMenuItem } from './ContextMenu';
+import { buildMenuSections, type ContextMenuItem } from './ContextMenu';
 
 function isNewTabUrl(rawUrl?: string): boolean {
   return (
@@ -92,6 +92,7 @@ interface OpenTabRowProps {
   tab: chrome.tabs.Tab;
   isActive: boolean;
   spaces?: SpaceItem[];
+  activeSpaceId?: string;
   densityMode?: 'relaxed' | 'compact';
   onFocus: (tabId: number) => void;
   onClose: (tabId: number, e: React.MouseEvent) => void;
@@ -134,6 +135,7 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
   tab,
   isActive,
   spaces = [],
+  activeSpaceId,
   densityMode = 'compact',
   onFocus,
   onClose,
@@ -269,6 +271,8 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
     e.preventDefault();
     if (typeof tabId !== 'number') return;
 
+    const anchorRect = e.currentTarget.getBoundingClientRect();
+    const otherSpaces = activeSpaceId ? spaces.filter((s) => s.id !== activeSpaceId) : spaces;
     const effectiveSelectedIds = getSelectedTabIds ? getSelectedTabIds() : selectedTabIds;
     const isMultiSelected = Boolean(
       effectiveSelectedIds && effectiveSelectedIds.has(tabId) && effectiveSelectedIds.size > 1
@@ -283,149 +287,78 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
         : [];
       const pinnableTabs = resolvedTabs.filter((t) => Boolean(t.url && !isNewTabUrl(t.url)));
 
-      const multiItems: ContextMenuItem[] = [
-        ...(onMoveMultipleTabsToSpace && spaces.length > 1
-          ? [
-              {
-                label: `Move ${selectedIds.length} Tabs to Space`,
-                icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
-                submenu: spaces.map((sp) => ({
-                  label: sp.name,
-                  icon: <Folder className="w-3.5 h-3.5" />,
-                  action: () => onMoveMultipleTabsToSpace(selectedIds, sp.id)
-                }))
-              }
-            ]
-          : []),
-        ...(onPinMultipleTabsToWorkspace
-          ? [
-              {
-                label: `Pin ${selectedIds.length} Tabs to Active Space`,
-                icon: <FolderPlus className="w-3.5 h-3.5" />,
-                action: () => onPinMultipleTabsToWorkspace(pinnableTabs),
-                disabled: pinnableTabs.length === 0
-              }
-            ]
-          : []),
-        ...(onPinMultipleTabsToSpace && spaces.length > 0
-          ? [
-              {
-                label: `Pin ${selectedIds.length} Tabs to Space`,
-                icon: <FolderPlus className="w-3.5 h-3.5" />,
-                disabled: pinnableTabs.length === 0,
-                submenu:
-                  pinnableTabs.length > 0
-                    ? spaces.map((sp) => ({
-                        label: sp.name,
-                        icon: <Folder className="w-3.5 h-3.5" />,
-                        action: () => onPinMultipleTabsToSpace(pinnableTabs, sp.folderId)
-                      }))
-                    : undefined
-              }
-            ]
-          : []),
-        ...(onDiscardMultipleTabs
-          ? [
-              {
-                label: `Hibernate ${selectedIds.length} Tabs (Save RAM)`,
-                icon: <Moon className="w-3.5 h-3.5" />,
-                action: () => onDiscardMultipleTabs(selectedIds)
-              }
-            ]
-          : []),
-        ...(onCloseMultipleTabs
-          ? [
-              {
-                label: `Close ${selectedIds.length} Selected Tabs`,
-                icon: <X className="w-3.5 h-3.5" />,
-                action: () => onCloseMultipleTabs(selectedIds),
-                danger: true,
-                dividerBefore: true
-              }
-            ]
-          : [])
-      ];
+      const multiItems = buildMenuSections([
+        [
+          ...(onPinMultipleTabsToWorkspace
+            ? [
+                {
+                  label: `Pin ${selectedIds.length} Tabs to Active Space`,
+                  icon: <Pin className="w-3.5 h-3.5" />,
+                  action: () => onPinMultipleTabsToWorkspace(pinnableTabs),
+                  disabled: pinnableTabs.length === 0
+                }
+              ]
+            : []),
+          ...(onPinMultipleTabsToSpace && otherSpaces.length > 0 && spaces.length > 1
+            ? [
+                {
+                  label: `Pin ${selectedIds.length} Tabs to Space`,
+                  icon: <FolderPlus className="w-3.5 h-3.5" />,
+                  disabled: pinnableTabs.length === 0,
+                  submenu:
+                    pinnableTabs.length > 0
+                      ? otherSpaces.map((sp) => ({
+                          label: sp.name,
+                          icon: <Folder className="w-3.5 h-3.5" />,
+                          action: () => onPinMultipleTabsToSpace(pinnableTabs, sp.folderId)
+                        }))
+                      : undefined
+                }
+              ]
+            : []),
+          ...(onMoveMultipleTabsToSpace && otherSpaces.length > 0 && spaces.length > 1
+            ? [
+                {
+                  label: `Move ${selectedIds.length} Tabs to Space`,
+                  icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
+                  submenu: otherSpaces.map((sp) => ({
+                    label: sp.name,
+                    icon: <Folder className="w-3.5 h-3.5" />,
+                    action: () => onMoveMultipleTabsToSpace(selectedIds, sp.id)
+                  }))
+                }
+              ]
+            : [])
+        ],
+        [
+          ...(onDiscardMultipleTabs
+            ? [
+                {
+                  label: `Hibernate ${selectedIds.length} Tabs`,
+                  icon: <Moon className="w-3.5 h-3.5" />,
+                  action: () => onDiscardMultipleTabs(selectedIds)
+                }
+              ]
+            : [])
+        ],
+        [
+          ...(onCloseMultipleTabs
+            ? [
+                {
+                  label: `Close ${selectedIds.length} Selected Tabs`,
+                  icon: <X className="w-3.5 h-3.5" />,
+                  action: () => onCloseMultipleTabs(selectedIds),
+                  danger: true
+                }
+              ]
+            : [])
+        ]
+      ]);
       onOpenContextMenu(e, multiItems);
       return;
     }
 
-    const items: ContextMenuItem[] = [
-      {
-        label: 'Pin to Quick Access',
-        icon: <Sparkles className="w-3.5 h-3.5" />,
-        action: () => onPinToQuickAccess(tab),
-        disabled: !tab.url || isNewTab
-      },
-      {
-        label: 'Pin to Active Space',
-        icon: <FolderPlus className="w-3.5 h-3.5" />,
-        action: () => onPinToWorkspace(tab),
-        disabled: !tab.url || isNewTab
-      },
-      ...(onMoveTabToSpace && spaces.length > 1
-        ? [
-            {
-              label: 'Move Tab to Space',
-              icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
-              submenu: spaces.map((sp) => ({
-                label: sp.name,
-                icon: <Folder className="w-3.5 h-3.5" />,
-                action: () => onMoveTabToSpace(tabId, sp.id)
-              }))
-            }
-          ]
-        : []),
-      ...(onPinToSpace && spaces.length > 0 && tab.url && !isNewTab
-        ? [
-            {
-              label: onMoveTabToSpace && spaces.length > 1 ? 'Pin to Space' : 'Move to Space',
-              icon:
-                onMoveTabToSpace && spaces.length > 1 ? (
-                  <FolderPlus className="w-3.5 h-3.5" />
-                ) : (
-                  <ArrowRightLeft className="w-3.5 h-3.5" />
-                ),
-              submenu: spaces.map((sp) => ({
-                label: sp.name,
-                icon: <Folder className="w-3.5 h-3.5" />,
-                action: () => onPinToSpace(tab, sp.folderId)
-              }))
-            }
-          ]
-        : []),
-      ...(!isActive && !isDiscarded && onDiscardTab
-        ? [
-            {
-              label: 'Hibernate Tab (Save RAM)',
-              icon: <Moon className="w-3.5 h-3.5" />,
-              action: () => onDiscardTab(tabId)
-            }
-          ]
-        : []),
-      {
-        label: 'Copy Link',
-        icon: <Link2 className="w-3.5 h-3.5" />,
-        action: () => {
-          if (effectiveTabUrl) copyUrlToClipboard(effectiveTabUrl);
-        },
-        disabled: !effectiveTabUrl || isNewTab,
-        dividerBefore: true
-      },
-      {
-        label: 'Reload Tab',
-        icon: <RotateCw className="w-3.5 h-3.5" />,
-        action: () => onReload(tabId)
-      },
-      {
-        label: isMuted ? 'Unmute Tab' : 'Mute Tab',
-        icon: isMuted ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />,
-        action: () => onToggleMute(tab)
-      },
-      {
-        label: 'Duplicate Tab',
-        icon: <CopyPlus className="w-3.5 h-3.5" />,
-        action: () => onDuplicate(tabId)
-      },
+    const editSubmenu: ContextMenuItem[] = [
       ...(canRename && typeof tabId === 'number'
         ? [
             {
@@ -444,15 +377,125 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
               disabled: !effectiveTabUrl || isNewTab
             }
           ]
-        : []),
-      {
-        label: 'Close Tab',
-        icon: <X className="w-3.5 h-3.5" />,
-        action: () => onClose(tabId, e),
-        danger: true,
-        dividerBefore: true
-      }
+        : [])
     ];
+
+    const canPinCurrentTab = Boolean(tab.url && !isNewTab);
+    const pinSubmenu = buildMenuSections([
+      [
+        {
+          label: 'Active Space',
+          icon: <Pin className="w-3.5 h-3.5" />,
+          action: () => onPinToWorkspace(tab),
+          disabled: !canPinCurrentTab
+        },
+        {
+          label: 'Quick Access',
+          icon: <Sparkles className="w-3.5 h-3.5" />,
+          action: () => onPinToQuickAccess(tab),
+          disabled: !canPinCurrentTab
+        }
+      ],
+      ...(onPinToSpace && otherSpaces.length > 0 && spaces.length > 1 && canPinCurrentTab
+        ? [
+            otherSpaces.map((sp) => ({
+              label: sp.name,
+              icon: <Folder className="w-3.5 h-3.5" />,
+              action: () => onPinToSpace(tab, sp.folderId)
+            }))
+          ]
+        : [])
+    ]);
+
+    const items = buildMenuSections([
+      [
+        {
+          label: 'Copy Link',
+          icon: <Link2 className="w-3.5 h-3.5" />,
+          action: () => {
+            if (effectiveTabUrl) copyUrlToClipboard(effectiveTabUrl);
+          },
+          disabled: !effectiveTabUrl || isNewTab
+        },
+        {
+          label: 'Duplicate Tab',
+          icon: <CopyPlus className="w-3.5 h-3.5" />,
+          action: () => onDuplicate(tabId)
+        }
+      ],
+      [
+        ...(editSubmenu.length > 0
+          ? [
+              {
+                label: 'Edit',
+                icon: <Edit2 className="w-3.5 h-3.5" />,
+                submenu: editSubmenu
+              }
+            ]
+          : []),
+        {
+          label: 'Pin to',
+          icon: <Pin className="w-3.5 h-3.5" />,
+          disabled: !canPinCurrentTab,
+          submenu: canPinCurrentTab ? pinSubmenu : undefined
+        },
+        ...(onMoveTabToSpace && otherSpaces.length > 0 && spaces.length > 1
+          ? [
+              {
+                label: 'Move to Space',
+                icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
+                submenu: otherSpaces.map((sp) => ({
+                  label: sp.name,
+                  icon: <Folder className="w-3.5 h-3.5" />,
+                  action: () => onMoveTabToSpace(tabId, sp.id)
+                }))
+              }
+            ]
+          : [])
+      ],
+      [
+        ...(onOpenReminderPopover && !isNewTab
+          ? [
+              {
+                label: reminder ? 'Edit Reminder' : 'Set Reminder',
+                icon: <Bell className="w-3.5 h-3.5" />,
+                action: () =>
+                  onOpenReminderPopover(
+                    {
+                      type: 'tab',
+                      tabId,
+                      url: tab.url || '',
+                      title: tab.title || ''
+                    },
+                    anchorRect
+                  )
+              }
+            ]
+          : []),
+        {
+          label: isMuted ? 'Unmute Tab' : 'Mute Tab',
+          icon: isMuted ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />,
+          action: () => onToggleMute(tab)
+        },
+        ...(!isActive && !isDiscarded && onDiscardTab
+          ? [
+              {
+                label: 'Hibernate Tab',
+                icon: <Moon className="w-3.5 h-3.5" />,
+                action: () => onDiscardTab(tabId)
+              }
+            ]
+          : [])
+      ],
+      [
+        {
+          label: 'Close Tab',
+          icon: <X className="w-3.5 h-3.5" />,
+          action: () => onClose(tabId, e),
+          danger: true
+        }
+      ]
+    ]);
 
     onOpenContextMenu(e, items);
   };
@@ -765,7 +808,7 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
         </div>
       </div>
 
-      {/* Right: Audio Indicator & Cohesive Hover Actions (Pin, Reload, Reminder, Close) */}
+      {/* Right: Audio Indicator, Active Reminder Badge & Cohesive Hover Actions (Pin, Copy, Reload, Close) */}
       <div className="flex items-center gap-0.5 flex-shrink-0 ml-1">
         {/* Audio status */}
         {(isAudible || isMuted) && (
@@ -791,6 +834,39 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
           </button>
         )}
 
+        {/* Active / Overdue Tab Reminder Badge (only shown when a reminder is scheduled/fired) */}
+        {reminder && onOpenReminderPopover && typeof tabId === 'number' && !isNewTab && (
+          <button
+            type="button"
+            data-tooltip={
+              reminder.status === 'fired' || reminder.triggerAt <= Date.now()
+                ? `Overdue Reminder: ${reminder.note || 'Check tab'}`
+                : `Reminder at ${new Date(reminder.triggerAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} — ${reminder.note || 'Check tab'}`
+            }
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              onOpenReminderPopover(
+                {
+                  type: 'tab',
+                  tabId,
+                  url: tab.url || '',
+                  title: tab.title || ''
+                },
+                rect
+              );
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className={`flex items-center justify-center w-5 h-5 rounded-md transition-colors ${
+              reminder.status === 'fired' || reminder.triggerAt <= Date.now()
+                ? 'text-rose-500 bg-rose-500/15 hover:bg-rose-500/25 animate-pulse'
+                : 'text-amber-500 dark:text-amber-400 bg-amber-500/10 hover:bg-amber-500/20'
+            }`}
+          >
+            <Bell className="w-3 h-3 stroke-[2]" />
+          </button>
+        )}
+
         {/* Quick Pin to Active Space Button (visible on hover) */}
         {!isNewTab && (
           <button
@@ -801,6 +877,7 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
               e.stopPropagation();
               onPinToWorkspace(tab);
             }}
+            onDoubleClick={(e) => e.stopPropagation()}
             className="hidden group-hover:flex items-center justify-center w-5 h-5 rounded-md text-zinc-400/80 dark:text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors"
           >
             <Pin className="w-3 h-3 stroke-[2]" />
@@ -827,6 +904,7 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
                 }, 1500);
               }
             }}
+            onDoubleClick={(e) => e.stopPropagation()}
             className={`hidden group-hover:flex items-center justify-center w-5 h-5 rounded-md transition-colors ${
               isCopied
                 ? 'text-emerald-500 bg-emerald-500/15'
@@ -841,39 +919,20 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
           </button>
         )}
 
-        {/* Tab Reminder Bell Icon */}
-        {onOpenReminderPopover && typeof tabId === 'number' && !isNewTab && (
+        {/* Reload / Refresh Button (visible on hover in place of old reminder icon) */}
+        {typeof tabId === 'number' && !isNewTab && (
           <button
             type="button"
-            data-tooltip={
-              reminder
-                ? reminder.status === 'fired' || reminder.triggerAt <= Date.now()
-                  ? `Overdue Reminder: ${reminder.note || 'Check tab'}`
-                  : `Reminder at ${new Date(reminder.triggerAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} — ${reminder.note || 'Check tab'}`
-                : 'Set reminder'
-            }
+            data-tooltip="Reload tab"
+            data-tooltip-pos="bottom-right"
             onClick={(e) => {
               e.stopPropagation();
-              const rect = e.currentTarget.getBoundingClientRect();
-              onOpenReminderPopover(
-                {
-                  type: 'tab',
-                  tabId,
-                  url: tab.url || '',
-                  title: tab.title || ''
-                },
-                rect
-              );
+              onReload(tabId);
             }}
-            className={`items-center justify-center w-5 h-5 rounded-md transition-colors ${
-              reminder
-                ? reminder.status === 'fired' || reminder.triggerAt <= Date.now()
-                  ? 'flex text-rose-500 bg-rose-500/15 animate-pulse'
-                  : 'flex text-amber-500 dark:text-amber-400 bg-amber-500/10'
-                : 'hidden group-hover:flex text-zinc-400/80 dark:text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
-            }`}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="hidden group-hover:flex items-center justify-center w-5 h-5 rounded-md text-zinc-400/80 dark:text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors"
           >
-            <Bell className="w-3 h-3 stroke-[2]" />
+            <RotateCw className="w-3 h-3 stroke-[2]" />
           </button>
         )}
 
@@ -883,6 +942,7 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
             type="button"
             data-tooltip="Close tab (Cmd+W)"
             onClick={(e) => onClose(tabId, e)}
+            onDoubleClick={(e) => e.stopPropagation()}
             className="hidden group-hover:flex items-center justify-center w-5 h-5 rounded-md text-zinc-400/80 dark:text-zinc-500 hover:text-rose-500 dark:hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
           >
             <X className="w-3 h-3 stroke-[2.2]" />

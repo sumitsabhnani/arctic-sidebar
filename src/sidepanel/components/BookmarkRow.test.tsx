@@ -53,19 +53,29 @@ describe('BookmarkRow component', () => {
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith('https://docs.google.com');
   });
 
-  it('does NOT render reload button on row hover (Reload lives in context menu, URL bar, and double-click favicon)', () => {
-    const { container } = render(
-      <BookmarkRow {...defaultProps} />
+  it('renders Reload tab button on row hover only when tab is running and calls onReloadTab on click', () => {
+    const onReloadTab = vi.fn();
+    const { container, rerender } = render(
+      <BookmarkRow {...defaultProps} onReloadTab={onReloadTab} />
     );
 
     const reloadBtn = container.querySelector('button[data-tooltip="Reload tab"]');
-    expect(reloadBtn).not.toBeInTheDocument();
+    expect(reloadBtn).toBeInTheDocument();
+    expect(reloadBtn?.className).toContain('hidden');
+    expect(reloadBtn?.className).toContain('group-hover:flex');
+
+    fireEvent.click(reloadBtn!);
+    expect(onReloadTab).toHaveBeenCalledWith(501);
+
+    // Unopened bookmark has no running tab -> hides Reload tab hover button
+    rerender(<BookmarkRow {...defaultProps} binding={undefined} onReloadTab={onReloadTab} />);
+    expect(container.querySelector('button[data-tooltip="Reload tab"]')).not.toBeInTheDocument();
   });
 
-  it('renders action buttons in consistent order: PinOff -> Copy link -> Bell -> Close', () => {
+  it('renders hover action buttons in consistent order: PinOff -> Copy link -> Reload tab -> Close, and moves Set Reminder into right-click menu (showing Bell badge only when reminder is active)', () => {
     const onOpenReminderPopover = vi.fn();
     const onUnpinBookmark = vi.fn();
-    const { container } = render(
+    const { container, rerender } = render(
       <BookmarkRow
         {...defaultProps}
         onOpenReminderPopover={onOpenReminderPopover}
@@ -73,18 +83,62 @@ describe('BookmarkRow component', () => {
       />
     );
 
-    // Query all action buttons within the right-side cluster
+    // No hover Set reminder button when no reminder is scheduled
+    expect(container.querySelector('button[data-tooltip="Set reminder"]')).not.toBeInTheDocument();
+
+    // Query all hover action buttons within the right-side cluster
     const actionButtons = Array.from(
       container.querySelectorAll(
-        'button[data-tooltip="Unpin tab"], button[data-tooltip="Copy link"], button[data-tooltip="Set reminder"], button[data-tooltip="Close running tab"]'
+        'button[data-tooltip="Unpin tab"], button[data-tooltip="Copy link"], button[data-tooltip="Reload tab"], button[data-tooltip="Close running tab"]'
       )
     );
 
     expect(actionButtons.length).toBe(4);
     expect(actionButtons[0]).toHaveAttribute('data-tooltip', 'Unpin tab');
     expect(actionButtons[1]).toHaveAttribute('data-tooltip', 'Copy link');
-    expect(actionButtons[2]).toHaveAttribute('data-tooltip', 'Set reminder');
+    expect(actionButtons[2]).toHaveAttribute('data-tooltip', 'Reload tab');
     expect(actionButtons[3]).toHaveAttribute('data-tooltip', 'Close running tab');
+
+    // Right-click menu exposes Set Reminder and omits redundant Open in New Tab / Reload Tab
+    const row = screen.getByText('Google Docs').closest('[role="button"]')!;
+    fireEvent.contextMenu(row);
+    const menuItems = defaultProps.onOpenContextMenu.mock.calls[0][1];
+    expect(menuItems.some((i: { label: string }) => i.label === 'Open in New Tab')).toBe(false);
+    expect(menuItems.some((i: { label: string }) => i.label === 'Reload Tab')).toBe(false);
+    const setReminderItem = menuItems.find((i: { label: string }) => i.label === 'Set Reminder');
+    expect(setReminderItem).toBeDefined();
+    setReminderItem.action();
+    expect(onOpenReminderPopover).toHaveBeenCalledWith(
+      {
+        type: 'bookmark',
+        bookmarkId: 'b-101',
+        url: 'https://docs.google.com',
+        title: 'Google Docs'
+      },
+      expect.any(Object)
+    );
+
+    // When an active reminder exists, renders clickable Bell badge on the row and shows Edit Reminder in right-click
+    rerender(
+      <BookmarkRow
+        {...defaultProps}
+        onOpenReminderPopover={onOpenReminderPopover}
+        onUnpinBookmark={onUnpinBookmark}
+        reminder={{
+          id: 'rem-1',
+          targetType: 'bookmark',
+          bookmarkId: 'b-101',
+          url: 'https://docs.google.com',
+          title: 'Google Docs',
+          note: 'Review doc',
+          triggerAt: Date.now() + 60000,
+          status: 'scheduled',
+          createdAt: Date.now()
+        }}
+      />
+    );
+    const activeBadge = container.querySelector('button[data-tooltip*="Review doc"]');
+    expect(activeBadge).toBeInTheDocument();
   });
 
   it('includes Duplicate Tab option in context menu on right click', () => {
@@ -399,7 +453,7 @@ describe('BookmarkRow component', () => {
     endDragSession();
   });
 
-  it('calls onOpenInNewTab instead of binding in-place when clicking Duplicate Tab or Open in New Tab on an unopened bookmark', () => {
+  it('calls onOpenInNewTab instead of binding in-place when clicking Duplicate Tab on an unopened bookmark and omits redundant Open in New Tab', () => {
     const onOpenContextMenu = vi.fn();
     const onDuplicateTab = vi.fn();
     const onOpenInNewTab = vi.fn();
@@ -418,19 +472,15 @@ describe('BookmarkRow component', () => {
     fireEvent.contextMenu(row);
 
     const menuItems = onOpenContextMenu.mock.calls[0][1];
+    expect(menuItems.some((item: { label: string }) => item.label === 'Open in New Tab')).toBe(false);
     const duplicateItem = menuItems.find((item: { label: string }) => item.label === 'Duplicate Tab');
-    const openNewTabItem = menuItems.find((item: { label: string }) => item.label === 'Open in New Tab');
 
     duplicateItem.action();
     expect(onDuplicateTab).not.toHaveBeenCalled();
     expect(onOpenInNewTab).toHaveBeenCalledWith('https://docs.google.com');
-
-    onOpenInNewTab.mockClear();
-    openNewTabItem.action();
-    expect(onOpenInNewTab).toHaveBeenCalledWith('https://docs.google.com');
   });
 
-  it('exposes Edit URL in right-click menu for normal bookmarks and omits it for scratchpad bookmarks', () => {
+  it('exposes Edit URL under Edit submenu in right-click menu for normal bookmarks and omits it for scratchpad bookmarks', () => {
     const onOpenContextMenu = vi.fn();
     const onEditUrl = vi.fn();
 
@@ -445,7 +495,9 @@ describe('BookmarkRow component', () => {
     const row = screen.getByText('Google Docs').closest('[role="button"]')!;
     fireEvent.contextMenu(row);
     const items = onOpenContextMenu.mock.calls[0][1];
-    const editUrlItem = items.find((item: { label: string }) => item.label === 'Edit URL');
+    const editGroup = items.find((item: { label: string }) => item.label === 'Edit');
+    expect(editGroup).toBeDefined();
+    const editUrlItem = editGroup.submenu.find((item: { label: string }) => item.label === 'Edit URL');
     expect(editUrlItem).toBeDefined();
     editUrlItem.action();
     expect(onEditUrl).toHaveBeenCalledWith(defaultProps.bookmark);
@@ -466,6 +518,9 @@ describe('BookmarkRow component', () => {
     );
     fireEvent.contextMenu(screen.getByText('Scratchpad Backup').closest('[role="button"]')!);
     const scratchItems = onOpenContextMenu.mock.calls[0][1];
-    expect(scratchItems.some((item: { label: string }) => item.label === 'Edit URL')).toBe(false);
+    const scratchEditGroup = scratchItems.find((item: { label: string }) => item.label === 'Edit');
+    expect(
+      Boolean(scratchEditGroup?.submenu?.some((item: { label: string }) => item.label === 'Edit URL'))
+    ).toBe(false);
   });
 });

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
-import { ContextMenu, type ContextMenuItem } from './ContextMenu';
+import { ContextMenu, buildMenuSections, type ContextMenuItem } from './ContextMenu';
 
 describe('ContextMenu component', () => {
   it('renders menu items and triggers actions on click', () => {
@@ -355,6 +355,155 @@ describe('ContextMenu component', () => {
       chrome.windows.getCurrent = origGetCurrent;
       (chrome.tabs as unknown as { onHighlighted: unknown }).onHighlighted = origOnHighlighted;
       addActSpy.mockRestore();
+    }
+  });
+
+  it('buildMenuSections skips empty sections, prevents leading dividers, and renders semantic hr separators', () => {
+    const sections = buildMenuSections([
+      [],
+      [{ label: 'Copy Link', action: vi.fn(), dividerBefore: true }],
+      [],
+      [
+        { label: 'Edit', submenu: [{ label: 'Rename Tab', action: vi.fn() }] },
+        { label: 'Pin / Move', submenu: [{ label: 'Unpin Tab', action: vi.fn() }] }
+      ],
+      [{ label: 'Delete Tab', action: vi.fn(), danger: true }]
+    ]);
+
+    expect(sections.map((s) => ({ label: s.label, dividerBefore: Boolean(s.dividerBefore) }))).toEqual([
+      { label: 'Copy Link', dividerBefore: false },
+      { label: 'Edit', dividerBefore: true },
+      { label: 'Pin / Move', dividerBefore: false },
+      { label: 'Delete Tab', dividerBefore: true }
+    ]);
+
+    render(<ContextMenu x={40} y={40} items={sections} onClose={vi.fn()} />);
+    const separators = document.body.querySelectorAll('.arctic-context-menu hr[aria-hidden="true"]');
+    expect(separators.length).toBe(2);
+  });
+
+  it('sets directional data-placement-y near viewport bottom and smoothly animates submenu slot expand & collapse without scrolling or jumping', () => {
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerHeight', { value: 500, configurable: true });
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList?.contains('arctic-context-menu')) {
+        const hasExpandedSubmenu = Boolean(this.querySelector('[data-submenu-for]'));
+        const hasCollapsingGhost = Boolean(this.querySelector('[data-submenu-collapsing-for]'));
+        const h = 96 + (hasExpandedSubmenu ? 60 : 0) + (hasCollapsingGhost ? 60 : 0);
+        return {
+          width: 192,
+          height: h,
+          top: 380,
+          left: 40,
+          right: 232,
+          bottom: 380 + h,
+          x: 40,
+          y: 380,
+          toJSON: () => ({})
+        } as DOMRect;
+      }
+      if (
+        this.hasAttribute?.('data-submenu-for') ||
+        this.hasAttribute?.('data-submenu-collapsing-for')
+      ) {
+        return {
+          width: 176,
+          height: 60,
+          top: 412,
+          left: 48,
+          right: 224,
+          bottom: 472,
+          x: 48,
+          y: 412,
+          toJSON: () => ({})
+        } as DOMRect;
+      }
+      return {
+        width: 0,
+        height: 0,
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({})
+      } as DOMRect;
+    });
+
+    const origAnimate = HTMLElement.prototype.animate;
+    const animateCalls: Array<{
+      target: HTMLElement;
+      keyframes: Keyframe[];
+      options: KeyframeAnimationOptions;
+      anim: { onfinish: (() => void) | null; oncancel: (() => void) | null; cancel: () => void };
+    }> = [];
+    HTMLElement.prototype.animate = vi.fn(function (this: HTMLElement, keyframes, options) {
+      const anim = {
+        onfinish: null as (() => void) | null,
+        oncancel: null as (() => void) | null,
+        cancel: vi.fn()
+      };
+      animateCalls.push({
+        target: this,
+        keyframes: keyframes as Keyframe[],
+        options: options as KeyframeAnimationOptions,
+        anim
+      });
+      return anim as unknown as Animation;
+    });
+
+    try {
+      const items: ContextMenuItem[] = [
+        { label: 'Copy Link', action: vi.fn() },
+        {
+          label: 'Edit',
+          submenu: [
+            { label: 'Rename Tab', action: vi.fn() },
+            { label: 'Edit URL...', action: vi.fn() }
+          ]
+        },
+        { label: 'Delete Tab', action: vi.fn(), danger: true }
+      ];
+
+      render(<ContextMenu x={40} y={460} items={items} onClose={vi.fn()} />);
+      const menuEl = document.body.querySelector('.arctic-context-menu') as HTMLDivElement;
+      expect(menuEl).not.toBeNull();
+      expect(menuEl.dataset.placementY).toBe('above');
+      expect(menuEl.className).not.toContain('bg-white');
+
+      // 1. Expand submenu -> animates the inline [data-submenu-for] slot from 0px to 60px and glides menu upward smoothly without scrolling top items
+      fireEvent.click(screen.getByText('Edit'));
+      const subExpandCall = animateCalls.find((c) => c.target.hasAttribute('data-submenu-for'));
+      expect(subExpandCall).toBeDefined();
+      expect(subExpandCall!.keyframes[0]).toMatchObject({ height: '0px', opacity: 0 });
+      expect(subExpandCall!.keyframes[1]).toMatchObject({ height: '60px', opacity: 1 });
+      expect(menuEl.scrollTop).toBe(0);
+
+      const topWhileExpanded = menuEl.style.top;
+
+      // 2. Collapse submenu -> keeps menu top anchored under cursor and collapses non-interactive inline ghost from 60px to 0px
+      animateCalls.length = 0;
+      fireEvent.click(screen.getByText('Edit'));
+      expect(menuEl.style.top).toBe(topWhileExpanded);
+
+      const ghostEl = menuEl.querySelector('[data-submenu-collapsing-for="1"]') as HTMLDivElement;
+      expect(ghostEl).not.toBeNull();
+      expect(ghostEl.getAttribute('aria-hidden')).toBe('true');
+      ghostEl.querySelectorAll('button').forEach((b) => expect(b.disabled).toBe(true));
+
+      const subCollapseCall = animateCalls.find((c) => c.target === ghostEl);
+      expect(subCollapseCall).toBeDefined();
+      expect(subCollapseCall!.keyframes[0]).toMatchObject({ height: '60px', opacity: 1 });
+      expect(subCollapseCall!.keyframes[1]).toMatchObject({ height: '0px', opacity: 0 });
+
+      subCollapseCall!.anim.onfinish?.();
+      expect(menuEl.querySelector('[data-submenu-collapsing-for="1"]')).toBeNull();
+    } finally {
+      HTMLElement.prototype.animate = origAnimate;
+      rectSpy.mockRestore();
+      Object.defineProperty(window, 'innerHeight', { value: origInnerHeight, configurable: true });
     }
   });
 });

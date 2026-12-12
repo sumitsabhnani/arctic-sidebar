@@ -881,18 +881,17 @@ describe('Sidepanel App Integration', () => {
 
     const gmailTile = (await screen.findByText('Gmail')).closest('button')!;
 
-    // Right-click Gmail Quick Access tile -> Move to Space -> Work
+    // Right-click Gmail Quick Access tile -> Pin / Move -> Move to Work
     await act(async () => {
       fireEvent.contextMenu(gmailTile);
     });
 
-    const moveToSpaceBtn = await screen.findByText('Move to Space');
+    const pinMoveBtn = await screen.findByText('Pin / Move');
     await act(async () => {
-      fireEvent.click(moveToSpaceBtn);
+      fireEvent.click(pinMoveBtn);
     });
 
-    const workButtons = await screen.findAllByRole('button', { name: 'Work' });
-    const workSubmenuBtn = workButtons.find((btn) => !btn.getAttribute('title'))!;
+    const workSubmenuBtn = await screen.findByRole('button', { name: 'Move to Work' });
     expect(workSubmenuBtn).toBeDefined();
     await act(async () => {
       fireEvent.click(workSubmenuBtn);
@@ -1416,9 +1415,12 @@ describe('Sidepanel App Integration', () => {
     createTabSpy.mockClear();
     updateBmSpy.mockClear();
 
-    // 1. On chrome://extensions active tab, right-click -> Edit URL falls back to Sidebar URL Editor Modal
+    // 1. On chrome://extensions active tab, right-click -> Edit -> Edit URL falls back to Sidebar URL Editor Modal
     await act(async () => {
       fireEvent.contextMenu(bmRow);
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByText('Edit'));
     });
     const editUrlMenuBtn = await screen.findByText('Edit URL');
     await act(async () => {
@@ -1443,10 +1445,13 @@ describe('Sidepanel App Integration', () => {
     });
     expect(createTabSpy).not.toHaveBeenCalled();
 
-    // 2. Reopen Edit URL and click "Save & Open" -> updates bookmark URL AND opens & binds a tab
+    // 2. Reopen Edit -> Edit URL and click "Save & Open" -> updates bookmark URL AND opens & binds a tab
     const updatedBmRow = (await screen.findByText('API Docs')).closest('[role="button"]')!;
     await act(async () => {
       fireEvent.contextMenu(updatedBmRow);
+    });
+    await act(async () => {
+      fireEvent.click(await screen.findByText('Edit'));
     });
     await act(async () => {
       fireEvent.click(await screen.findByText('Edit URL'));
@@ -1895,5 +1900,82 @@ describe('Sidepanel App Integration', () => {
     } finally {
       HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
     }
+  });
+
+  it('opens a new temporary document tab from the Temporary Tabs + dropdown and opens ReminderPopover from right-click menu', async () => {
+    const { fireEvent } = await import('@testing-library/react');
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [{ id: '11', title: 'Quick Access', children: [] }]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setTabs([
+      {
+        id: 1,
+        index: 0,
+        windowId: 10,
+        active: true,
+        url: 'https://news.ycombinator.com',
+        title: 'Hacker News',
+        status: 'complete'
+      } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setLocalStorage({
+      hasDismissedLeftSideTip: true,
+      collapsedSections: { quickAccess: false, workspace: false, todayTabs: true }
+    });
+    mockChrome.__setSyncStorage({});
+    mockChrome.__setSessionStorage({});
+
+    const createBookmarkSpy = vi.spyOn(chrome.bookmarks, 'create');
+    createBookmarkSpy.mockClear();
+
+    render(<App />);
+
+    // Temporary Tabs starts collapsed -> click Create options chevron on + split-button and select Google Sheet
+    const createOptionsBtn = await screen.findByTitle('Create options');
+    await act(async () => {
+      fireEvent.click(createOptionsBtn);
+    });
+    const sheetBtn = await screen.findByText('Google Sheet');
+    await act(async () => {
+      fireEvent.click(sheetBtn);
+    });
+
+    // Auto-expands Temporary Tabs, opens https://sheets.new as a temporary tab, and does NOT create a permanent bookmark
+    expect(createBookmarkSpy).not.toHaveBeenCalled();
+    const hnRow = (await screen.findByText('Hacker News')).closest('[role="button"]')!;
+    expect(mockChrome.__getTabs().some((t) => t.url === 'https://sheets.new')).toBe(true);
+
+    // Right-click temporary tab -> click Set Reminder -> opens ReminderPopover
+    await act(async () => {
+      fireEvent.contextMenu(hnRow);
+    });
+    const setReminderItem = await screen.findByText('Set Reminder');
+    await act(async () => {
+      fireEvent.click(setReminderItem);
+    });
+
+    expect(await screen.findByText('Set Tab Reminder')).toBeInTheDocument();
   });
 });

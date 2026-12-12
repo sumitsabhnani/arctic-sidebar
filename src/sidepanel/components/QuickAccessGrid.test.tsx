@@ -446,7 +446,7 @@ describe('QuickAccessGrid component', () => {
     endDragSession();
   });
 
-  it('includes Move to Space submenu in context menu when other spaces exist and hides it when only active space exists', () => {
+  it('groups Move to Active Space and Move to other spaces under Pin / Move submenu and omits other spaces when only active space exists', () => {
     const onOpenContextMenu = vi.fn();
     const onMoveToSpace = vi.fn();
     const spaces = [
@@ -469,19 +469,20 @@ describe('QuickAccessGrid component', () => {
     fireEvent.contextMenu(githubTile);
 
     const menuItems = onOpenContextMenu.mock.calls[0][1];
-    const moveToSpaceItem = menuItems.find(
-      (item: { label: string }) => item.label === 'Move to Space'
+    const pinMoveItem = menuItems.find(
+      (item: { label: string }) => item.label === 'Pin / Move'
     );
-    expect(moveToSpaceItem).toBeDefined();
-    expect(moveToSpaceItem.submenu.map((s: { label: string }) => s.label)).toEqual([
-      'Work',
-      'Study'
+    expect(pinMoveItem).toBeDefined();
+    expect(pinMoveItem.submenu.map((s: { label: string }) => s.label)).toEqual([
+      'Move to Active Space',
+      'Move to Work',
+      'Move to Study'
     ]);
 
-    moveToSpaceItem.submenu[0].action();
+    pinMoveItem.submenu[1].action();
     expect(onMoveToSpace).toHaveBeenCalledWith('qa-1', 'folder-work');
 
-    // Only active space exists -> Move to Space option should not be shown
+    // Only active space exists -> Pin / Move submenu contains only Move to Active Space
     onOpenContextMenu.mockClear();
     rerender(
       <QuickAccessGrid
@@ -495,12 +496,15 @@ describe('QuickAccessGrid component', () => {
 
     fireEvent.contextMenu(screen.getByTitle(/GitHub/i));
     const singleSpaceMenu = onOpenContextMenu.mock.calls[0][1];
-    expect(
-      singleSpaceMenu.some((item: { label: string }) => item.label === 'Move to Space')
-    ).toBe(false);
+    const singlePinMove = singleSpaceMenu.find(
+      (item: { label: string }) => item.label === 'Pin / Move'
+    );
+    expect(singlePinMove.submenu.map((s: { label: string }) => s.label)).toEqual([
+      'Move to Active Space'
+    ]);
   });
 
-  it('calls onOpenInNewTab when clicking Duplicate Tab or Open in New Tab on an unopened Quick Access tile', () => {
+  it('calls onOpenInNewTab when clicking Duplicate Tab on an unopened Quick Access tile and omits redundant Open in New Tab', () => {
     const onOpenContextMenu = vi.fn();
     const onDuplicateTab = vi.fn();
     const onOpenInNewTab = vi.fn();
@@ -521,19 +525,17 @@ describe('QuickAccessGrid component', () => {
     fireEvent.contextMenu(githubTile);
 
     const menuItems = onOpenContextMenu.mock.calls[0][1];
+    expect(menuItems.some((item: { label: string }) => item.label === 'Open in New Tab')).toBe(
+      false
+    );
     const duplicateItem = menuItems.find((item: { label: string }) => item.label === 'Duplicate Tab');
-    const openNewTabItem = menuItems.find((item: { label: string }) => item.label === 'Open in New Tab');
 
     duplicateItem.action();
     expect(onDuplicateTab).not.toHaveBeenCalled();
     expect(onOpenInNewTab).toHaveBeenCalledWith('https://github.com');
-
-    onOpenInNewTab.mockClear();
-    openNewTabItem.action();
-    expect(onOpenInNewTab).toHaveBeenCalledWith('https://github.com');
   });
 
-  it('includes Edit URL in Quick Access tile right-click menu and calls onEditUrl', () => {
+  it('includes Edit URL under Edit submenu in Quick Access tile right-click menu and calls onEditUrl', () => {
     const onOpenContextMenu = vi.fn();
     const onEditUrl = vi.fn();
 
@@ -547,7 +549,9 @@ describe('QuickAccessGrid component', () => {
 
     fireEvent.contextMenu(screen.getByTitle(/GitHub/i));
     const menuItems = onOpenContextMenu.mock.calls[0][1];
-    const editUrlItem = menuItems.find((item: { label: string }) => item.label === 'Edit URL');
+    const editGroup = menuItems.find((item: { label: string }) => item.label === 'Edit');
+    expect(editGroup).toBeDefined();
+    const editUrlItem = editGroup.submenu.find((item: { label: string }) => item.label === 'Edit URL');
     expect(editUrlItem).toBeDefined();
     editUrlItem.action();
     expect(onEditUrl).toHaveBeenCalledWith(
