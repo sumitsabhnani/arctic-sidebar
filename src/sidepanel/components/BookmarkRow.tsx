@@ -5,7 +5,6 @@ import {
   RotateCw,
   CopyPlus,
   X,
-  ExternalLink,
   Link2,
   Check,
   Trash2,
@@ -38,7 +37,7 @@ import {
   useIsRecentlyMoved,
   useResetOnDragEnd
 } from '../utils/dnd';
-import type { ContextMenuItem } from './ContextMenu';
+import { buildMenuSections, type ContextMenuItem } from './ContextMenu';
 
 function formatSubdomain(rawUrl?: string): string {
   if (!rawUrl) return '';
@@ -214,108 +213,46 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
     if (!onOpenContextMenu) return;
     e.preventDefault();
 
+    const anchorRect = e.currentTarget.getBoundingClientRect();
     const otherSpaces = spaces.filter((s) => s.id !== activeSpaceId);
     const isMultiSelected = Boolean(selectedBookmarkIds && selectedBookmarkIds.has(bookmark.id) && selectedBookmarkIds.size > 1);
 
     if (isMultiSelected) {
       const selectedIds = Array.from(selectedBookmarkIds!);
-      const multiItems: ContextMenuItem[] = [
-        ...(onMoveMultipleBookmarksToSpace && otherSpaces.length > 0
-          ? [
-              {
-                label: `Move ${selectedIds.length} Tabs to Space`,
-                icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
-                submenu: otherSpaces.map((sp) => ({
-                  label: sp.name,
-                  icon: <Folder className="w-3.5 h-3.5" />,
-                  action: () => onMoveMultipleBookmarksToSpace(selectedIds, sp.folderId)
-                }))
-              }
-            ]
-          : []),
-        ...(onDeleteMultipleBookmarks
-          ? [
-              {
-                label: `Delete ${selectedIds.length} Selected Tabs`,
-                icon: <Trash2 className="w-3.5 h-3.5" />,
-                action: () => onDeleteMultipleBookmarks(selectedIds),
-                danger: true
-              }
-            ]
-          : [])
-      ];
+      const multiItems = buildMenuSections([
+        [
+          ...(onMoveMultipleBookmarksToSpace && otherSpaces.length > 0
+            ? [
+                {
+                  label: `Move ${selectedIds.length} Tabs to Space`,
+                  icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
+                  submenu: otherSpaces.map((sp) => ({
+                    label: sp.name,
+                    icon: <Folder className="w-3.5 h-3.5" />,
+                    action: () => onMoveMultipleBookmarksToSpace(selectedIds, sp.folderId)
+                  }))
+                }
+              ]
+            : [])
+        ],
+        [
+          ...(onDeleteMultipleBookmarks
+            ? [
+                {
+                  label: `Delete ${selectedIds.length} Selected Tabs`,
+                  icon: <Trash2 className="w-3.5 h-3.5" />,
+                  action: () => onDeleteMultipleBookmarks(selectedIds),
+                  danger: true
+                }
+              ]
+            : [])
+        ]
+      ]);
       onOpenContextMenu(e, multiItems);
       return;
     }
 
-    const items: ContextMenuItem[] = [
-      {
-        label: 'Open in New Tab',
-        icon: <ExternalLink className="w-3.5 h-3.5" />,
-        action: () => {
-          if (bookmark.url) {
-            if (onOpenInNewTab) {
-              onOpenInNewTab(bookmark.url);
-            } else {
-              Promise.resolve(chrome.tabs.create({ url: bookmark.url, active: true })).catch(
-                () => {}
-              );
-            }
-          }
-        }
-      },
-      {
-        label: 'Duplicate Tab',
-        icon: <CopyPlus className="w-3.5 h-3.5" />,
-        action: () => {
-          if (binding && typeof binding.tabId === 'number') {
-            if (onDuplicateTab) {
-              onDuplicateTab(binding.tabId);
-            } else {
-              Promise.resolve(chrome.tabs.duplicate(binding.tabId)).catch(() => {});
-            }
-          } else if (bookmark.url) {
-            if (onOpenInNewTab) {
-              onOpenInNewTab(bookmark.url);
-            } else {
-              Promise.resolve(chrome.tabs.create({ url: bookmark.url, active: true })).catch(
-                () => {}
-              );
-            }
-          }
-        }
-      },
-      ...(isRunning && binding && onReloadTab
-        ? [
-            {
-              label: 'Reload Tab',
-              icon: <RotateCw className="w-3.5 h-3.5" />,
-              action: () => onReloadTab(binding.tabId)
-            }
-          ]
-        : []),
-      ...(isRunning && binding && onToggleMuteTab
-        ? [
-            {
-              label: isMuted ? 'Unmute Tab' : 'Mute Tab',
-              icon: isMuted ? (
-                <Volume2 className="w-3.5 h-3.5" />
-              ) : (
-                <VolumeX className="w-3.5 h-3.5" />
-              ),
-              action: () => onToggleMuteTab(binding.tabId)
-            }
-          ]
-        : []),
-      ...(onReplaceUrl && bookmark.url
-        ? [
-            {
-              label: 'Replace with Current URL',
-              icon: <RefreshCw className="w-3.5 h-3.5" />,
-              action: () => onReplaceUrl(bookmark.id)
-            }
-          ]
-        : []),
+    const editSubmenu: ContextMenuItem[] = [
       ...(onRenameBookmark
         ? [
             {
@@ -341,89 +278,178 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
             }
           ]
         : []),
-      ...(onMoveToQuickAccess
+      ...(onReplaceUrl && bookmark.url
         ? [
             {
-              label: 'Pin to Quick Access',
-              icon: <Sparkles className="w-3.5 h-3.5" />,
-              action: () => onMoveToQuickAccess(bookmark)
-            }
-          ]
-        : []),
-      ...(onUnpinBookmark
-        ? [
-            {
-              label: 'Unpin Tab',
-              icon: <PinOff className="w-3.5 h-3.5" />,
-              action: () => onUnpinBookmark(bookmark)
-            }
-          ]
-        : []),
-      ...(onMoveToSpace && otherSpaces.length > 0
-        ? [
-            {
-              label: 'Move to Space',
-              icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
-              submenu: otherSpaces.map((sp) => ({
-                label: sp.name,
-                icon: <Folder className="w-3.5 h-3.5" />,
-                action: () => onMoveToSpace(bookmark.id, sp.folderId)
-              }))
-            }
-          ]
-        : []),
-      ...(!isActive && isRunning && binding && !isDiscarded && onDiscardTab
-        ? [
-            {
-              label: 'Hibernate Tab (Save RAM)',
-              icon: <Moon className="w-3.5 h-3.5" />,
-              action: () => onDiscardTab(binding.tabId)
-            }
-          ]
-        : []),
-      {
-        label: 'Copy Link',
-        icon: <Link2 className="w-3.5 h-3.5" />,
-        action: () => {
-          if (bookmark.url) {
-            Promise.resolve(navigator.clipboard?.writeText(bookmark.url)).catch(() => {});
-          }
-        },
-        dividerBefore: true
-      },
-      ...(isHighlight && quoteText
-        ? [
-            {
-              label: 'Copy Highlight Quote',
-              icon: <Quote className="w-3.5 h-3.5" />,
-              action: () => {
-                Promise.resolve(navigator.clipboard?.writeText(quoteText)).catch(() => {});
-              }
-            }
-          ]
-        : []),
-      ...(isRunning && binding
-        ? [
-            {
-              label: 'Close Running Tab',
-              icon: <X className="w-3.5 h-3.5" />,
-              action: () => onCloseTab(binding.tabId, e),
-              danger: true
-            }
-          ]
-        : []),
-      ...(onDeleteBookmark
-        ? [
-            {
-              label: 'Delete Tab',
-              icon: <Trash2 className="w-3.5 h-3.5" />,
-              action: () => onDeleteBookmark(bookmark.id),
-              danger: true,
-              dividerBefore: true
+              label: 'Replace with Current URL',
+              icon: <RefreshCw className="w-3.5 h-3.5" />,
+              action: () => onReplaceUrl(bookmark.id)
             }
           ]
         : [])
     ];
+
+    const pinMoveSubmenu = buildMenuSections([
+      [
+        ...(onMoveToQuickAccess
+          ? [
+              {
+                label: 'Pin to Quick Access',
+                icon: <Sparkles className="w-3.5 h-3.5" />,
+                action: () => onMoveToQuickAccess(bookmark)
+              }
+            ]
+          : []),
+        ...(onUnpinBookmark
+          ? [
+              {
+                label: 'Unpin Tab',
+                icon: <PinOff className="w-3.5 h-3.5" />,
+                action: () => onUnpinBookmark(bookmark)
+              }
+            ]
+          : [])
+      ],
+      ...(onMoveToSpace && otherSpaces.length > 0
+        ? [
+            otherSpaces.map((sp) => ({
+              label: `Move to ${sp.name}`,
+              icon: <Folder className="w-3.5 h-3.5" />,
+              action: () => onMoveToSpace(bookmark.id, sp.folderId)
+            }))
+          ]
+        : [])
+    ]);
+
+    const items = buildMenuSections([
+      [
+        {
+          label: 'Copy Link',
+          icon: <Link2 className="w-3.5 h-3.5" />,
+          disabled: !bookmark.url,
+          action: () => {
+            if (bookmark.url) {
+              Promise.resolve(navigator.clipboard?.writeText(bookmark.url)).catch(() => {});
+            }
+          }
+        },
+        ...(isHighlight && quoteText
+          ? [
+              {
+                label: 'Copy Highlight Quote',
+                icon: <Quote className="w-3.5 h-3.5" />,
+                action: () => {
+                  Promise.resolve(navigator.clipboard?.writeText(quoteText)).catch(() => {});
+                }
+              }
+            ]
+          : []),
+        {
+          label: 'Duplicate Tab',
+          icon: <CopyPlus className="w-3.5 h-3.5" />,
+          action: () => {
+            if (binding && typeof binding.tabId === 'number') {
+              if (onDuplicateTab) {
+                onDuplicateTab(binding.tabId);
+              } else {
+                Promise.resolve(chrome.tabs.duplicate(binding.tabId)).catch(() => {});
+              }
+            } else if (bookmark.url) {
+              if (onOpenInNewTab) {
+                onOpenInNewTab(bookmark.url);
+              } else {
+                Promise.resolve(chrome.tabs.create({ url: bookmark.url, active: true })).catch(
+                  () => {}
+                );
+              }
+            }
+          }
+        }
+      ],
+      [
+        ...(editSubmenu.length > 0
+          ? [
+              {
+                label: 'Edit',
+                icon: <Edit2 className="w-3.5 h-3.5" />,
+                submenu: editSubmenu
+              }
+            ]
+          : []),
+        ...(pinMoveSubmenu.length > 0
+          ? [
+              {
+                label: 'Pin / Move',
+                icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
+                submenu: pinMoveSubmenu
+              }
+            ]
+          : [])
+      ],
+      [
+        ...(onOpenReminderPopover && bookmark.url
+          ? [
+              {
+                label: reminder ? 'Edit Reminder' : 'Set Reminder',
+                icon: <Bell className="w-3.5 h-3.5" />,
+                action: () =>
+                  onOpenReminderPopover(
+                    {
+                      type: 'bookmark',
+                      bookmarkId: bookmark.id,
+                      url: bookmark.url || '',
+                      title: bookmark.title || ''
+                    },
+                    anchorRect
+                  )
+              }
+            ]
+          : []),
+        ...(isRunning && binding && onToggleMuteTab
+          ? [
+              {
+                label: isMuted ? 'Unmute Tab' : 'Mute Tab',
+                icon: isMuted ? (
+                  <Volume2 className="w-3.5 h-3.5" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5" />
+                ),
+                action: () => onToggleMuteTab(binding.tabId)
+              }
+            ]
+          : []),
+        ...(!isActive && isRunning && binding && !isDiscarded && onDiscardTab
+          ? [
+              {
+                label: 'Hibernate Tab',
+                icon: <Moon className="w-3.5 h-3.5" />,
+                action: () => onDiscardTab(binding.tabId)
+              }
+            ]
+          : [])
+      ],
+      [
+        ...(isRunning && binding
+          ? [
+              {
+                label: 'Close Running Tab',
+                icon: <X className="w-3.5 h-3.5" />,
+                action: () => onCloseTab(binding.tabId, e)
+              }
+            ]
+          : []),
+        ...(onDeleteBookmark
+          ? [
+              {
+                label: 'Delete Tab',
+                icon: <Trash2 className="w-3.5 h-3.5" />,
+                action: () => onDeleteBookmark(bookmark.id),
+                danger: true
+              }
+            ]
+          : [])
+      ]
+    ]);
 
     onOpenContextMenu(e, items);
   };
@@ -827,7 +853,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
         </div>
       </div>
 
-      {/* Right: Audio Mute Indicator & Cohesive Hover Actions (Unpin, Reload, Reminder, Close) */}
+      {/* Right: Audio Mute Indicator, Active Reminder Badge & Cohesive Hover Actions (Unpin, Copy, Reload, Close) */}
       <div className="flex items-center gap-0.5 flex-shrink-0 ml-1">
         {/* Quick Audio Mute Indicator on Pinned Bookmark Tab */}
         {isRunning && binding && (isAudible || isMuted) && (
@@ -838,6 +864,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
               e.stopPropagation();
               onToggleMuteTab?.(binding.tabId);
             }}
+            onDoubleClick={(e) => e.stopPropagation()}
             className={`flex items-center justify-center w-5 h-5 rounded-md transition-colors ${
               isMuted
                 ? 'text-rose-500 dark:text-rose-400 bg-rose-500/15 hover:bg-rose-500/25'
@@ -852,6 +879,39 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
           </button>
         )}
 
+        {/* Active / Overdue Tab Reminder Badge (only shown when a reminder is scheduled/fired) */}
+        {reminder && onOpenReminderPopover && bookmark.url && (
+          <button
+            type="button"
+            data-tooltip={
+              reminder.status === 'fired' || reminder.triggerAt <= Date.now()
+                ? `Overdue Reminder: ${reminder.note || 'Check tab'}`
+                : `Reminder at ${new Date(reminder.triggerAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} — ${reminder.note || 'Check tab'}`
+            }
+            onClick={(e) => {
+              e.stopPropagation();
+              const rect = e.currentTarget.getBoundingClientRect();
+              onOpenReminderPopover(
+                {
+                  type: 'bookmark',
+                  bookmarkId: bookmark.id,
+                  url: bookmark.url || '',
+                  title: bookmark.title || ''
+                },
+                rect
+              );
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className={`flex items-center justify-center w-5 h-5 rounded-md transition-colors ${
+              reminder.status === 'fired' || reminder.triggerAt <= Date.now()
+                ? 'text-rose-500 bg-rose-500/15 hover:bg-rose-500/25 animate-pulse'
+                : 'text-amber-500 dark:text-amber-400 bg-amber-500/10 hover:bg-amber-500/20'
+            }`}
+          >
+            <Bell className="w-3 h-3 stroke-[2]" />
+          </button>
+        )}
+
         {/* Unpin Tab Button (on hover) */}
         {onUnpinBookmark && (
           <button
@@ -862,6 +922,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
               e.stopPropagation();
               onUnpinBookmark(bookmark);
             }}
+            onDoubleClick={(e) => e.stopPropagation()}
             className="hidden group-hover:flex items-center justify-center w-5 h-5 rounded-md text-zinc-400/80 dark:text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors"
           >
             <PinOff className="w-3 h-3 stroke-[2]" />
@@ -888,6 +949,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
                 }, 1500);
               }
             }}
+            onDoubleClick={(e) => e.stopPropagation()}
             className={`hidden group-hover:flex items-center justify-center w-5 h-5 rounded-md transition-colors ${
               isCopied
                 ? 'text-emerald-500 bg-emerald-500/15'
@@ -902,39 +964,20 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
           </button>
         )}
 
-        {/* Tab Reminder Bell Icon */}
-        {onOpenReminderPopover && bookmark.url && (
+        {/* Reload / Refresh Running Tab Button (visible on hover) */}
+        {isRunning && binding && onReloadTab && (
           <button
             type="button"
-            data-tooltip={
-              reminder
-                ? reminder.status === 'fired' || reminder.triggerAt <= Date.now()
-                  ? `Overdue Reminder: ${reminder.note || 'Check tab'}`
-                  : `Reminder at ${new Date(reminder.triggerAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} — ${reminder.note || 'Check tab'}`
-                : 'Set reminder'
-            }
+            data-tooltip="Reload tab"
+            data-tooltip-pos="bottom-right"
             onClick={(e) => {
               e.stopPropagation();
-              const rect = e.currentTarget.getBoundingClientRect();
-              onOpenReminderPopover(
-                {
-                  type: 'bookmark',
-                  bookmarkId: bookmark.id,
-                  url: bookmark.url || '',
-                  title: bookmark.title || ''
-                },
-                rect
-              );
+              onReloadTab(binding.tabId);
             }}
-            className={`items-center justify-center w-5 h-5 rounded-md transition-colors ${
-              reminder
-                ? reminder.status === 'fired' || reminder.triggerAt <= Date.now()
-                  ? 'flex text-rose-500 bg-rose-500/15 animate-pulse'
-                  : 'flex text-amber-500 dark:text-amber-400 bg-amber-500/10'
-                : 'hidden group-hover:flex text-zinc-400/80 dark:text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]'
-            }`}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className="hidden group-hover:flex items-center justify-center w-5 h-5 rounded-md text-zinc-400/80 dark:text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-black/[0.06] dark:hover:bg-white/[0.08] transition-colors"
           >
-            <Bell className="w-3 h-3 stroke-[2]" />
+            <RotateCw className="w-3 h-3 stroke-[2]" />
           </button>
         )}
 
@@ -953,6 +996,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
               type="button"
               data-tooltip="Close running tab"
               onClick={(e) => binding && onCloseTab(binding.tabId, e)}
+              onDoubleClick={(e) => e.stopPropagation()}
               className="hidden group-hover:flex items-center justify-center w-5 h-5 rounded-md text-zinc-400/80 dark:text-zinc-500 hover:text-rose-500 dark:hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
             >
               <X className="w-3 h-3 stroke-[2.2]" />

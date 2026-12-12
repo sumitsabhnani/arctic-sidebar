@@ -123,18 +123,23 @@ export const ReminderPopover: React.FC<ReminderPopoverProps> = ({
     zIndex: 70
   };
 
+  let placementY: 'above' | 'below' = 'below';
   if (anchorRect) {
     const right = Math.max(8, window.innerWidth - anchorRect.right);
     const showAbove = anchorRect.bottom + 320 > window.innerHeight;
     if (showAbove) {
+      placementY = 'above';
       popoverStyle.bottom = `${Math.max(8, window.innerHeight - anchorRect.top + 6)}px`;
+      popoverStyle.transformOrigin = 'bottom right';
     } else {
       popoverStyle.top = `${anchorRect.bottom + 6}px`;
+      popoverStyle.transformOrigin = 'top right';
     }
     popoverStyle.right = `${right}px`;
   } else {
     popoverStyle.top = '80px';
     popoverStyle.right = '16px';
+    popoverStyle.transformOrigin = 'top right';
   }
 
   const isFired = activeReminder?.status === 'fired';
@@ -142,12 +147,13 @@ export const ReminderPopover: React.FC<ReminderPopoverProps> = ({
   return (
     <div
       ref={popoverRef}
+      data-placement-y={placementY}
       style={{
         ...popoverStyle,
-        backgroundColor: 'var(--theme-header-bg)',
+        backgroundColor: 'var(--theme-menu-bg, var(--theme-header-bg))',
         borderColor: 'var(--theme-border-subtle)'
       }}
-      className="rounded-2xl border shadow-2xl backdrop-blur-xl p-3.5 flex flex-col space-y-3 animate-in fade-in zoom-in-95 duration-150 select-none text-zinc-900 dark:text-white"
+      className="arctic-reminder-popover rounded-2xl border p-3.5 flex flex-col space-y-3 select-none text-zinc-900 dark:text-white"
     >
       {/* Top Header */}
       <div className="flex items-center justify-between border-b border-black/[0.06] dark:border-white/[0.06] pb-2">

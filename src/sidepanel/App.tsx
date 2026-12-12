@@ -3091,6 +3091,8 @@ export const App: React.FC = () => {
             onReloadTab={reloadTab}
             onDuplicateTab={handleDuplicateTab}
             onOpenInNewTab={handleOpenBookmarkInNewTab}
+            getReminderForBookmark={getReminderForBookmark}
+            onOpenReminderPopover={handleOpenReminderPopover}
           />
         </div>
       )}
@@ -3529,6 +3531,7 @@ export const App: React.FC = () => {
           onCloseAll={handleCloseAllVisibleUnpinnedTabs}
           onCloseAllWindowTabs={closeAllWindowTabs}
           onNewTab={handleCreateNewTabInActiveSpace}
+          onCreateNewTabWithUrl={handleOpenBookmarkInNewTab}
           onPinToQuickAccess={handlePinTabToQuickAccess}
           onPinToWorkspace={handlePinTabToWorkspace}
           onPinToSpace={handlePinTabToSpace}

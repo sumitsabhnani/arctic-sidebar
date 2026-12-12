@@ -82,18 +82,31 @@ describe('OpenTabRow Component', () => {
     expect(props.onFocus).not.toHaveBeenCalled();
   });
 
-  it('triggers onPinToWorkspace, onOpenReminderPopover, and onClose from row action buttons', () => {
+  it('triggers onPinToWorkspace, onReload, and onClose from hover buttons, and moves Set Reminder into right-click menu (showing Bell badge only when reminder is active)', () => {
     const onOpenReminderPopover = vi.fn();
     const props = createBaseProps({ onOpenReminderPopover });
 
-    const { container } = render(<OpenTabRow {...props} />);
+    const { container, rerender } = render(<OpenTabRow {...props} />);
+
+    // Set reminder is no longer shown on hover when no reminder is scheduled
+    expect(container.querySelector('[data-tooltip="Set reminder"]')).not.toBeInTheDocument();
 
     const pinBtn = container.querySelector('[data-tooltip="Pin to Active Space"]');
     fireEvent.click(pinBtn!);
     expect(props.onPinToWorkspace).toHaveBeenCalledWith(props.tab);
 
-    const reminderBtn = container.querySelector('[data-tooltip="Set reminder"]');
-    fireEvent.click(reminderBtn!);
+    const reloadBtn = container.querySelector('[data-tooltip="Reload tab"]');
+    expect(reloadBtn).toBeInTheDocument();
+    fireEvent.click(reloadBtn!);
+    expect(props.onReload).toHaveBeenCalledWith(42);
+
+    // Set Reminder is triggered via right-click context menu
+    const row = screen.getByText('facebook/react: A JavaScript library').closest('[role="button"]')!;
+    fireEvent.contextMenu(row);
+    const menuItems = vi.mocked(props.onOpenContextMenu).mock.calls[0][1];
+    const setReminderItem = menuItems.find((i: { label: string }) => i.label === 'Set Reminder');
+    expect(setReminderItem).toBeDefined();
+    setReminderItem?.action?.();
     expect(onOpenReminderPopover).toHaveBeenCalledWith(
       {
         type: 'tab',
@@ -103,6 +116,25 @@ describe('OpenTabRow Component', () => {
       },
       expect.any(Object)
     );
+
+    // Active reminder renders visible clickable Bell badge on row
+    rerender(
+      <OpenTabRow
+        {...props}
+        reminder={{
+          id: 'rem-tab-42',
+          targetType: 'tab',
+          tabId: 42,
+          url: 'https://www.github.com/facebook/react',
+          title: 'facebook/react: A JavaScript library',
+          note: 'Check PR CI',
+          triggerAt: Date.now() + 60000,
+          status: 'scheduled',
+          createdAt: Date.now()
+        }}
+      />
+    );
+    expect(container.querySelector('[data-tooltip*="Check PR CI"]')).toBeInTheDocument();
 
     const closeBtn = container.querySelector('[data-tooltip="Close tab (Cmd+W)"]');
     fireEvent.click(closeBtn!);
@@ -150,10 +182,14 @@ describe('OpenTabRow Component', () => {
     expect(props.onOpenContextMenu).toHaveBeenCalledTimes(1);
     const singleMenuItems = vi.mocked(props.onOpenContextMenu).mock.calls[0][1];
     expect(
-      singleMenuItems.some(
-        (item: { label: string }) => item.label === 'Hibernate Tab (Save RAM)'
-      )
+      singleMenuItems.some((item: { label: string }) => item.label === 'Hibernate Tab')
     ).toBe(true);
+    expect(
+      singleMenuItems.some((item: { label: string }) => item.label === 'Pin to')
+    ).toBe(true);
+    expect(
+      singleMenuItems.some((item: { label: string }) => item.label === 'Reload Tab')
+    ).toBe(false);
     expect(
       singleMenuItems.some((item: { label: string }) => item.label === 'Close Tab')
     ).toBe(true);
@@ -451,9 +487,11 @@ describe('OpenTabRow Component', () => {
 
     fireEvent.contextMenu(screen.getByText('Staging Dashboard').closest('[role="button"]')!);
     const menuItems = onOpenContextMenu.mock.calls[0][1];
-    const editUrlItem = menuItems.find((item: { label: string }) => item.label === 'Edit URL');
+    const editGroup = menuItems.find((item: { label: string }) => item.label === 'Edit');
+    expect(editGroup).toBeDefined();
+    const editUrlItem = editGroup.submenu.find((item: { label: string }) => item.label === 'Edit URL');
     expect(editUrlItem).toBeDefined();
-    expect(editUrlItem.disabled).toBe(false);
+    expect(editUrlItem.disabled).toBeFalsy();
     editUrlItem.action();
     expect(onEditUrl).toHaveBeenCalledWith(sleepingTab);
   });
