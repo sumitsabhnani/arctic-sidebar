@@ -682,7 +682,14 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
       onDrop={handleDrop}
       title={`${titleText}\n${formatTooltipUrl(tab.url)}${isDiscarded ? '\n(Sleeping to save memory - click to wake)' : ''}`}
       onMouseDown={(e) => {
-        if (e.shiftKey) e.preventDefault();
+        if (e.shiftKey || e.button === 1) e.preventDefault();
+      }}
+      onAuxClick={(e) => {
+        if (e.button !== 1) return;
+        if ((e.target as HTMLElement).closest('button')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof tabId === 'number') onClose(tabId, e);
       }}
       onClick={(e) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey) {
@@ -925,8 +932,22 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
             type="button"
             data-tooltip="Reload tab"
             data-tooltip-pos="bottom-right"
+            onMouseDown={(e) => {
+              if (e.button === 1) e.preventDefault();
+            }}
+            onAuxClick={(e) => {
+              if (e.button === 1) {
+                e.preventDefault();
+                e.stopPropagation();
+                onDuplicate(tabId);
+              }
+            }}
             onClick={(e) => {
               e.stopPropagation();
+              if (e.metaKey || e.ctrlKey) {
+                onDuplicate(tabId);
+                return;
+              }
               onReload(tabId);
             }}
             onDoubleClick={(e) => e.stopPropagation()}

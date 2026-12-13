@@ -1653,11 +1653,12 @@ export function useTabBindings(activeSpaceId: string = 'home') {
    * Create a new tab (e.g. Ctrl+T, '+ New Tab' button, 'Open in New Tab', or 'Duplicate Tab' on an unopened bookmark)
    */
   const createNewTab = useCallback(
-    async (url?: string, spaceId?: string) => {
+    async (url?: string, spaceId?: string, options?: { active?: boolean }) => {
+      const makeActive = options?.active ?? true;
       creatingManualTabCountRef.current += 1;
       let newTab: chrome.tabs.Tab;
       try {
-        newTab = await chrome.tabs.create({ url, active: true });
+        newTab = await chrome.tabs.create({ url, active: makeActive });
       } catch (err) {
         if (url && isFileUrl(url)) {
           await checkAndNotifyFileAccessNeeded(err);
@@ -1678,11 +1679,13 @@ export function useTabBindings(activeSpaceId: string = 'home') {
             void scrollToHighlightInTab(newTab.id, url);
           }
         }
-        setActiveTabId(newTab.id, { explicitUserSwitch: true });
+        if (makeActive) {
+          setActiveTabId(newTab.id, { explicitUserSwitch: true });
+        }
         commitTabSpaces((prev) => ({ ...prev, [newTab.id!]: targetSpace }));
       }
       await refreshWindowTabs();
-      if (document.activeElement instanceof HTMLElement) {
+      if (makeActive && document.activeElement instanceof HTMLElement) {
         document.activeElement.blur();
       }
       return newTab;
@@ -2312,6 +2315,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
       }
 
       await refreshWindowTabs();
+      return duplicatedTab;
     },
     [commitTabSpaces, refreshWindowTabs, setActiveTabId, syncUnpinnedTabIdsSession]
   );
@@ -2737,6 +2741,78 @@ export function useTabBindings(activeSpaceId: string = 'home') {
       }
     }
   }, []);
+
+  /**
+   * Navigate active tab forward in history
+   */
+  const goForwardActiveTab = useCallback(async () => {
+    const targetActiveTabId = activeTabIdRef.current;
+    if (typeof targetActiveTabId === 'number') {
+      try {
+        await chrome.tabs.goForward(targetActiveTabId);
+      } catch (err) {
+        if (!isExpectedTabNavigationError(err)) {
+          console.warn('[Arctic] Could not go forward in active tab:', err);
+        }
+      }
+    }
+  }, []);
+
+  /**
+   * Open the active tab's previous history entry in a new duplicated tab (Cmd/Ctrl+Click or Middle-Click on Back)
+   */
+  const goBackInNewTab = useCallback(async () => {
+    const targetActiveTabId = activeTabIdRef.current;
+    if (typeof targetActiveTabId !== 'number') return;
+    const duplicatedTab = await duplicateTab(targetActiveTabId);
+    if (duplicatedTab && typeof duplicatedTab.id === 'number') {
+      try {
+        await chrome.tabs.goBack(duplicatedTab.id);
+      } catch (err) {
+        if (!isExpectedTabNavigationError(err)) {
+          console.warn('[Arctic] Could not go back in duplicated tab:', err);
+        }
+      }
+      await refreshWindowTabs();
+    }
+  }, [duplicateTab, refreshWindowTabs]);
+
+  /**
+   * Restore most recently closed tab or window session (Cmd/Ctrl+Shift+T)
+   */
+  const reopenClosedTab = useCallback(async () => {
+    if (!chrome?.sessions?.restore) return undefined;
+    const targetSpace = currentActiveSpaceIdRef.current || 'home';
+    creatingManualTabCountRef.current += 1;
+    let restoredSession: chrome.sessions.Session | undefined;
+    try {
+      restoredSession = await chrome.sessions.restore();
+    } catch (err) {
+      if (!isExpectedTabNavigationError(err)) {
+        console.warn('[Arctic] Could not restore closed session:', err);
+      }
+    } finally {
+      creatingManualTabCountRef.current -= 1;
+    }
+
+    const restoredTab = restoredSession?.tab;
+    if (restoredTab && typeof restoredTab.id === 'number') {
+      const restoredId = restoredTab.id;
+      if (!bookmarkIdByTabIdRef.current[restoredId]) {
+        unpinnedTabIdsRef.current.add(restoredId);
+        void syncUnpinnedTabIdsSession();
+      }
+      commitTabSpaces((prev) =>
+        prev[restoredId] ? prev : { ...prev, [restoredId]: targetSpace }
+      );
+      if (restoredTab.active) {
+        setActiveTabId(restoredId, { explicitUserSwitch: true });
+      }
+    }
+
+    await refreshWindowTabs();
+    return restoredSession;
+  }, [commitTabSpaces, refreshWindowTabs, setActiveTabId, syncUnpinnedTabIdsSession]);
 
   // Map of discarded tabs by tabId
   const discardedTabsByTabId = useMemo(
@@ -3469,6 +3545,9 @@ export function useTabBindings(activeSpaceId: string = 'home') {
     navigateActiveTab,
     navigateTabById,
     goBackActiveTab,
+    goForwardActiveTab,
+    goBackInNewTab,
+    reopenClosedTab,
     discardTab,
     discardAllBackgroundTabs,
     discardedTabsByTabId,

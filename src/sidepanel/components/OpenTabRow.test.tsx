@@ -495,4 +495,28 @@ describe('OpenTabRow Component', () => {
     editUrlItem.action();
     expect(onEditUrl).toHaveBeenCalledWith(sleepingTab);
   });
+
+  it('keeps Cmd/Ctrl+Click on row for multi-select, duplicates on Cmd/Ctrl+Click or Middle-Click of hover Reload icon, and closes tab on Middle-Click of row', () => {
+    const onSelectTab = vi.fn();
+    const props = createBaseProps({ onSelectTab });
+    const { container } = render(<OpenTabRow {...props} />);
+
+    const row = screen.getByText('facebook/react: A JavaScript library').closest('[role="button"]')!;
+    fireEvent.click(row, { metaKey: true });
+    expect(onSelectTab).toHaveBeenCalledTimes(1);
+    expect(props.onDuplicate).not.toHaveBeenCalled();
+    expect(props.onFocus).not.toHaveBeenCalled();
+
+    const reloadBtn = container.querySelector('[data-tooltip="Reload tab"]') as HTMLElement;
+    fireEvent.click(reloadBtn, { metaKey: true });
+    expect(props.onDuplicate).toHaveBeenCalledWith(42);
+    expect(props.onReload).not.toHaveBeenCalled();
+
+    fireEvent(reloadBtn, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(props.onDuplicate).toHaveBeenCalledTimes(2);
+    expect(props.onClose).not.toHaveBeenCalled();
+
+    fireEvent(row, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(props.onClose).toHaveBeenCalledWith(42, expect.anything());
+  });
 });

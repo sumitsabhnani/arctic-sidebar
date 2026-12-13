@@ -57,7 +57,7 @@ interface QuickAccessGridProps {
   ) => void;
   onReloadTab?: (tabId: number) => void;
   onDuplicateTab?: (tabId: number) => void;
-  onOpenInNewTab?: (url: string) => void;
+  onOpenInNewTab?: (url: string, options?: { active?: boolean }) => void;
   getReminderForBookmark?: (bookmarkId: string) => TabReminder | undefined;
   onOpenReminderPopover?: (
     target: { type: 'bookmark'; bookmarkId: string; url: string; title: string },
@@ -209,7 +209,7 @@ interface QuickAccessTileProps {
   ) => void;
   onReloadTab?: (tabId: number) => void;
   onDuplicateTab?: (tabId: number) => void;
-  onOpenInNewTab?: (url: string) => void;
+  onOpenInNewTab?: (url: string, options?: { active?: boolean }) => void;
   reminder?: TabReminder;
   onOpenReminderPopover?: (
     target: { type: 'bookmark'; bookmarkId: string; url: string; title: string },
@@ -566,6 +566,26 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
+      onMouseDown={(e) => {
+        if (e.button === 1) e.preventDefault();
+      }}
+      onAuxClick={(e) => {
+        if (e.button !== 1) return;
+        if ((e.target as HTMLElement).closest('[role="button"]')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (binding && onCloseTab) {
+          onCloseTab(binding.tabId, e);
+        } else if (!binding && bookmark.url) {
+          if (onOpenInNewTab) {
+            onOpenInNewTab(bookmark.url, { active: false });
+          } else {
+            Promise.resolve(chrome.tabs.create({ url: bookmark.url, active: false })).catch(
+              () => {}
+            );
+          }
+        }
+      }}
       onClick={(e) => {
         if (e.detail > 1) return;
         onTileClick(bookmark);

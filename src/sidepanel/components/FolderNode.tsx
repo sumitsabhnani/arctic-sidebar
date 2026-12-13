@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { BookmarkRow } from './BookmarkRow';
 import type { TabBinding, SpaceItem, TabReminder, StoredHighlightMeta } from '../../types';
+import { isScratchpadUrl } from '../utils/url';
 import {
   endDragSession,
   getActiveDrag,
@@ -49,7 +50,7 @@ interface FolderNodeProps {
   node: chrome.bookmarks.BookmarkTreeNode;
   depth?: number;
   collapsedFolderIds: Record<string, boolean>;
-  onToggleCollapse: (folderId: string) => void;
+  onToggleCollapse: (folderId: string, options?: { recursive?: boolean }) => void;
   bindingsByBookmarkId: Record<string, TabBinding>;
   tabsByTabId?: Record<number, chrome.tabs.Tab>;
   discardedTabsByTabId?: Record<number, boolean>;
@@ -62,7 +63,7 @@ interface FolderNodeProps {
   onCloseTab: (tabId: number, e: React.MouseEvent) => void;
   onReloadTab?: (tabId: number) => void;
   onDuplicateTab?: (tabId: number) => void;
-  onOpenInNewTab?: (url: string) => void;
+  onOpenInNewTab?: (url: string, options?: { active?: boolean }) => void;
   onDiscardTab?: (tabId: number) => void;
   onToggleMuteTab?: (tabOrId: chrome.tabs.Tab | number) => void;
   onMoveToSpace?: (nodeId: string, targetSpaceFolderId: string) => void;
@@ -535,7 +536,47 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          onClick={() => onToggleCollapse(node.id)}
+          onMouseDown={(e) => {
+            if (e.button === 1) e.preventDefault();
+          }}
+          onAuxClick={(e) => {
+            if (e.button !== 1) return;
+            if ((e.target as HTMLElement).closest('button')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const directBookmarks = children.filter(
+              (child) =>
+                Boolean(child.url) &&
+                !isScratchpadUrl(child.url) &&
+                child.title !== 'Scratchpad Backup'
+            );
+            if (directBookmarks.length === 0) return;
+            if (
+              directBookmarks.length > 15 &&
+              typeof window !== 'undefined' &&
+              typeof window.confirm === 'function' &&
+              !window.confirm(
+                `Open all ${directBookmarks.length} tabs in "${node.title || 'Folder'}"?`
+              )
+            ) {
+              return;
+            }
+            for (const bm of directBookmarks) {
+              if (!bm.url) continue;
+              if (onOpenInNewTab) {
+                onOpenInNewTab(bm.url, { active: false });
+              } else {
+                Promise.resolve(chrome.tabs.create({ url: bm.url, active: false })).catch(() => {});
+              }
+            }
+          }}
+          onClick={(e) => {
+            if (e.altKey) {
+              onToggleCollapse(node.id, { recursive: true });
+            } else {
+              onToggleCollapse(node.id);
+            }
+          }}
           onDoubleClick={(e) => {
             if ((e.target as HTMLElement).closest('button')) return;
             e.stopPropagation();

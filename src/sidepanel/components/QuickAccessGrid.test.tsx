@@ -558,4 +558,28 @@ describe('QuickAccessGrid component', () => {
       expect.objectContaining({ id: 'qa-1', url: 'https://github.com' })
     );
   });
+
+  it('closes bound tab on Middle-Click of running Quick Access tile and opens unopened tile in background on Middle-Click', () => {
+    const onCloseTab = vi.fn();
+    const onOpenInNewTab = vi.fn();
+
+    render(
+      <QuickAccessGrid
+        {...defaultProps}
+        bindingsByBookmarkId={{ 'qa-2': mockBindings['qa-2'] }}
+        onCloseTab={onCloseTab}
+        onOpenInNewTab={onOpenInNewTab}
+      />
+    );
+
+    // qa-2 (YouTube) is bound to tabId 102 -> middle-click closes tab 102
+    const youtubeTile = screen.getByTitle(/YouTube/i);
+    fireEvent(youtubeTile, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(onCloseTab).toHaveBeenCalledWith(102, expect.anything());
+
+    // qa-1 (GitHub) is unbound -> middle-click opens in background tab
+    const githubTile = screen.getByTitle(/GitHub/i);
+    fireEvent(githubTile, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(onOpenInNewTab).toHaveBeenCalledWith('https://github.com', { active: false });
+  });
 });

@@ -660,6 +660,7 @@ export function createMockChrome() {
       getCurrent: vi.fn(async () => cloneTree(tabsState[0])),
       sendMessage: vi.fn(async (_tabId: number, _message: unknown) => Promise.resolve()),
       goBack: vi.fn(async (_tabId?: number) => Promise.resolve()),
+      goForward: vi.fn(async (_tabId?: number) => Promise.resolve()),
       onActivated: {
         addListener: vi.fn((fn) => tabActivatedListeners.add(fn)),
         removeListener: vi.fn((fn) => tabActivatedListeners.delete(fn))
@@ -827,6 +828,31 @@ export function createMockChrome() {
         const list = cloneTree(commandsState);
         if (typeof cb === 'function') cb(list);
         return list;
+      })
+    },
+    sessions: {
+      restore: vi.fn(async (_sessionId?: string) => {
+        const restoredTab: chrome.tabs.Tab = {
+          id: Math.max(0, ...tabsState.map((t) => t.id || 0)) + 1,
+          index: tabsState.length,
+          windowId: windowsState[0]?.id ?? 1,
+          highlighted: true,
+          active: true,
+          pinned: false,
+          incognito: false,
+          selected: true,
+          discarded: false,
+          autoDiscardable: true,
+          frozen: false,
+          groupId: -1,
+          url: 'https://restored.example.com',
+          title: 'Restored Tab'
+        };
+        tabsState.forEach((t) => {
+          t.active = false;
+        });
+        tabsState.push(restoredTab);
+        return { lastModified: Date.now(), tab: cloneTree(restoredTab) } as chrome.sessions.Session;
       })
     },
     search: {

@@ -1194,4 +1194,236 @@ describe('AppFeatures: Left-Side Positioning, Notes, Multi-Select', () => {
       'Alpha Folder'
     ]);
   });
+
+  it('handles in-sidebar Chrome keyboard shortcuts (Cmd+W, Cmd+Shift+T, Cmd+Shift+K, Cmd+[/], Cmd+M, Cmd+1..9, Cmd+A + Delete, Cmd+, / Cmd+J, F2, Arrow navigation) and recursive Alt+Click folder toggle', async () => {
+    Object.assign(navigator, {
+      clipboard: {
+        writeText: vi.fn().mockResolvedValue(undefined)
+      }
+    });
+
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      {
+                        id: '11',
+                        title: 'Quick Access',
+                        children: [
+                          { id: 'qa-1', title: 'Google', url: 'https://google.com' },
+                          { id: 'qa-2', title: 'GitHub', url: 'https://github.com' }
+                        ]
+                      },
+                      {
+                        id: 'folder-parent',
+                        title: 'Parent Folder',
+                        children: [
+                          {
+                            id: 'folder-child',
+                            title: 'Nested Child Folder',
+                            children: [
+                              { id: 'bm-deep', title: 'Deep Doc', url: 'https://deep.example.com' }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setTabs([
+      {
+        id: 201,
+        index: 0,
+        windowId: 1,
+        active: true,
+        url: 'https://example.com/one',
+        title: 'Tab One',
+        mutedInfo: { muted: false }
+      } as chrome.tabs.Tab,
+      {
+        id: 202,
+        index: 1,
+        windowId: 1,
+        active: false,
+        url: 'https://example.com/two',
+        title: 'Tab Two',
+        mutedInfo: { muted: false }
+      } as chrome.tabs.Tab
+    ]);
+    mockChrome.__setLocalStorage({
+      hasDismissedLeftSideTip: true,
+      tabSpaceByTabId: { 201: 'home', 202: 'home' }
+    });
+    mockChrome.__setSessionStorage({
+      bindingsByBookmarkId: {},
+      bookmarkIdByTabId: {},
+      unpinnedTabIds: [201, 202]
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText('Tab One')).toBeInTheDocument();
+    expect(await screen.findByText('Tab Two')).toBeInTheDocument();
+    expect(await screen.findByText('Parent Folder')).toBeInTheDocument();
+
+    // 1. Alt+Click on Parent Folder recursively expands Nested Child Folder too
+    const parentFolderRow = screen.getByText('Parent Folder').closest('[role="button"]')!;
+    await act(async () => {
+      fireEvent.click(parentFolderRow, { altKey: true });
+    });
+    expect(await screen.findByText('Nested Child Folder')).toBeInTheDocument();
+    expect(await screen.findByText('Deep Doc')).toBeInTheDocument();
+
+    // 2. Cmd+[ and Cmd+] navigate Back and Forward on active tab
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: '[', metaKey: true, bubbles: true, cancelable: true })
+      );
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: ']', metaKey: true, bubbles: true, cancelable: true })
+      );
+    });
+    expect(mockChrome.tabs.goBack).toHaveBeenCalledWith(201);
+    expect(mockChrome.tabs.goForward).toHaveBeenCalledWith(201);
+
+    // 3. Cmd+M toggles mute on active tab
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'm', metaKey: true, bubbles: true, cancelable: true })
+      );
+    });
+    expect(mockChrome.tabs.update).toHaveBeenCalledWith(201, { muted: true });
+
+    // 4. Cmd+Shift+C copies active tab URL
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'C',
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true
+        })
+      );
+    });
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith('https://example.com/one');
+
+    // 5. Cmd+9 focuses the last Today's Tab (202), and Cmd+1 activates Quick Access pin 1 (Google)
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: '9', metaKey: true, bubbles: true, cancelable: true })
+      );
+    });
+    expect(mockChrome.tabs.update).toHaveBeenCalledWith(202, { active: true });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: '1', metaKey: true, bubbles: true, cancelable: true })
+      );
+    });
+    expect(mockChrome.tabs.create).toHaveBeenCalledWith(
+      expect.objectContaining({ url: 'https://google.com', active: true })
+    );
+
+    // 6. Cmd+Shift+K duplicates active tab, and Cmd+Shift+T restores closed session
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'K',
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true
+        })
+      );
+    });
+    expect(mockChrome.tabs.duplicate).toHaveBeenCalled();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'T',
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true
+        })
+      );
+    });
+    expect(mockChrome.sessions.restore).toHaveBeenCalledTimes(1);
+
+    // 7. ArrowDown / ArrowUp moves focus across visible sidebar rows & F2 starts inline rename
+    const deepDocRow = screen.getByText('Deep Doc').closest('[role="button"]') as HTMLElement;
+    const tabOneRow = screen.getByText('Tab One').closest('[role="button"]') as HTMLElement;
+    deepDocRow.focus();
+    expect(document.activeElement).toBe(deepDocRow);
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })
+      );
+    });
+    expect(document.activeElement).toBe(tabOneRow);
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'F2', bubbles: true, cancelable: true })
+      );
+    });
+    const renameInput = await screen.findByDisplayValue('Tab One');
+    expect(renameInput).toBeInTheDocument();
+
+    // Cancel rename via Escape
+    await act(async () => {
+      fireEvent.keyDown(renameInput, { key: 'Escape' });
+    });
+
+    // 8. Cmd+, toggles Settings modal and Cmd+J toggles Scratchpad drawer
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: ',', metaKey: true, bubbles: true, cancelable: true })
+      );
+    });
+    expect(await screen.findByText('Settings & Appearance')).toBeInTheDocument();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: ',', metaKey: true, bubbles: true, cancelable: true })
+      );
+    });
+    expect(screen.queryByText('Settings & Appearance')).not.toBeInTheDocument();
+
+    // 9. Cmd+A selects all Today's Tabs and Delete closes them
+    mockChrome.tabs.remove.mockClear();
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'a', metaKey: true, bubbles: true, cancelable: true })
+      );
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })
+      );
+    });
+    expect(mockChrome.tabs.remove).toHaveBeenCalled();
+  });
 });

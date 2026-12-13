@@ -279,4 +279,34 @@ describe('FolderNode Component', () => {
     );
     endDragSession();
   });
+
+  it('passes recursive: true on Alt+Click of folder row and opens direct folder links in background tabs on Middle-Click', () => {
+    const onToggleCollapse = vi.fn();
+    const onOpenInNewTab = vi.fn();
+    const props = createBaseFolderProps({
+      onToggleCollapse,
+      onOpenInNewTab,
+      node: {
+        id: 'folder-1',
+        title: 'Engineering',
+        children: [
+          { id: 'b-1', title: 'React Docs', url: 'https://react.dev' },
+          { id: 'b-2', title: 'Vite Docs', url: 'https://vite.dev' },
+          { id: 'b-scratch', title: 'Scratchpad Backup', url: 'https://arctic.local/scratchpad#x' },
+          { id: 'sub-1', title: 'Subfolder', children: [] }
+        ]
+      }
+    });
+
+    render(<FolderNode {...props} />);
+    const folderRow = screen.getByText('Engineering').closest('[role="button"]') as HTMLElement;
+
+    fireEvent.click(folderRow, { altKey: true });
+    expect(onToggleCollapse).toHaveBeenCalledWith('folder-1', { recursive: true });
+
+    fireEvent(folderRow, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(onOpenInNewTab).toHaveBeenCalledTimes(2);
+    expect(onOpenInNewTab).toHaveBeenNthCalledWith(1, 'https://react.dev', { active: false });
+    expect(onOpenInNewTab).toHaveBeenNthCalledWith(2, 'https://vite.dev', { active: false });
+  });
 });

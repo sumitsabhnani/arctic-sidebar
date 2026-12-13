@@ -523,4 +523,53 @@ describe('BookmarkRow component', () => {
       Boolean(scratchEditGroup?.submenu?.some((item: { label: string }) => item.label === 'Edit URL'))
     ).toBe(false);
   });
+
+  it('duplicates running tab on Cmd/Ctrl+Click of hover Reload icon, closes running tab on Middle-Click, and opens unopened bookmark in background on Middle-Click', () => {
+    const onReloadTab = vi.fn();
+    const onDuplicateTab = vi.fn();
+    const onCloseTab = vi.fn();
+    const onOpenInNewTab = vi.fn();
+    const onSelectBookmark = vi.fn();
+
+    const { container, rerender } = render(
+      <BookmarkRow
+        {...defaultProps}
+        onReloadTab={onReloadTab}
+        onDuplicateTab={onDuplicateTab}
+        onCloseTab={onCloseTab}
+        onOpenInNewTab={onOpenInNewTab}
+        onSelectBookmark={onSelectBookmark}
+      />
+    );
+
+    const row = container.querySelector('[data-bookmark-id="b-101"]') as HTMLElement;
+
+    // Cmd+Click on row stays multi-select
+    fireEvent.click(row, { metaKey: true });
+    expect(onSelectBookmark).toHaveBeenCalledTimes(1);
+    expect(onDuplicateTab).not.toHaveBeenCalled();
+
+    // Cmd+Click on hover Reload icon duplicates running tab
+    const reloadBtn = container.querySelector('button[data-tooltip="Reload tab"]') as HTMLElement;
+    fireEvent.click(reloadBtn, { ctrlKey: true });
+    expect(onDuplicateTab).toHaveBeenCalledWith(501);
+    expect(onReloadTab).not.toHaveBeenCalled();
+
+    // Middle-click on running row closes the bound tab
+    fireEvent(row, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(onCloseTab).toHaveBeenCalledWith(501, expect.anything());
+
+    // Middle-click on unopened bookmark opens in background tab
+    rerender(
+      <BookmarkRow
+        {...defaultProps}
+        binding={undefined}
+        onCloseTab={onCloseTab}
+        onOpenInNewTab={onOpenInNewTab}
+      />
+    );
+    const unopenedRow = container.querySelector('[data-bookmark-id="b-101"]') as HTMLElement;
+    fireEvent(unopenedRow, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(onOpenInNewTab).toHaveBeenCalledWith('https://docs.google.com', { active: false });
+  });
 });

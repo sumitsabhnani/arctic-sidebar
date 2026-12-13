@@ -300,4 +300,44 @@ describe('Header component', () => {
     expect(onOpenUrlEditor).toHaveBeenCalledTimes(1);
     expect(screen.queryByPlaceholderText('Search Google or enter URL...')).not.toBeInTheDocument();
   });
+
+  it('duplicates active tab on Cmd/Ctrl+Click or Middle-Click on Reload, hard-reloads on Shift+Click, and opens Back in new tab on Cmd/Ctrl+Click or Middle-Click', () => {
+    const onReloadActiveTab = vi.fn();
+    const onDuplicateActiveTab = vi.fn();
+    const onGoBackActiveTab = vi.fn();
+    const onGoBackInNewTab = vi.fn();
+
+    const { container } = render(
+      <Header
+        {...defaultProps}
+        onReloadActiveTab={onReloadActiveTab}
+        onDuplicateActiveTab={onDuplicateActiveTab}
+        onGoBackActiveTab={onGoBackActiveTab}
+        onGoBackInNewTab={onGoBackInNewTab}
+        copyFeedbackSignal={{ nonce: 1, copiedHighlight: false }}
+      />
+    );
+
+    const copyBtn = container.querySelector('[data-tooltip="Copied URL!"]') as HTMLElement;
+    expect(copyBtn).toBeInTheDocument();
+
+    const reloadBtn = container.querySelector('[data-tooltip="Reload (Cmd+R)"]') as HTMLElement;
+    fireEvent.click(reloadBtn, { metaKey: true });
+    expect(onDuplicateActiveTab).toHaveBeenCalledTimes(1);
+    expect(onReloadActiveTab).not.toHaveBeenCalled();
+
+    fireEvent(reloadBtn, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(onDuplicateActiveTab).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(reloadBtn, { shiftKey: true });
+    expect(onReloadActiveTab).toHaveBeenCalledWith(true);
+
+    const backBtn = container.querySelector('[data-tooltip="Back"]') as HTMLElement;
+    fireEvent.click(backBtn, { ctrlKey: true });
+    expect(onGoBackInNewTab).toHaveBeenCalledTimes(1);
+    expect(onGoBackActiveTab).not.toHaveBeenCalled();
+
+    fireEvent(backBtn, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(onGoBackInNewTab).toHaveBeenCalledTimes(2);
+  });
 });

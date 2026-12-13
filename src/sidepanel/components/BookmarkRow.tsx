@@ -68,7 +68,7 @@ interface BookmarkRowProps {
   onCloseTab: (tabId: number, e: React.MouseEvent) => void;
   onReloadTab?: (tabId: number) => void;
   onDuplicateTab?: (tabId: number) => void;
-  onOpenInNewTab?: (url: string) => void;
+  onOpenInNewTab?: (url: string, options?: { active?: boolean }) => void;
   onDiscardTab?: (tabId: number) => void;
   onToggleMuteTab?: (tabOrId: chrome.tabs.Tab | number) => void;
   onMoveToSpace?: (nodeId: string, targetSpaceFolderId: string) => void;
@@ -679,8 +679,25 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
       onMouseDown={(e) => {
-        if (e.shiftKey) {
+        if (e.shiftKey || e.button === 1) {
           e.preventDefault();
+        }
+      }}
+      onAuxClick={(e) => {
+        if (e.button !== 1) return;
+        if ((e.target as HTMLElement).closest('button')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (isRunning && binding) {
+          onCloseTab(binding.tabId, e);
+        } else if (bookmark.url) {
+          if (onOpenInNewTab) {
+            onOpenInNewTab(bookmark.url, { active: false });
+          } else {
+            Promise.resolve(chrome.tabs.create({ url: bookmark.url, active: false })).catch(
+              () => {}
+            );
+          }
         }
       }}
       onClick={(e) => {
@@ -970,8 +987,30 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
             type="button"
             data-tooltip="Reload tab"
             data-tooltip-pos="bottom-right"
+            onMouseDown={(e) => {
+              if (e.button === 1) e.preventDefault();
+            }}
+            onAuxClick={(e) => {
+              if (e.button === 1) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (onDuplicateTab) {
+                  onDuplicateTab(binding.tabId);
+                } else {
+                  Promise.resolve(chrome.tabs.duplicate(binding.tabId)).catch(() => {});
+                }
+              }
+            }}
             onClick={(e) => {
               e.stopPropagation();
+              if (e.metaKey || e.ctrlKey) {
+                if (onDuplicateTab) {
+                  onDuplicateTab(binding.tabId);
+                } else {
+                  Promise.resolve(chrome.tabs.duplicate(binding.tabId)).catch(() => {});
+                }
+                return;
+              }
               onReloadTab(binding.tabId);
             }}
             onDoubleClick={(e) => e.stopPropagation()}

@@ -19,11 +19,14 @@ interface HeaderProps {
   activeTabUrl?: string;
   isActiveTabLoading?: boolean;
   onReloadActiveTab: (bypassCache?: boolean) => void;
+  onDuplicateActiveTab?: () => void;
   onStopLoadingActiveTab?: () => void;
   onNavigateActiveTab?: (input: string) => void;
   onOpenUrlEditor?: () => void;
   onGoBackActiveTab?: () => void;
+  onGoBackInNewTab?: () => void;
   onCopyActiveTabUrl?: (fallbackUrl: string) => Promise<{ copiedHighlight?: boolean } | void>;
+  copyFeedbackSignal?: { nonce: number; copiedHighlight?: boolean } | null;
   onHideSidebar?: () => void;
   sidebarDockSide?: 'left' | 'right';
 }
@@ -71,11 +74,14 @@ export const Header: React.FC<HeaderProps> = ({
   activeTabUrl = '',
   isActiveTabLoading = false,
   onReloadActiveTab,
+  onDuplicateActiveTab,
   onStopLoadingActiveTab,
   onNavigateActiveTab,
   onOpenUrlEditor,
   onGoBackActiveTab,
+  onGoBackInNewTab,
   onCopyActiveTabUrl,
+  copyFeedbackSignal,
   onHideSidebar,
   sidebarDockSide = 'left'
 }) => {
@@ -202,6 +208,28 @@ export const Header: React.FC<HeaderProps> = ({
     }
   }, [activeTabUrl, isEditingUrl]);
 
+  const lastCopySignalNonceRef = useRef<number>(0);
+  useEffect(() => {
+    if (!copyFeedbackSignal || copyFeedbackSignal.nonce === lastCopySignalNonceRef.current) {
+      return;
+    }
+    lastCopySignalNonceRef.current = copyFeedbackSignal.nonce;
+    const seq = ++copySeqRef.current;
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedHighlight(Boolean(copyFeedbackSignal.copiedHighlight));
+    setIsCopied(true);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      if (isMountedRef.current && copySeqRef.current === seq) {
+        setIsCopied(false);
+        setCopiedHighlight(false);
+      }
+    }, 1500);
+  }, [copyFeedbackSignal]);
+
   const handleCopyCurrentUrl = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!activeTabUrl) return;
@@ -280,8 +308,22 @@ export const Header: React.FC<HeaderProps> = ({
             type="button"
             data-tooltip="Back"
             data-tooltip-pos="bottom-left"
+            onMouseDown={(e) => {
+              if (e.button === 1) e.preventDefault();
+            }}
+            onAuxClick={(e) => {
+              if (e.button === 1) {
+                e.preventDefault();
+                e.stopPropagation();
+                onGoBackInNewTab?.();
+              }
+            }}
             onClick={(e) => {
               e.stopPropagation();
+              if ((e.metaKey || e.ctrlKey) && onGoBackInNewTab) {
+                onGoBackInNewTab();
+                return;
+              }
               onGoBackActiveTab?.();
             }}
             className="flex-shrink-0 -ml-0.5 mr-1.5 p-1 rounded-md text-zinc-400 dark:text-zinc-500 hover:text-zinc-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
@@ -396,7 +438,23 @@ export const Header: React.FC<HeaderProps> = ({
                   data-tooltip-pos="bottom-right"
                   aria-label="Reload"
                   aria-expanded={isReloadMenuOpen}
-                  onClick={() => onReloadActiveTab(false)}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) e.preventDefault();
+                  }}
+                  onAuxClick={(e) => {
+                    if (e.button === 1) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onDuplicateActiveTab?.();
+                    }
+                  }}
+                  onClick={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && onDuplicateActiveTab) {
+                      onDuplicateActiveTab();
+                      return;
+                    }
+                    onReloadActiveTab(e.shiftKey);
+                  }}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     toggleReloadMenu();

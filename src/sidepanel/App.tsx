@@ -165,6 +165,9 @@ export const App: React.FC = () => {
     navigateActiveTab,
     navigateTabById,
     goBackActiveTab,
+    goForwardActiveTab,
+    goBackInNewTab,
+    reopenClosedTab,
     discardTab,
     discardAllBackgroundTabs,
     discardedTabsByTabId,
@@ -939,6 +942,38 @@ export const App: React.FC = () => {
     [activeTabId, effectiveActiveTabUrl]
   );
 
+  const [copyFeedbackSignal, setCopyFeedbackSignal] = useState<{
+    nonce: number;
+    copiedHighlight?: boolean;
+  } | null>(null);
+  const copyFeedbackSeqRef = React.useRef<number>(0);
+
+  const triggerCopyActiveTabUrlShortcut = useCallback(() => {
+    const rawUrl = activeTabUrlRef.current || '';
+    if (
+      !rawUrl ||
+      rawUrl === 'about:blank' ||
+      rawUrl.startsWith('chrome://newtab') ||
+      rawUrl.includes('/newtab.html') ||
+      rawUrl.includes('/command.html')
+    ) {
+      return;
+    }
+    if (navigator.clipboard?.writeText) {
+      Promise.resolve(navigator.clipboard.writeText(rawUrl)).catch(() => {});
+    }
+    const seq = ++copyFeedbackSeqRef.current;
+    setCopyFeedbackSignal({ nonce: seq, copiedHighlight: false });
+    void Promise.resolve(handleCopyActiveTabUrl(rawUrl))
+      .then((res) => {
+        if (copyFeedbackSeqRef.current === seq && res && res.copiedHighlight) {
+          const highlightSeq = ++copyFeedbackSeqRef.current;
+          setCopyFeedbackSignal({ nonce: highlightSeq, copiedHighlight: true });
+        }
+      })
+      .catch(() => {});
+  }, [handleCopyActiveTabUrl]);
+
   const dismissPageFocusPermissionHint = useCallback(() => {
     setShowPageFocusPermissionHint(false);
     setHasDismissedPageFocusTip(true);
@@ -1130,10 +1165,10 @@ export const App: React.FC = () => {
   }, []);
 
   const handleOpenBookmarkInNewTab = useCallback(
-    (url: string) => {
+    (url: string, options?: { active?: boolean }) => {
       if (!url) return;
       ensureTodayTabsExpanded();
-      void createNewTab(url, activeSpaceId);
+      void createNewTab(url, activeSpaceId, options);
     },
     [activeSpaceId, createNewTab, ensureTodayTabsExpanded]
   );
@@ -1145,6 +1180,19 @@ export const App: React.FC = () => {
     },
     [duplicateTab, ensureTodayTabsExpanded]
   );
+
+  const handleDuplicateActiveTab = useCallback(() => {
+    const currentId = activeTabIdRef.current;
+    if (typeof currentId === 'number') {
+      ensureTodayTabsExpanded();
+      void duplicateTab(currentId);
+    }
+  }, [duplicateTab, ensureTodayTabsExpanded]);
+
+  const handleGoBackInNewTab = useCallback(() => {
+    ensureTodayTabsExpanded();
+    void goBackInNewTab();
+  }, [ensureTodayTabsExpanded, goBackInNewTab]);
 
   // Context Menu State
   const [contextMenu, setContextMenu] = useState<{
@@ -1169,6 +1217,12 @@ export const App: React.FC = () => {
       (child) => !isScratchpadUrl(child.url) && child.title !== 'Scratchpad Backup'
     );
   }, [quickAccessNode?.children]);
+  const quickAccessBookmarksRef = React.useRef<chrome.bookmarks.BookmarkTreeNode[]>(
+    quickAccessBookmarks
+  );
+  quickAccessBookmarksRef.current = quickAccessBookmarks;
+  const spacesRef = React.useRef(spaces);
+  spacesRef.current = spaces;
   // Filter out the Quick Access subfolder and internal Scratchpad Backup node from the Active Space tree
   const workspaceBookmarks = useMemo(() => {
     return (workspaceNode?.children || []).filter(
@@ -1541,11 +1595,34 @@ export const App: React.FC = () => {
     });
   }, [activeTabId]);
 
+  // Latest shortcut action refs so the global keydown listener stays lean without stale closures
+  const shortcutHandlersRef = React.useRef<{
+    openHeaderUrlEditor: () => void;
+    closeMultipleTabs: (tabIds: number[]) => Promise<void>;
+    deleteMultipleBookmarks: (ids: string[]) => Promise<void>;
+    pinTabToWorkspace: (tab: chrome.tabs.Tab) => Promise<void>;
+    bookmarkCurrentPage: (folderId: string) => Promise<void>;
+    selectSpace: (spaceId: string) => Promise<void>;
+    startRename: (
+      type: 'openTab' | 'bookmark' | 'folder',
+      id: string | number,
+      currentTitle: string
+    ) => void;
+  } | null>(null);
+
   // Global keyboard shortcuts & active-tab media/scroll/terminal keystroke bridge:
-  // - Ctrl+T / Cmd+T: New Tab
-  // - Ctrl+R / Cmd+R: Reload active web page
+  // - Cmd/Ctrl+T: New Tab | Cmd/Ctrl+Shift+T: Reopen closed tab
+  // - Cmd/Ctrl+R / Cmd/Ctrl+Shift+R: Reload / Hard reload active tab
+  // - Cmd/Ctrl+W: Close active tab (or selected tabs) without closing Side Panel
+  // - Cmd/Ctrl+L: Open Hybrid URL Editor | Cmd/Ctrl+Shift+C: Copy active tab URL
+  // - Cmd/Ctrl+Shift+K: Duplicate active tab | Cmd/Ctrl+D: Pin active tab to Space
+  // - Cmd/Ctrl+[ & ] (or Alt+Left/Right): Back / Forward | Cmd/Ctrl+M: Mute/Unmute active tab
+  // - Cmd/Ctrl+1..8: Quick Access tiles 1..8 | Cmd/Ctrl+9: Last open tab
+  // - Cmd/Ctrl+Alt+Left/Right: Previous / Next Space
+  // - Cmd/Ctrl+,: Toggle Settings | Cmd/Ctrl+J or Cmd/Ctrl+.: Toggle Scratchpad
+  // - Cmd/Ctrl+A: Select all Today's Tabs | Delete/Backspace: Close/delete multi-selection
+  // - F2: Rename focused/selected item | ArrowUp/ArrowDown on focused row: Navigate rows
   // - Escape: Clear multi-selection (or forward to active terminal when nothing is selected)
-  // - Terminal & media/scroll keys (when sidepanel.html body has idle focus): forwarded to active tab
   useEffect(() => {
     const isMac =
       typeof navigator !== 'undefined' &&
@@ -1561,6 +1638,31 @@ export const App: React.FC = () => {
       Boolean(editingTarget) ||
       isRenamingWorkspace ||
       isCreatingRootFolder;
+
+    const isEditableElement = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        el.isContentEditable
+      );
+    };
+
+    const findBookmarkOrFolderById = (
+      nodes: chrome.bookmarks.BookmarkTreeNode[],
+      targetId: string
+    ): chrome.bookmarks.BookmarkTreeNode | null => {
+      for (const n of nodes) {
+        if (n.id === targetId) return n;
+        if (n.children) {
+          const found = findBookmarkOrFolderById(n.children, targetId);
+          if (found) return found;
+        }
+      }
+      return null;
+    };
 
     const isTerminalBridgeActive = () => {
       const activeEl = document.activeElement;
@@ -1578,25 +1680,206 @@ export const App: React.FC = () => {
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) {
+        return;
+      }
+
       const terminalReady = isTerminalBridgeActive();
       const allowCtrlTerminalOverride = terminalReady && isMac && e.ctrlKey && !e.metaKey;
+      const hasPrimaryMod = e.metaKey || e.ctrlKey;
+      const keyLower = e.key.toLowerCase();
+      const isEditable =
+        isEditableElement(e.target) || isEditableElement(document.activeElement);
+      const handlers = shortcutHandlersRef.current;
 
-      if (!allowCtrlTerminalOverride && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 't') {
-        e.preventDefault();
-        createNewTab();
-        return;
-      }
-      if (!allowCtrlTerminalOverride && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'r') {
-        e.preventDefault();
-        reloadActiveTab(e.shiftKey);
-        return;
+      if (!allowCtrlTerminalOverride && hasPrimaryMod) {
+        if (!e.altKey && e.shiftKey && keyLower === 't') {
+          e.preventDefault();
+          ensureTodayTabsExpanded();
+          void reopenClosedTab();
+          return;
+        }
+        if (!e.altKey && !e.shiftKey && keyLower === 't') {
+          e.preventDefault();
+          ensureTodayTabsExpanded();
+          void createNewTab(undefined, activeSpaceId);
+          return;
+        }
+        if (!e.altKey && keyLower === 'r') {
+          e.preventDefault();
+          reloadActiveTab(e.shiftKey);
+          return;
+        }
+        if (!e.altKey && !e.shiftKey && e.key === ',') {
+          if (!isUrlEditorOpen && !showEdgeTriggerPrompt && !activeReminderTarget) {
+            e.preventDefault();
+            setIsSettingsOpen((prev) => !prev);
+            return;
+          }
+        }
+        if (!e.altKey && !e.shiftKey && (keyLower === 'j' || e.key === '.')) {
+          if (
+            !isSettingsOpen &&
+            !isUrlEditorOpen &&
+            !showEdgeTriggerPrompt &&
+            !activeReminderTarget
+          ) {
+            e.preventDefault();
+            toggleScratchpadOpen();
+            return;
+          }
+        }
+        if (!e.altKey && !e.shiftKey && keyLower === 'l') {
+          if (
+            !isSettingsOpen &&
+            !isScratchpadOpen &&
+            !showEdgeTriggerPrompt &&
+            !activeReminderTarget
+          ) {
+            e.preventDefault();
+            if (!isUrlEditorOpen) {
+              handlers?.openHeaderUrlEditor();
+            }
+            return;
+          }
+        }
+
+        if (!e.defaultPrevented && !hasModalOrEditorOpen) {
+          if (!e.altKey && !e.shiftKey && keyLower === 'w') {
+            e.preventDefault();
+            if (selectedTabIdsRef.current.size > 0) {
+              void handlers?.closeMultipleTabs(Array.from(selectedTabIdsRef.current));
+            } else if (typeof activeTabIdRef.current === 'number') {
+              void handleCloseTab(activeTabIdRef.current);
+            }
+            return;
+          }
+          if (!e.altKey && e.shiftKey && keyLower === 'c' && !isEditable) {
+            e.preventDefault();
+            triggerCopyActiveTabUrlShortcut();
+            return;
+          }
+          if (!e.altKey && e.shiftKey && keyLower === 'k') {
+            e.preventDefault();
+            handleDuplicateActiveTab();
+            return;
+          }
+          if (!e.altKey && !e.shiftKey && keyLower === 'd' && !isEditable) {
+            e.preventDefault();
+            const currentId = activeTabIdRef.current;
+            const currentTab =
+              typeof currentId === 'number' ? tabsByTabIdRef.current[currentId] : undefined;
+            if (
+              currentTab &&
+              typeof currentId === 'number' &&
+              !bookmarkIdByTabIdRef.current[currentId]
+            ) {
+              void handlers?.pinTabToWorkspace(currentTab);
+            } else if (activeFolderIds.workspaceId) {
+              void handlers?.bookmarkCurrentPage(activeFolderIds.workspaceId);
+            }
+            return;
+          }
+          if (!e.altKey && !e.shiftKey && (e.key === '[' || e.key === ']') && !isEditable) {
+            e.preventDefault();
+            if (e.key === '[') {
+              void goBackActiveTab();
+            } else {
+              void goForwardActiveTab();
+            }
+            return;
+          }
+          if (!e.altKey && !e.shiftKey && keyLower === 'm' && !isEditable) {
+            e.preventDefault();
+            if (typeof activeTabIdRef.current === 'number') {
+              void toggleMuteTab(activeTabIdRef.current);
+            }
+            return;
+          }
+          if (!e.altKey && !e.shiftKey && keyLower === 'a' && !isEditable) {
+            const allVisibleIds = visibleUnpinnedTabsRef.current
+              .map((t) => t.id)
+              .filter((id): id is number => typeof id === 'number');
+            if (allVisibleIds.length > 0) {
+              e.preventDefault();
+              setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
+              lastSelectedBookmarkIdRef.current = null;
+              setSelectedTabIds(new Set(allVisibleIds));
+              lastSelectedTabIdRef.current = allVisibleIds[allVisibleIds.length - 1];
+            }
+            return;
+          }
+          if (!e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key) && !isEditable) {
+            const digit = Number(e.key);
+            if (digit >= 1 && digit <= 8) {
+              const qaTarget = quickAccessBookmarksRef.current[digit - 1];
+              if (qaTarget) {
+                e.preventDefault();
+                void handleQuickAccessClick(qaTarget);
+                return;
+              }
+            } else if (digit === 9) {
+              const visibleTabs = visibleUnpinnedTabsRef.current;
+              if (visibleTabs.length > 0) {
+                const lastTab = visibleTabs[visibleTabs.length - 1];
+                if (typeof lastTab.id === 'number') {
+                  e.preventDefault();
+                  void focusTab(lastTab.id);
+                  return;
+                }
+              } else if (quickAccessBookmarksRef.current.length > 0) {
+                const lastQa =
+                  quickAccessBookmarksRef.current[quickAccessBookmarksRef.current.length - 1];
+                e.preventDefault();
+                void handleQuickAccessClick(lastQa);
+                return;
+              }
+            }
+          }
+          if (
+            e.altKey &&
+            !e.shiftKey &&
+            (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+            !isEditable
+          ) {
+            const currentSpaces = spacesRef.current;
+            if (currentSpaces.length > 1) {
+              const currentIdx = currentSpaces.findIndex((s) => s.id === activeSpaceId);
+              if (currentIdx !== -1) {
+                e.preventDefault();
+                const delta = e.key === 'ArrowLeft' ? -1 : 1;
+                const nextIdx =
+                  (currentIdx + delta + currentSpaces.length) % currentSpaces.length;
+                void handlers?.selectSpace(currentSpaces[nextIdx].id);
+                return;
+              }
+            }
+          }
+        }
       }
 
-      if (e.defaultPrevented || e.metaKey || e.isComposing) {
+      if (e.defaultPrevented || e.metaKey) {
         return;
       }
 
       if (hasModalOrEditorOpen) {
+        return;
+      }
+
+      // Alt+ArrowLeft / Alt+ArrowRight Back & Forward navigation when not editing text
+      if (
+        !e.ctrlKey &&
+        e.altKey &&
+        !e.shiftKey &&
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        !isEditable
+      ) {
+        e.preventDefault();
+        if (e.key === 'ArrowLeft') {
+          void goBackActiveTab();
+        } else {
+          void goForwardActiveTab();
+        }
         return;
       }
 
@@ -1611,6 +1894,104 @@ export const App: React.FC = () => {
         }
         if (!terminalReady) {
           return;
+        }
+      }
+
+      if (!e.ctrlKey && !e.altKey && !e.shiftKey && !isEditable) {
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          if (selectedTabIdsRef.current.size > 0) {
+            e.preventDefault();
+            void handlers?.closeMultipleTabs(Array.from(selectedTabIdsRef.current));
+            return;
+          }
+          if (selectedBookmarkIdsRef.current.size > 0) {
+            e.preventDefault();
+            void handlers?.deleteMultipleBookmarks(Array.from(selectedBookmarkIdsRef.current));
+            return;
+          }
+        }
+
+        if (e.key === 'F2' && handlers) {
+          const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          const rowEl = activeEl?.closest<HTMLElement>(
+            '[data-tab-id],[data-bookmark-id],[data-folder-id]'
+          );
+          if (rowEl?.dataset.tabId) {
+            const tid = Number(rowEl.dataset.tabId);
+            const tab =
+              visibleUnpinnedTabsRef.current.find((t) => t.id === tid) ||
+              tabsByTabIdRef.current[tid];
+            if (tab) {
+              e.preventDefault();
+              handlers.startRename('openTab', tid, tab.title || '');
+              return;
+            }
+          } else if (rowEl?.dataset.bookmarkId) {
+            const bm = findBookmarkOrFolderById(
+              bookmarkTreesSnapshotRef.current,
+              rowEl.dataset.bookmarkId
+            );
+            if (bm) {
+              e.preventDefault();
+              handlers.startRename('bookmark', bm.id, bm.title || '');
+              return;
+            }
+          } else if (rowEl?.dataset.folderId) {
+            const folder = findBookmarkOrFolderById(
+              bookmarkTreesSnapshotRef.current,
+              rowEl.dataset.folderId
+            );
+            if (folder) {
+              e.preventDefault();
+              handlers.startRename('folder', folder.id, folder.title || '');
+              return;
+            }
+          } else if (selectedTabIdsRef.current.size === 1) {
+            const [tid] = Array.from(selectedTabIdsRef.current);
+            const tab =
+              visibleUnpinnedTabsRef.current.find((t) => t.id === tid) ||
+              tabsByTabIdRef.current[tid];
+            if (tab) {
+              e.preventDefault();
+              handlers.startRename('openTab', tid, tab.title || '');
+              return;
+            }
+          } else if (selectedBookmarkIdsRef.current.size === 1) {
+            const [bid] = Array.from(selectedBookmarkIdsRef.current);
+            const bm = findBookmarkOrFolderById(bookmarkTreesSnapshotRef.current, bid);
+            if (bm) {
+              e.preventDefault();
+              handlers.startRename(bm.url ? 'bookmark' : 'folder', bm.id, bm.title || '');
+              return;
+            }
+          }
+        }
+
+        if (
+          (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement.matches('[data-tab-id],[data-bookmark-id],[data-folder-id]') &&
+          mainScrollRef.current
+        ) {
+          const rows = Array.from(
+            mainScrollRef.current.querySelectorAll<HTMLElement>(
+              '[data-bookmark-id],[data-folder-id],[data-tab-id]'
+            )
+          );
+          const currentIdx = rows.indexOf(document.activeElement);
+          if (currentIdx !== -1) {
+            const nextIdx =
+              e.key === 'ArrowDown'
+                ? Math.min(rows.length - 1, currentIdx + 1)
+                : Math.max(0, currentIdx - 1);
+            if (nextIdx !== currentIdx) {
+              e.preventDefault();
+              const nextRow = rows[nextIdx];
+              nextRow.focus();
+              scrollElementIntoContainerView(nextRow);
+              return;
+            }
+          }
         }
       }
 
@@ -1702,8 +2083,21 @@ export const App: React.FC = () => {
       window.removeEventListener('paste', handlePaste);
     };
   }, [
+    activeSpaceId,
+    activeFolderIds.workspaceId,
     createNewTab,
+    ensureTodayTabsExpanded,
+    focusTab,
+    goBackActiveTab,
+    goForwardActiveTab,
+    handleCloseTab,
+    handleDuplicateActiveTab,
+    handleQuickAccessClick,
     reloadActiveTab,
+    reopenClosedTab,
+    toggleMuteTab,
+    toggleScratchpadOpen,
+    triggerCopyActiveTabUrlShortcut,
     isSettingsOpen,
     isScratchpadOpen,
     isUrlEditorOpen,
@@ -2826,6 +3220,26 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const handleContainerDoubleClick = useCallback(
+    (e: React.MouseEvent) => {
+      if (e.target === e.currentTarget) {
+        ensureTodayTabsExpanded();
+        handleCreateNewTabInActiveSpace();
+      }
+    },
+    [ensureTodayTabsExpanded, handleCreateNewTabInActiveSpace]
+  );
+
+  shortcutHandlersRef.current = {
+    openHeaderUrlEditor: handleOpenHeaderUrlEditor,
+    closeMultipleTabs: handleCloseMultipleTabs,
+    deleteMultipleBookmarks: handleDeleteMultipleBookmarks,
+    pinTabToWorkspace: handlePinTabToWorkspace,
+    bookmarkCurrentPage: handleBookmarkCurrentPage,
+    selectSpace: handleSelectSpace,
+    startRename: handleStartRename
+  };
+
   const showLeftSideTipRef = React.useRef(showLeftSideTip);
   showLeftSideTipRef.current = showLeftSideTip;
 
@@ -2880,11 +3294,14 @@ export const App: React.FC = () => {
         activeTabUrl={activeTabUrl}
         isActiveTabLoading={isActiveTabLoading}
         onReloadActiveTab={reloadActiveTab}
+        onDuplicateActiveTab={handleDuplicateActiveTab}
         onStopLoadingActiveTab={stopLoadingActiveTab}
         onNavigateActiveTab={navigateActiveTab}
         onOpenUrlEditor={handleOpenHeaderUrlEditor}
         onGoBackActiveTab={goBackActiveTab}
+        onGoBackInNewTab={handleGoBackInNewTab}
         onCopyActiveTabUrl={handleCopyActiveTabUrl}
+        copyFeedbackSignal={copyFeedbackSignal}
         onHideSidebar={handleHideSidebarClick}
         sidebarDockSide={sidebarDockSide}
       />
@@ -3101,6 +3518,7 @@ export const App: React.FC = () => {
       <div
         ref={mainScrollRef}
         onClick={handleContainerClick}
+        onDoubleClick={handleContainerDoubleClick}
         onDragOverCapture={(e) => {
           const el = mainScrollRef.current;
           if (!el || el.scrollHeight <= el.clientHeight) return;

@@ -183,17 +183,55 @@ export function useBookmarks() {
     };
   }, []);
 
-  const toggleFolderCollapse = useCallback((folderId: string) => {
-    setCollapsedFolderIds((prev) => {
-      const currentCollapsed = prev[folderId] !== undefined ? prev[folderId] : true;
-      const updated = {
-        ...prev,
-        [folderId]: !currentCollapsed
-      };
-      chrome.storage.local.set({ collapsedFolderIds: updated });
-      return updated;
-    });
-  }, []);
+  const toggleFolderCollapse = useCallback(
+    (folderId: string, options?: { recursive?: boolean }) => {
+      setCollapsedFolderIds((prev) => {
+        const currentCollapsed = prev[folderId] !== undefined ? prev[folderId] : true;
+        const nextCollapsed = !currentCollapsed;
+        const updated: Record<string, boolean> = {
+          ...prev,
+          [folderId]: nextCollapsed
+        };
+
+        if (options?.recursive) {
+          const findFolderNode = (
+            nodes: chrome.bookmarks.BookmarkTreeNode[]
+          ): chrome.bookmarks.BookmarkTreeNode | null => {
+            for (const n of nodes) {
+              if (!n.url && n.id === folderId) return n;
+              if (n.children && n.children.length > 0) {
+                const found = findFolderNode(n.children);
+                if (found) return found;
+              }
+            }
+            return null;
+          };
+
+          const collectSubfolderIds = (node: chrome.bookmarks.BookmarkTreeNode) => {
+            if (!node.url) {
+              updated[node.id] = nextCollapsed;
+            }
+            if (node.children) {
+              for (const child of node.children) {
+                if (!child.url) {
+                  collectSubfolderIds(child);
+                }
+              }
+            }
+          };
+
+          const targetNode = findFolderNode(treesSnapshotRef.current);
+          if (targetNode) {
+            collectSubfolderIds(targetNode);
+          }
+        }
+
+        chrome.storage.local.set({ collapsedFolderIds: updated });
+        return updated;
+      });
+    },
+    []
+  );
 
   const setAllFoldersCollapsed = useCallback((collapsed: boolean) => {
     setCollapsedFolderIds((prev) => {
