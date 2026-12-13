@@ -14,10 +14,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-2.6.0-blue.svg" alt="Version 2.6.0" />
+  <img src="https://img.shields.io/badge/version-2.7.0-blue.svg" alt="Version 2.7.0" />
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License MIT" />
   <img src="https://img.shields.io/badge/manifest-v3-orange.svg" alt="Manifest V3" />
-  <img src="https://img.shields.io/badge/tests-546%20passed-brightgreen.svg" alt="Tests" />
+  <img src="https://img.shields.io/badge/tests-556%20passed-brightgreen.svg" alt="Tests" />
   <img src="https://img.shields.io/badge/privacy-100%25_local_%26_tracker--free-teal.svg" alt="Privacy" />
 </p>
 
@@ -80,6 +80,9 @@ Install Arctic directly from the official **Chrome Web Store**:
 * **14 Curated Palettes:** Includes Comfort Mid-Tone palettes (*Nordic Dusk*, *Everforest Mist*, *Velvet Frappé*, *Warm Oatmeal*) alongside classic accents (*Crystal Aqua*, *Aqua Lagoon*, *Arctic Aurora*, *Coral Breeze*, *Glacier Blue*, *Midnight Amethyst*, *Forest Sage*, *Warm Terracotta*, *Slate Grey*, and *Pure Monochrome*).
 
 ### 🎯 Arc-Style Ergonomics & Hidden Gems
+* **Dedicated Full-Page Settings & Keyboard Shortcuts Guide:** Open Settings (`Cmd/Ctrl + ,`, sidebar gear icon, or `> Open Arctic Settings`) in a full browser tab with live side-by-side preview, category navigation, instant search (`/`), and a complete OS-aware Keyboard Shortcuts reference (`> View Keyboard Shortcuts`).
+* **Chrome-Style Mouse & In-Sidebar Keyboard Shortcuts:** Navigate, reload, mute, duplicate, pin, copy URLs, switch Spaces (`Cmd/Ctrl + Alt + ←/→`), jump to Quick Access tiles (`Cmd/Ctrl + 1–8`), and open/close tabs in the background using familiar middle-click, `Cmd/Ctrl+Click`, and `Shift+Click` modifiers.
+* **Quick `.new` Document Launcher & Streamlined Menus:** Use the `+` split-button dropdown in Today's Tabs to spin up new Docs, Sheets, Slides, and more in one click, with click-to-open context submenus, quick hover reload on active rows, and smooth menu animations.
 * **On-Page Selection Pill & Inline Google Translate:** Select text on any webpage to copy text, copy a deep `#:~:text=` highlight link, search the web (or open selected URLs), save the quote to your active Space, or open an inline Google Translate popup with automatic Chrome & page language detection—with every pill button individually toggleable in Settings.
 * **Center-Screen URL Editor & Right-Click `Edit URL`:** Click the sidebar address bar or right-click any saved tab, Quick Access tile, or open/sleeping tab and choose **Edit URL** to inspect and edit the full URL (plus structured `?key=value` query parameters) in a sleek centered floating bar—without opening, waking, or copying the tab first.
 * **Favicon Click to Reset:** Deep in a website on a pinned tab? Clicking its favicon instantly resets the tab back to your original saved root URL (just like Arc!). Double-clicking reloads.
@@ -126,7 +129,7 @@ cd arctic-sidebar
 # Install dependencies
 npm install
 
-# Run automated test suite (546 tests)
+# Run automated test suite (556 tests)
 npm test
 
 # Build for production
