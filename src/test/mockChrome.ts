@@ -101,6 +101,8 @@ export function createMockChrome() {
   const bookmarkMovedListeners = new Set<(id: string, moveInfo: { parentId: string; index: number; oldParentId: string; oldIndex: number }) => void>();
   const runtimeMessageListeners = new Set<(message: unknown, sender: chrome.runtime.MessageSender, sendResponse: (response?: unknown) => void) => void>();
   const runtimeConnectListeners = new Set<(port: chrome.runtime.Port) => void>();
+  const permissionAddedListeners = new Set<(permissions: chrome.permissions.Permissions) => void>();
+  const permissionRemovedListeners = new Set<(permissions: chrome.permissions.Permissions) => void>();
   let hostPermissionsGranted = false;
   let uiLanguageState = 'en-US';
   let acceptLanguagesState: string[] = ['en-US', 'en'];
@@ -175,6 +177,8 @@ export function createMockChrome() {
     runtime: {
       id: 'mock-extension-id',
       getURL: vi.fn((path: string) => `chrome-extension://mock-extension-id/${path}`),
+      getManifest: vi.fn(() => ({ version: '2.6.0', name: 'Arctic: Vertical Sidebar & Tabs' })),
+      openOptionsPage: vi.fn(async () => undefined),
       onInstalled: { addListener: vi.fn() },
       onStartup: { addListener: vi.fn() },
       sendMessage: vi.fn((message: unknown, cb?: (response?: unknown) => void) => {
@@ -289,7 +293,14 @@ export function createMockChrome() {
         }),
         remove: vi.fn((keys: string | string[], cb?: () => void) => {
           const keyArr = Array.isArray(keys) ? keys : [keys];
-          for (const k of keyArr) delete localStorageState[k];
+          const changes: Record<string, chrome.storage.StorageChange> = {};
+          for (const k of keyArr) {
+            changes[k] = { oldValue: localStorageState[k], newValue: undefined };
+            delete localStorageState[k];
+          }
+          for (const listener of storageListeners) {
+            listener(changes, 'local');
+          }
           if (cb) cb();
           return Promise.resolve();
         })
@@ -874,14 +885,28 @@ export function createMockChrome() {
     },
     permissions: {
       contains: vi.fn(async () => hostPermissionsGranted),
-      request: vi.fn(async () => {
+      request: vi.fn(async (perms?: chrome.permissions.Permissions) => {
         hostPermissionsGranted = true;
+        for (const listener of permissionAddedListeners) {
+          listener(perms || {});
+        }
         return true;
       }),
-      remove: vi.fn(async () => {
+      remove: vi.fn(async (perms?: chrome.permissions.Permissions) => {
         hostPermissionsGranted = false;
+        for (const listener of permissionRemovedListeners) {
+          listener(perms || {});
+        }
         return true;
-      })
+      }),
+      onAdded: {
+        addListener: vi.fn((fn) => permissionAddedListeners.add(fn)),
+        removeListener: vi.fn((fn) => permissionAddedListeners.delete(fn))
+      },
+      onRemoved: {
+        addListener: vi.fn((fn) => permissionRemovedListeners.add(fn)),
+        removeListener: vi.fn((fn) => permissionRemovedListeners.delete(fn))
+      }
     },
     i18n: {
       getUILanguage: vi.fn(() => uiLanguageState),
@@ -1010,6 +1035,8 @@ export function createMockChrome() {
       bookmarkMovedListeners.clear();
       runtimeMessageListeners.clear();
       runtimeConnectListeners.clear();
+      permissionAddedListeners.clear();
+      permissionRemovedListeners.clear();
       hostPermissionsGranted = false;
       uiLanguageState = 'en-US';
       acceptLanguagesState = ['en-US', 'en'];
@@ -1031,6 +1058,7 @@ export function createMockChrome() {
       badgeColor = '';
       mock.search.query.mockClear();
       mock.sidePanel.open.mockClear();
+      mock.runtime.openOptionsPage.mockClear();
       mock.runtime.sendMessage.mockClear();
       mock.tabs.sendMessage.mockClear();
       mock.permissions.contains.mockClear();

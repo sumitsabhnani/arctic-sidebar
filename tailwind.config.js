@@ -2,6 +2,8 @@
 export default {
   content: [
     "./sidepanel.html",
+    "./command.html",
+    "./settings.html",
     "./src/**/*.{js,ts,jsx,tsx}",
   ],
   darkMode: 'class',

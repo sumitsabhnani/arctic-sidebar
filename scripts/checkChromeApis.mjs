@@ -86,7 +86,7 @@ export const WATCH_RULES = [
       /\bside\b/i
     ],
     upgradeRecommendation:
-      'Remove the `getLayout` type cast in `syncSidePanelLayoutSide()`, and if `setLayout` is available, replace the `chrome://settings/appearance` redirect in `SettingsModal.tsx` with an in-app Left/Right toggle.'
+      'Remove the `getLayout` type cast in `syncSidePanelLayoutSide()`, and if `setLayout` is available, replace the `chrome://settings/appearance` redirect in `src/settings/App.tsx` with an in-app Left/Right toggle.'
   },
   {
     id: 'sidepanel-min-width-and-resize',

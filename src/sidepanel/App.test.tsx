@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, act, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 import { App } from './App';
 import { mockChrome } from '../test/setup';
 
@@ -146,15 +146,18 @@ describe('Sidepanel App Integration', () => {
     expect(screen.queryAllByText('Quick Access').length).toBe(0);
   });
 
-  it('automatically opens SettingsModal when openArcticSettings is triggered from Command Bar', async () => {
-    mockChrome.__setLocalStorage({ openArcticSettings: Date.now() });
+  it('opens the full-page Arctic Settings tab when clicking the Settings button in the footer', async () => {
+    mockChrome.__setLocalStorage({});
     mockChrome.__setSyncStorage({});
 
     render(<App />);
 
-    expect(await screen.findByText('Settings & Appearance')).toBeInTheDocument();
-    // Flag is cleared after opening
-    expect(mockChrome.__getLocalStorage().openArcticSettings).toBeUndefined();
+    const settingsBtn = await screen.findByTitle('Settings & Appearance');
+    await act(async () => {
+      fireEvent.click(settingsBtn);
+    });
+
+    expect(chrome.runtime.openOptionsPage).toHaveBeenCalledTimes(1);
   });
 
   it("displays Clear button in Today's Tabs when there are no temporary tabs but active space tabs are open", async () => {
@@ -544,24 +547,13 @@ describe('Sidepanel App Integration', () => {
     expect(mockChrome.__getLocalStorage().edgeTriggerEnabled).toBeUndefined();
     expect(closeSpy).toHaveBeenCalledTimes(1);
 
-    // Enable edge trigger via Settings and switch behavior to Auto-Hide on Hover
+    // Clicking Settings opens the full-page Settings tab where Edge Trigger & behavior can be configured
     const settingsBtn = screen.getByTitle('Settings & Appearance');
     await act(async () => {
       fireEvent.click(settingsBtn);
     });
 
-    const edgeSwitch = await screen.findByRole('switch', { name: 'Edge Trigger When Hidden' });
-    await act(async () => {
-      fireEvent.click(edgeSwitch);
-    });
-
-    const hoverModeBtn = await screen.findByRole('button', { name: 'Auto-Hide on Hover' });
-    await act(async () => {
-      fireEvent.click(hoverModeBtn);
-    });
-
-    expect(mockChrome.__getLocalStorage().edgeTriggerEnabled).toBe(true);
-    expect(mockChrome.__getLocalStorage().edgeTriggerMode).toBe('hover');
+    expect(chrome.runtime.openOptionsPage).toHaveBeenCalledTimes(1);
 
     closeSpy.mockRestore();
   });

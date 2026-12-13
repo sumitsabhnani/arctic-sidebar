@@ -129,11 +129,29 @@ describe('newtab url detection and formatting', () => {
         fireEvent.click(settingsCmd);
       });
 
-      expect(chrome.sidePanel.open).toHaveBeenCalledWith({ windowId: 10 });
-      expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({ type: 'OPEN_ARCTIC_SETTINGS' });
-      const local = await chrome.storage.local.get(['openArcticSettings']);
-      expect(local.openArcticSettings).toBeTruthy();
+      expect(chrome.runtime.openOptionsPage).toHaveBeenCalledTimes(1);
       expect(screen.getByText('Opened Arctic Settings')).toBeInTheDocument();
+    });
+
+    it('opens the Keyboard Shortcuts section when searching for "Shortcuts" in the command bar', async () => {
+      render(<App />);
+      const input = screen.getByPlaceholderText(/type > for commands/i);
+
+      await act(async () => {
+        fireEvent.change(input, { target: { value: '> Shortcuts' } });
+      });
+
+      const shortcutsCmd = await screen.findByText('View Keyboard Shortcuts');
+      expect(shortcutsCmd).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(shortcutsCmd);
+      });
+
+      expect(chrome.tabs.create).toHaveBeenCalledWith({
+        url: 'chrome-extension://mock-extension-id/settings.html#shortcuts'
+      });
+      expect(screen.getByText('Opened Keyboard Shortcuts')).toBeInTheDocument();
     });
 
     it('auto-applies system light/dark theme when Theme is set to "System"', async () => {

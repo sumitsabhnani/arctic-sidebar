@@ -740,6 +740,12 @@ html:not(.dark) body {
   color: #18181b;
 }
 
+body.arctic-settings-page {
+  overflow-x: clip;
+  overflow-y: auto;
+  user-select: text;
+}
+
 /* Custom Sleek Scrollbar */
 ::-webkit-scrollbar {
   width: 5px;

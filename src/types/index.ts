@@ -124,7 +124,6 @@ export interface LocalSettings {
     todayTabs?: boolean;
   };
   customSearchEngines?: SiteSearchEngine[];
-  openArcticSettings?: number | boolean;
 }
 
 export interface BookmarkFolderOption {

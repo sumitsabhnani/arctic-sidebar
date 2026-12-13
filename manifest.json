@@ -36,6 +36,7 @@
   "side_panel": {
     "default_path": "sidepanel.html"
   },
+  "options_page": "settings.html",
   "commands": {
     "_execute_action": {
       "suggested_key": {

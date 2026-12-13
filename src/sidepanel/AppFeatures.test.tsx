@@ -1397,20 +1397,14 @@ describe('AppFeatures: Left-Side Positioning, Notes, Multi-Select', () => {
       fireEvent.keyDown(renameInput, { key: 'Escape' });
     });
 
-    // 8. Cmd+, toggles Settings modal and Cmd+J toggles Scratchpad drawer
+    // 8. Cmd+, opens full-page Arctic Settings
+    mockChrome.runtime.openOptionsPage.mockClear();
     await act(async () => {
       window.dispatchEvent(
         new KeyboardEvent('keydown', { key: ',', metaKey: true, bubbles: true, cancelable: true })
       );
     });
-    expect(await screen.findByText('Settings & Appearance')).toBeInTheDocument();
-
-    await act(async () => {
-      window.dispatchEvent(
-        new KeyboardEvent('keydown', { key: ',', metaKey: true, bubbles: true, cancelable: true })
-      );
-    });
-    expect(screen.queryByText('Settings & Appearance')).not.toBeInTheDocument();
+    expect(mockChrome.runtime.openOptionsPage).toHaveBeenCalledTimes(1);
 
     // 9. Cmd+A selects all Today's Tabs and Delete closes them
     mockChrome.tabs.remove.mockClear();

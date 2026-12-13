@@ -2,7 +2,6 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useBookmarks } from './hooks/useBookmarks';
 import { useTabBindings } from './hooks/useTabBindings';
 import { Header } from './components/Header';
-import { SettingsModal } from './components/SettingsModal';
 import { QuickAccessGrid } from './components/QuickAccessGrid';
 import { FolderNode } from './components/FolderNode';
 import { BookmarkRow } from './components/BookmarkRow';
@@ -19,19 +18,16 @@ import type {
   LocalSettings,
   ColorThemeId,
   ThemeMode,
-  EdgeTriggerMode,
-  HighlightPillActions,
   StoredHighlightMeta
 } from '../types';
 import {
   applyThemeToDocument,
-  isComfortColorTheme,
   isValidColorTheme,
   isValidThemeMode,
   persistThemeBootstrap,
-  readThemeBootstrap,
-  resolveEffectiveTheme
+  readThemeBootstrap
 } from './utils/theme';
+import { openArcticSettingsPage } from '../shared/openSettings';
 import {
   getEffectiveTabUrl,
   isScratchpadUrl,
@@ -51,11 +47,9 @@ import {
   subscribeTabTerminalState
 } from './utils/tabPageFocus';
 import {
-  DEFAULT_HIGHLIGHT_PILL_ACTIONS,
   HIGHLIGHTS_STORAGE_KEY,
   getActiveTabHighlightSelection,
   hasTextFragment,
-  normalizeHighlightPillActions,
   removeStoredHighlights,
   scrollToHighlightInTab
 } from './utils/highlight';
@@ -104,7 +98,6 @@ export const App: React.FC = () => {
     quickAccessNode,
     workspaceNode,
     allSpaceBookmarkNodes,
-    allFolders,
     collapsedFolderIds,
     toggleFolderCollapse,
     expandFoldersById,
@@ -116,9 +109,6 @@ export const App: React.FC = () => {
     deleteSpace,
     moveNodeToSpace,
     activeFolderIds,
-    setQuickAccessFolderId,
-    setWorkspaceFolderId,
-    resetToDefaultFolders,
     createFolder,
     renameBookmarkOrFolder,
     updateBookmarkUrl,
@@ -169,14 +159,11 @@ export const App: React.FC = () => {
     goBackInNewTab,
     reopenClosedTab,
     discardTab,
-    discardAllBackgroundTabs,
     discardedTabsByTabId,
     moveOpenTab,
     moveOpenTabs,
     renameOpenTab,
     toggleMuteTab,
-    autoArchiveInterval,
-    setAutoArchiveInterval,
     updateBookmarkBindingUrl,
     fileAccessNoticeVisible,
     dismissFileAccessNotice
@@ -229,14 +216,8 @@ export const App: React.FC = () => {
   const [quickAccessDensity, setQuickAccessDensity] = useState<'relaxed' | 'compact'>('relaxed');
   const [tabsDensity, setTabsDensity] = useState<'relaxed' | 'compact'>('compact');
   const [showMemorySaverBar, setShowMemorySaverBar] = useState<boolean>(false);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [edgeTriggerEnabled, setEdgeTriggerEnabled] = useState<boolean>(false);
-  const [edgeTriggerMode, setEdgeTriggerMode] = useState<EdgeTriggerMode>('push');
   const [tabPageFocusEnabled, setTabPageFocusEnabled] = useState<boolean>(true);
-  const [highlightPillEnabled, setHighlightPillEnabled] = useState<boolean>(true);
-  const [highlightPillActions, setHighlightPillActions] = useState<HighlightPillActions>(() => ({
-    ...DEFAULT_HIGHLIGHT_PILL_ACTIONS
-  }));
   const [highlightsByBookmarkId, setHighlightsByBookmarkId] = useState<
     Record<string, StoredHighlightMeta>
   >({});
@@ -291,14 +272,10 @@ export const App: React.FC = () => {
         'densityMode',
         'showMemorySaverBar',
         'edgeTriggerEnabled',
-        'edgeTriggerMode',
         'tabPageFocusEnabled',
-        'highlightPillEnabled',
-        'highlightPillActions',
         HIGHLIGHTS_STORAGE_KEY,
         'hasDismissedPageFocusTip',
-        'sidebarDockSide',
-        'openArcticSettings'
+        'sidebarDockSide'
       ],
       (res) => {
         const nextTheme = isValidThemeMode(res.theme) ? res.theme : undefined;
@@ -326,17 +303,8 @@ export const App: React.FC = () => {
         if (typeof res.edgeTriggerEnabled === 'boolean') {
           setEdgeTriggerEnabled(res.edgeTriggerEnabled);
         }
-        if (res.edgeTriggerMode === 'push' || res.edgeTriggerMode === 'hover') {
-          setEdgeTriggerMode(res.edgeTriggerMode);
-        }
         if (typeof res.tabPageFocusEnabled === 'boolean') {
           setTabPageFocusEnabled(res.tabPageFocusEnabled);
-        }
-        if (typeof res.highlightPillEnabled === 'boolean') {
-          setHighlightPillEnabled(res.highlightPillEnabled);
-        }
-        if (res.highlightPillActions && typeof res.highlightPillActions === 'object') {
-          setHighlightPillActions(normalizeHighlightPillActions(res.highlightPillActions));
         }
         if (res[HIGHLIGHTS_STORAGE_KEY] && typeof res[HIGHLIGHTS_STORAGE_KEY] === 'object') {
           setHighlightsByBookmarkId(
@@ -367,14 +335,6 @@ export const App: React.FC = () => {
                 : prev.workspaceBySpaceId
           }));
         }
-        if (res.openArcticSettings) {
-          setIsSettingsOpen(true);
-          try {
-            chrome.storage.local.remove('openArcticSettings');
-          } catch {
-            // ignore
-          }
-        }
       }
     );
 
@@ -402,30 +362,22 @@ export const App: React.FC = () => {
         }
         if (changes.edgeTriggerEnabled && typeof changes.edgeTriggerEnabled.newValue === 'boolean') {
           setEdgeTriggerEnabled(changes.edgeTriggerEnabled.newValue);
-        }
-        if (
-          changes.edgeTriggerMode &&
-          (changes.edgeTriggerMode.newValue === 'push' ||
-            changes.edgeTriggerMode.newValue === 'hover')
-        ) {
-          setEdgeTriggerMode(changes.edgeTriggerMode.newValue);
+          if (changes.edgeTriggerEnabled.newValue && chrome?.permissions?.contains) {
+            Promise.resolve(chrome.permissions.contains({ origins: EDGE_TRIGGER_ORIGINS }))
+              .then((granted) => setHasEdgeHostPermission(Boolean(granted)))
+              .catch(() => {});
+          }
         }
         if (
           changes.tabPageFocusEnabled &&
           typeof changes.tabPageFocusEnabled.newValue === 'boolean'
         ) {
           setTabPageFocusEnabled(changes.tabPageFocusEnabled.newValue);
-        }
-        if (
-          changes.highlightPillEnabled &&
-          typeof changes.highlightPillEnabled.newValue === 'boolean'
-        ) {
-          setHighlightPillEnabled(changes.highlightPillEnabled.newValue);
-        }
-        if (changes.highlightPillActions !== undefined) {
-          setHighlightPillActions(
-            normalizeHighlightPillActions(changes.highlightPillActions.newValue)
-          );
+          if (changes.tabPageFocusEnabled.newValue && chrome?.permissions?.contains) {
+            Promise.resolve(chrome.permissions.contains({ origins: EDGE_TRIGGER_ORIGINS }))
+              .then((granted) => setHasEdgeHostPermission(Boolean(granted)))
+              .catch(() => {});
+          }
         }
         if (changes[HIGHLIGHTS_STORAGE_KEY]) {
           setHighlightsByBookmarkId(
@@ -462,14 +414,6 @@ export const App: React.FC = () => {
                 : prev.workspaceBySpaceId
           }));
         }
-        if (changes.openArcticSettings && changes.openArcticSettings.newValue) {
-          setIsSettingsOpen(true);
-          try {
-            chrome.storage.local.remove('openArcticSettings');
-          } catch {
-            // ignore
-          }
-        }
       }
     };
 
@@ -479,9 +423,6 @@ export const App: React.FC = () => {
       revealTabId?: number;
       revealBookmarkId?: string;
     }) => {
-      if (message && message.type === 'OPEN_ARCTIC_SETTINGS') {
-        setIsSettingsOpen(true);
-      }
       if (
         message &&
         message.type === 'ACTIVATE_SPACE_MRU_TAB' &&
@@ -542,34 +483,6 @@ export const App: React.FC = () => {
     }
   }, [theme, colorTheme]);
 
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => {
-      const currentEffective = resolveEffectiveTheme(prev, colorTheme);
-      const next: ThemeMode = currentEffective === 'dark' ? 'light' : 'dark';
-      persistThemeBootstrap({ theme: next });
-      chrome.storage.local.set({ theme: next } as LocalSettings);
-      return next;
-    });
-  }, [colorTheme]);
-
-  const handleSelectThemeMode = useCallback((mode: ThemeMode) => {
-    setTheme(mode);
-    persistThemeBootstrap({ theme: mode });
-    chrome.storage.local.set({ theme: mode } as LocalSettings);
-  }, []);
-
-  const handleSelectColorTheme = useCallback((newTheme: ColorThemeId) => {
-    setColorTheme(newTheme);
-    if (isComfortColorTheme(newTheme)) {
-      setTheme('soft');
-      persistThemeBootstrap({ theme: 'soft', colorTheme: newTheme });
-      chrome.storage.local.set({ theme: 'soft', colorTheme: newTheme } as LocalSettings);
-    } else {
-      persistThemeBootstrap({ colorTheme: newTheme });
-      chrome.storage.local.set({ colorTheme: newTheme } as LocalSettings);
-    }
-  }, []);
-
   const toggleSectionCollapse = useCallback(
     (section: 'quickAccess' | 'workspace' | 'todayTabs') => {
       setCollapsedSections((prev) => {
@@ -601,36 +514,27 @@ export const App: React.FC = () => {
     [activeSpaceId]
   );
 
-  const handleToggleQuickAccessDensity = useCallback((mode: 'relaxed' | 'compact') => {
-    setQuickAccessDensity(mode);
-    chrome.storage.local.set({ quickAccessDensity: mode } as LocalSettings);
-  }, []);
-
-  const handleToggleTabsDensity = useCallback((mode: 'relaxed' | 'compact') => {
-    setTabsDensity(mode);
-    chrome.storage.local.set({ tabsDensity: mode } as LocalSettings);
-  }, []);
-
-  const handleToggleMemorySaverBar = useCallback((show: boolean) => {
-    setShowMemorySaverBar(show);
-    chrome.storage.local.set({ showMemorySaverBar: show } as LocalSettings);
-  }, []);
-
   // Track Side Panel open/close lifecycle via runtime port & check optional host permissions
   useEffect(() => {
     let unmounted = false;
     let port: chrome.runtime.Port | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-    if (chrome?.permissions?.contains) {
-      Promise.resolve(chrome.permissions.contains({ origins: EDGE_TRIGGER_ORIGINS }))
-        .then((granted) => {
-          if (!unmounted) {
-            setHasEdgeHostPermission(Boolean(granted));
-          }
-        })
-        .catch(() => {});
-    }
+    const refreshHostPermission = () => {
+      if (chrome?.permissions?.contains) {
+        Promise.resolve(chrome.permissions.contains({ origins: EDGE_TRIGGER_ORIGINS }))
+          .then((granted) => {
+            if (!unmounted) {
+              setHasEdgeHostPermission(Boolean(granted));
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    refreshHostPermission();
+    chrome?.permissions?.onAdded?.addListener(refreshHostPermission);
+    chrome?.permissions?.onRemoved?.addListener(refreshHostPermission);
 
     const sp = chrome?.sidePanel as typeof chrome.sidePanel & {
       getLayout?: () => Promise<{ side?: 'left' | 'right' }>;
@@ -688,6 +592,8 @@ export const App: React.FC = () => {
       unmounted = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       window.removeEventListener('pagehide', handlePageHide);
+      chrome?.permissions?.onAdded?.removeListener(refreshHostPermission);
+      chrome?.permissions?.onRemoved?.removeListener(refreshHostPermission);
       try {
         port?.disconnect();
       } catch {
@@ -783,51 +689,6 @@ export const App: React.FC = () => {
     void prepareAndCloseSidePanel(false);
   }, [prepareAndCloseSidePanel]);
 
-  const handleToggleEdgeTrigger = useCallback(
-    (enabled: boolean) => {
-      if (!enabled) {
-        setEdgeTriggerEnabled(false);
-        chrome.storage.local.set({ edgeTriggerEnabled: false } as LocalSettings);
-        try {
-          chrome.runtime?.sendMessage?.({ type: 'SYNC_EDGE_TRIGGER', injectIntoOpenTabs: false });
-        } catch {
-          // ignore
-        }
-        return;
-      }
-
-      const activate = () => {
-        setHasEdgeHostPermission(true);
-        setEdgeTriggerEnabled(true);
-        chrome.storage.local.set({ edgeTriggerEnabled: true } as LocalSettings);
-        try {
-          chrome.runtime?.sendMessage?.({ type: 'SYNC_EDGE_TRIGGER', injectIntoOpenTabs: true });
-        } catch {
-          // ignore
-        }
-      };
-
-      if (!hasEdgeHostPermission && chrome?.permissions?.request) {
-        Promise.resolve(chrome.permissions.request({ origins: EDGE_TRIGGER_ORIGINS }))
-          .then((granted) => {
-            if (granted) {
-              activate();
-            }
-          })
-          .catch(() => {});
-        return;
-      }
-
-      activate();
-    },
-    [hasEdgeHostPermission]
-  );
-
-  const handleChangeEdgeTriggerMode = useCallback((nextMode: EdgeTriggerMode) => {
-    setEdgeTriggerMode(nextMode);
-    chrome.storage.local.set({ edgeTriggerMode: nextMode } as LocalSettings);
-  }, []);
-
   const effectiveActiveTabUrl = useMemo(() => {
     if (activeTabUrl) return activeTabUrl;
     if (typeof activeTabId === 'number') {
@@ -873,58 +734,6 @@ export const App: React.FC = () => {
     },
     [hasEdgeHostPermission, activeTabId, effectiveActiveTabUrl]
   );
-
-  const handleToggleHighlightPill = useCallback(
-    (enabled: boolean) => {
-      if (!enabled) {
-        setHighlightPillEnabled(false);
-        chrome.storage.local.set({ highlightPillEnabled: false } as LocalSettings);
-        try {
-          chrome.runtime?.sendMessage?.({
-            type: 'SYNC_HIGHLIGHT_PILL',
-            injectIntoOpenTabs: false
-          });
-        } catch {
-          // ignore
-        }
-        return;
-      }
-
-      const activate = () => {
-        setHasEdgeHostPermission(true);
-        setHighlightPillEnabled(true);
-        chrome.storage.local.set({ highlightPillEnabled: true } as LocalSettings);
-        try {
-          chrome.runtime?.sendMessage?.({
-            type: 'SYNC_HIGHLIGHT_PILL',
-            injectIntoOpenTabs: true
-          });
-        } catch {
-          // ignore
-        }
-      };
-
-      if (!hasEdgeHostPermission && chrome?.permissions?.request) {
-        Promise.resolve(chrome.permissions.request({ origins: EDGE_TRIGGER_ORIGINS }))
-          .then((granted) => {
-            if (granted) {
-              activate();
-            }
-          })
-          .catch(() => {});
-        return;
-      }
-
-      activate();
-    },
-    [hasEdgeHostPermission]
-  );
-
-  const handleChangeHighlightPillActions = useCallback((nextActions: HighlightPillActions) => {
-    const normalized = normalizeHighlightPillActions(nextActions);
-    setHighlightPillActions(normalized);
-    chrome.storage.local.set({ highlightPillActions: normalized } as LocalSettings);
-  }, []);
 
   const handleCopyActiveTabUrl = useCallback(
     async (_fallbackUrl: string): Promise<{ copiedHighlight?: boolean } | void> => {
@@ -1629,7 +1438,6 @@ export const App: React.FC = () => {
       /mac/i.test(navigator.platform || navigator.userAgent || '');
 
     const hasModalOrEditorOpen =
-      isSettingsOpen ||
       isScratchpadOpen ||
       isUrlEditorOpen ||
       Boolean(contextMenu) ||
@@ -1713,13 +1521,12 @@ export const App: React.FC = () => {
         if (!e.altKey && !e.shiftKey && e.key === ',') {
           if (!isUrlEditorOpen && !showEdgeTriggerPrompt && !activeReminderTarget) {
             e.preventDefault();
-            setIsSettingsOpen((prev) => !prev);
+            void openArcticSettingsPage();
             return;
           }
         }
         if (!e.altKey && !e.shiftKey && (keyLower === 'j' || e.key === '.')) {
           if (
-            !isSettingsOpen &&
             !isUrlEditorOpen &&
             !showEdgeTriggerPrompt &&
             !activeReminderTarget
@@ -1731,7 +1538,6 @@ export const App: React.FC = () => {
         }
         if (!e.altKey && !e.shiftKey && keyLower === 'l') {
           if (
-            !isSettingsOpen &&
             !isScratchpadOpen &&
             !showEdgeTriggerPrompt &&
             !activeReminderTarget
@@ -2098,7 +1904,6 @@ export const App: React.FC = () => {
     toggleMuteTab,
     toggleScratchpadOpen,
     triggerCopyActiveTabUrlShortcut,
-    isSettingsOpen,
     isScratchpadOpen,
     isUrlEditorOpen,
     contextMenu,
@@ -3187,11 +2992,7 @@ export const App: React.FC = () => {
   );
 
   const handleOpenSettings = useCallback(() => {
-    setIsSettingsOpen(true);
-  }, []);
-
-  const handleCloseSettings = useCallback(() => {
-    setIsSettingsOpen(false);
+    void openArcticSettingsPage();
   }, []);
 
   const discardedTabsCount = useMemo(() => {
@@ -4015,41 +3816,6 @@ export const App: React.FC = () => {
         onOpenSettings={handleOpenSettings}
         showMemorySaverBar={showMemorySaverBar}
         discardedTabsCount={discardedTabsCount}
-      />
-
-      {/* Settings & Appearance Modal */}
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        onClose={handleCloseSettings}
-        theme={theme}
-        colorTheme={colorTheme}
-        quickAccessDensity={quickAccessDensity}
-        tabsDensity={tabsDensity}
-        showMemorySaverBar={showMemorySaverBar}
-        edgeTriggerEnabled={edgeTriggerEnabled && hasEdgeHostPermission}
-        edgeTriggerMode={edgeTriggerMode}
-        tabPageFocusEnabled={tabPageFocusEnabled && hasEdgeHostPermission}
-        highlightPillEnabled={highlightPillEnabled && hasEdgeHostPermission}
-        highlightPillActions={highlightPillActions}
-        allFolders={allFolders}
-        activeFolderIds={activeFolderIds}
-        autoArchiveInterval={autoArchiveInterval}
-        onToggleTheme={toggleTheme}
-        onSelectThemeMode={handleSelectThemeMode}
-        onSelectColorTheme={handleSelectColorTheme}
-        onToggleQuickAccessDensity={handleToggleQuickAccessDensity}
-        onToggleTabsDensity={handleToggleTabsDensity}
-        onToggleMemorySaverBar={handleToggleMemorySaverBar}
-        onToggleEdgeTrigger={handleToggleEdgeTrigger}
-        onChangeEdgeTriggerMode={handleChangeEdgeTriggerMode}
-        onToggleTabPageFocus={handleToggleTabPageFocus}
-        onToggleHighlightPill={handleToggleHighlightPill}
-        onChangeHighlightPillActions={handleChangeHighlightPillActions}
-        onSelectQuickAccessFolder={setQuickAccessFolderId}
-        onSelectWorkspaceFolder={setWorkspaceFolderId}
-        onResetFolders={resetToDefaultFolders}
-        onSetAutoArchiveInterval={setAutoArchiveInterval}
-        onDiscardAllBackgroundTabs={discardAllBackgroundTabs}
       />
 
       {/* First-Time Edge Trigger Opt-In Confirmation Modal */}

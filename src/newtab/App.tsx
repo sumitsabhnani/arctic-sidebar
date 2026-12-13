@@ -17,6 +17,7 @@ import {
   Trash2,
   Settings,
   Command,
+  Keyboard,
   Zap,
   ExternalLink,
   Check
@@ -44,6 +45,7 @@ import {
   hasTextFragment,
   scrollToHighlightInTab
 } from '../sidepanel/utils/highlight';
+import { openArcticSettingsPage } from '../shared/openSettings';
 import {
   COLOR_THEMES,
   applyThemeToDocument,
@@ -803,32 +805,24 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         id: 'cmd-open-settings',
         type: 'command',
         title: 'Open Arctic Settings',
-        description: 'Configure Arctic theme, appearance, density, and folder mapping',
+        description: 'Open full-page Settings for theme, density, overlays, folders & shortcuts',
         commandCategory: 'Settings',
         icon: <Settings className="w-4 h-4 text-cyan-400" />,
         action: async () => {
-          const openSidePanelPromise = (async () => {
-            const cachedWinId = currentWindowIdRef.current ?? currentTabRef.current?.windowId;
-            if (typeof cachedWinId === 'number' && chrome?.sidePanel?.open) {
-              await chrome.sidePanel.open({ windowId: cachedWinId });
-              return true;
-            }
-            const win = await chrome?.windows?.getCurrent();
-            if (win?.id && chrome?.sidePanel?.open) {
-              await chrome.sidePanel.open({ windowId: win.id });
-              return true;
-            }
-            return false;
-          })().catch(() => false);
-
-          await chrome?.storage?.local?.set({ openArcticSettings: Date.now() });
-          try {
-            chrome.runtime?.sendMessage?.({ type: 'OPEN_ARCTIC_SETTINGS' });
-          } catch {
-            // ignore
-          }
-          await openSidePanelPromise;
+          await openArcticSettingsPage();
           showToast('Opened Arctic Settings');
+        }
+      },
+      {
+        id: 'cmd-keyboard-shortcuts',
+        type: 'command',
+        title: 'View Keyboard Shortcuts',
+        description: 'See all Arctic Sidebar, Command Bar, and global Chrome shortcuts',
+        commandCategory: 'Settings',
+        icon: <Keyboard className="w-4 h-4 text-cyan-400" />,
+        action: async () => {
+          await openArcticSettingsPage('shortcuts');
+          showToast('Opened Keyboard Shortcuts');
         }
       },
       {

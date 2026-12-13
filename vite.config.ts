@@ -50,6 +50,7 @@ export default defineConfig({
       input: {
         sidepanel: resolve(rootDir, 'sidepanel.html'),
         command: resolve(rootDir, 'command.html'),
+        settings: resolve(rootDir, 'settings.html'),
         background: resolve(rootDir, 'src/background/index.ts'),
         edgeTrigger: resolve(rootDir, 'src/content/edgeTrigger.ts'),
         highlightPill: resolve(rootDir, 'src/content/highlightPill.ts'),
