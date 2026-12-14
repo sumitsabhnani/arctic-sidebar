@@ -582,4 +582,55 @@ describe('QuickAccessGrid component', () => {
     fireEvent(githubTile, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
     expect(onOpenInNewTab).toHaveBeenCalledWith('https://github.com', { active: false });
   });
+
+  it('shows Mute Tab / Unmute Tab in tile context menu only when bound tab is audible or muted', () => {
+    const onOpenContextMenu = vi.fn();
+    const onToggleMuteTab = vi.fn();
+    const { rerender } = render(
+      <QuickAccessGrid
+        {...defaultProps}
+        onOpenContextMenu={onOpenContextMenu}
+        onToggleMuteTab={onToggleMuteTab}
+      />
+    );
+
+    // qa-1 (GitHub, tab 101) is bound, silent, and unmuted -> omits Mute Tab
+    fireEvent.contextMenu(screen.getByTitle(/GitHub/i));
+    const silentItems = onOpenContextMenu.mock.calls[0][1];
+    expect(
+      silentItems.some(
+        (item: { label: string }) => item.label === 'Mute Tab' || item.label === 'Unmute Tab'
+      )
+    ).toBe(false);
+
+    // qa-2 (YouTube, tab 102) is audible -> shows Mute Tab
+    onOpenContextMenu.mockClear();
+    fireEvent.contextMenu(screen.getByTitle(/YouTube/i));
+    const audibleItems = onOpenContextMenu.mock.calls[0][1];
+    const muteItem = audibleItems.find((item: { label: string }) => item.label === 'Mute Tab');
+    expect(muteItem).toBeDefined();
+    muteItem.action();
+    expect(onToggleMuteTab).toHaveBeenCalledWith(102);
+
+    // Muted silent tab -> shows Unmute Tab
+    onOpenContextMenu.mockClear();
+    rerender(
+      <QuickAccessGrid
+        {...defaultProps}
+        tabsByTabId={{
+          ...mockTabs,
+          101: {
+            ...mockTabs[101],
+            audible: false,
+            mutedInfo: { muted: true }
+          }
+        }}
+        onOpenContextMenu={onOpenContextMenu}
+        onToggleMuteTab={onToggleMuteTab}
+      />
+    );
+    fireEvent.contextMenu(screen.getByTitle(/GitHub/i));
+    const mutedItems = onOpenContextMenu.mock.calls[0][1];
+    expect(mutedItems.some((item: { label: string }) => item.label === 'Unmute Tab')).toBe(true);
+  });
 });

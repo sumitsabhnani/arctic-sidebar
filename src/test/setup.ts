@@ -3,6 +3,7 @@ import '@testing-library/jest-dom';
 import { createMockChrome } from './mockChrome';
 import { resetFaviconCacheForTests } from '../sidepanel/utils/faviconCache';
 import { resetThemeBootstrapForTests } from '../sidepanel/utils/theme';
+import { resetSidebarBootstrapForTests } from '../sidepanel/utils/sidebarBootstrap';
 
 export const mockChrome = createMockChrome();
 
@@ -76,6 +77,7 @@ beforeEach(() => {
   mockChrome.__resetAll();
   resetFaviconCacheForTests();
   resetThemeBootstrapForTests();
+  resetSidebarBootstrapForTests();
   globalThis.fetch = vi.fn().mockResolvedValue({
     ok: true,
     json: async () => ['', []]

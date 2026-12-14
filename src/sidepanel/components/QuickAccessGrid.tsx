@@ -127,7 +127,7 @@ export const QuickAccessGrid: React.FC<QuickAccessGridProps> = React.memo(({
     () => items.map((b) => b.id).join(','),
     [items]
   );
-  const flipResetKey = `${items[0]?.parentId ?? ''}:${densityMode}`;
+  const flipResetKey = `${activeSpaceId ?? ''}:${items[0]?.parentId ?? ''}:${densityMode}`;
   useFlipAnimation(gridRef, gridOrderSignature, flipResetKey);
 
   if (items.length === 0) {
@@ -426,7 +426,7 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
               }
             ]
           : []),
-        ...(binding && onToggleMuteTab
+        ...(binding && (isAudible || isMuted) && onToggleMuteTab
           ? [
               {
                 label: isMuted ? 'Unmute Tab' : 'Mute Tab',

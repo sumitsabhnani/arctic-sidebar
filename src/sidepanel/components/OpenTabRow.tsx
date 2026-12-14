@@ -472,11 +472,15 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
               }
             ]
           : []),
-        {
-          label: isMuted ? 'Unmute Tab' : 'Mute Tab',
-          icon: isMuted ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />,
-          action: () => onToggleMute(tab)
-        },
+        ...((isAudible || isMuted)
+          ? [
+              {
+                label: isMuted ? 'Unmute Tab' : 'Mute Tab',
+                icon: isMuted ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />,
+                action: () => onToggleMute(tab)
+              }
+            ]
+          : []),
         ...(!isActive && !isDiscarded && onDiscardTab
           ? [
               {

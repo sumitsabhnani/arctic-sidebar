@@ -1133,7 +1133,21 @@ html.dark .arctic-reminder-popover {
   --arctic-menu-enter-y: 5px;
 }
 
+@keyframes arctic-sidepanel-mount {
+  from {
+    opacity: 0.88;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+#root {
+  animation: arctic-sidepanel-mount 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @media (prefers-reduced-motion: reduce) {
+  #root,
   .animate-in,
   .arctic-context-menu,
   .arctic-clear-dropdown-menu,
