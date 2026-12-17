@@ -572,4 +572,61 @@ describe('BookmarkRow component', () => {
     fireEvent(unopenedRow, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
     expect(onOpenInNewTab).toHaveBeenCalledWith('https://docs.google.com', { active: false });
   });
+
+  it('shows Mute Tab / Unmute Tab in context menu only when bound tab is audible or muted', () => {
+    const onOpenContextMenu = vi.fn();
+    const onToggleMuteTab = vi.fn();
+    const silentTab = {
+      id: 501,
+      audible: false,
+      mutedInfo: { muted: false }
+    } as chrome.tabs.Tab;
+
+    const { rerender } = render(
+      <BookmarkRow
+        {...defaultProps}
+        boundTab={silentTab}
+        onOpenContextMenu={onOpenContextMenu}
+        onToggleMuteTab={onToggleMuteTab}
+      />
+    );
+
+    const row = screen.getByText('Google Docs').closest('[role="button"]')!;
+    fireEvent.contextMenu(row);
+    const silentItems = onOpenContextMenu.mock.calls[0][1];
+    expect(
+      silentItems.some(
+        (item: { label: string }) => item.label === 'Mute Tab' || item.label === 'Unmute Tab'
+      )
+    ).toBe(false);
+
+    onOpenContextMenu.mockClear();
+    rerender(
+      <BookmarkRow
+        {...defaultProps}
+        boundTab={{ id: 501, audible: true, mutedInfo: { muted: false } } as chrome.tabs.Tab}
+        onOpenContextMenu={onOpenContextMenu}
+        onToggleMuteTab={onToggleMuteTab}
+      />
+    );
+    fireEvent.contextMenu(row);
+    const audibleItems = onOpenContextMenu.mock.calls[0][1];
+    const muteItem = audibleItems.find((item: { label: string }) => item.label === 'Mute Tab');
+    expect(muteItem).toBeDefined();
+    muteItem.action();
+    expect(onToggleMuteTab).toHaveBeenCalledWith(501);
+
+    onOpenContextMenu.mockClear();
+    rerender(
+      <BookmarkRow
+        {...defaultProps}
+        boundTab={{ id: 501, audible: false, mutedInfo: { muted: true } } as chrome.tabs.Tab}
+        onOpenContextMenu={onOpenContextMenu}
+        onToggleMuteTab={onToggleMuteTab}
+      />
+    );
+    fireEvent.contextMenu(row);
+    const mutedItems = onOpenContextMenu.mock.calls[0][1];
+    expect(mutedItems.some((item: { label: string }) => item.label === 'Unmute Tab')).toBe(true);
+  });
 });

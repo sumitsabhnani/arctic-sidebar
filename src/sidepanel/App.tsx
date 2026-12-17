@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import { useBookmarks } from './hooks/useBookmarks';
 import { useTabBindings } from './hooks/useTabBindings';
 import { Header } from './components/Header';
@@ -27,6 +27,10 @@ import {
   persistThemeBootstrap,
   readThemeBootstrap
 } from './utils/theme';
+import {
+  persistSidebarBootstrap,
+  readSidebarBootstrap
+} from './utils/sidebarBootstrap';
 import { openArcticSettingsPage } from '../shared/openSettings';
 import {
   getEffectiveTabUrl,
@@ -117,9 +121,10 @@ export const App: React.FC = () => {
     moveBookmarks,
     insertOptimisticBookmarks,
     loading
-  } = useBookmarks();
+  } = useBookmarks({ includeAllFolders: false, enableBootstrap: true });
 
   const {
+    flushTabBindingsBootstrap,
     bindingsByBookmarkId,
     bookmarkIdByTabId,
     tabsByTabId,
@@ -167,7 +172,7 @@ export const App: React.FC = () => {
     updateBookmarkBindingUrl,
     fileAccessNoticeVisible,
     dismissFileAccessNotice
-  } = useTabBindings(activeSpaceId);
+  } = useTabBindings(activeSpaceId, { enableBootstrap: true });
 
   // Cross-Device Scratchpad (text state is isolated inside ScratchpadPanel so keystrokes never re-render App)
   const [isScratchpadOpen, setIsScratchpadOpen] = useState<boolean>(false);
@@ -213,10 +218,19 @@ export const App: React.FC = () => {
     handleSidebarCancel: handleSidebarUrlEditorCancel,
     renderFocusProxy
   } = useUrlEditorBridge({ theme, colorTheme });
-  const [quickAccessDensity, setQuickAccessDensity] = useState<'relaxed' | 'compact'>('relaxed');
-  const [tabsDensity, setTabsDensity] = useState<'relaxed' | 'compact'>('compact');
-  const [showMemorySaverBar, setShowMemorySaverBar] = useState<boolean>(false);
-  const [edgeTriggerEnabled, setEdgeTriggerEnabled] = useState<boolean>(false);
+  const initialUiBootstrap = readSidebarBootstrap();
+  const [quickAccessDensity, setQuickAccessDensity] = useState<'relaxed' | 'compact'>(
+    () => initialUiBootstrap?.quickAccessDensity || 'relaxed'
+  );
+  const [tabsDensity, setTabsDensity] = useState<'relaxed' | 'compact'>(
+    () => initialUiBootstrap?.tabsDensity || 'compact'
+  );
+  const [showMemorySaverBar, setShowMemorySaverBar] = useState<boolean>(
+    () => Boolean(initialUiBootstrap?.showMemorySaverBar)
+  );
+  const [edgeTriggerEnabled, setEdgeTriggerEnabled] = useState<boolean>(
+    () => Boolean(initialUiBootstrap?.edgeTriggerEnabled)
+  );
   const [tabPageFocusEnabled, setTabPageFocusEnabled] = useState<boolean>(true);
   const [highlightsByBookmarkId, setHighlightsByBookmarkId] = useState<
     Record<string, StoredHighlightMeta>
@@ -225,7 +239,9 @@ export const App: React.FC = () => {
   const [showPageFocusPermissionHint, setShowPageFocusPermissionHint] = useState<boolean>(false);
   const [hasEdgeHostPermission, setHasEdgeHostPermission] = useState<boolean>(false);
   const lastForwardedKeyAtRef = React.useRef<number>(0);
-  const [sidebarDockSide, setSidebarDockSide] = useState<'left' | 'right'>('left');
+  const [sidebarDockSide, setSidebarDockSide] = useState<'left' | 'right'>(
+    () => initialUiBootstrap?.sidebarDockSide || 'left'
+  );
   const [showEdgeTriggerPrompt, setShowEdgeTriggerPrompt] = useState<boolean>(false);
   const sidePanelWindowIdRef = React.useRef<number | null>(null);
   const isClosingPanelRef = React.useRef<boolean>(false);
@@ -241,6 +257,9 @@ export const App: React.FC = () => {
   const prevSidebarActiveTabIdRef = React.useRef<number | null | undefined>(undefined);
   const pendingBookmarkScrollIdRef = React.useRef<string | null>(null);
   const activateSpaceMruTabRef = React.useRef<((spaceId: string) => Promise<void>) | null>(null);
+  const prevRenderedSpaceIdRef = React.useRef<string>(activeSpaceId);
+  const spaceSwitchDirRef = React.useRef<1 | -1>(1);
+  const spaceSwitchAnimsRef = React.useRef<Animation[]>([]);
 
   // Section Collapsed States
   const [collapsedSections, setCollapsedSections] = useState<{
@@ -248,12 +267,14 @@ export const App: React.FC = () => {
     workspace: boolean;
     workspaceBySpaceId?: Record<string, boolean>;
     todayTabs: boolean;
-  }>({
-    quickAccess: false,
-    workspace: false,
-    workspaceBySpaceId: {},
-    todayTabs: false
-  });
+  }>(() =>
+    initialUiBootstrap?.collapsedSections || {
+      quickAccess: false,
+      workspace: false,
+      workspaceBySpaceId: {},
+      todayTabs: false
+    }
+  );
 
   const isActiveSpaceCollapsed =
     collapsedSections.workspaceBySpaceId !== undefined
@@ -602,9 +623,29 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  // Keep synchronous localStorage UI bootstrap warm so reopening from minimized renders Frame 0 hydrated
+  useEffect(() => {
+    persistSidebarBootstrap({
+      quickAccessDensity,
+      tabsDensity,
+      showMemorySaverBar,
+      edgeTriggerEnabled,
+      sidebarDockSide,
+      collapsedSections
+    });
+  }, [
+    quickAccessDensity,
+    tabsDensity,
+    showMemorySaverBar,
+    edgeTriggerEnabled,
+    sidebarDockSide,
+    collapsedSections
+  ]);
+
   // @chrome-workaround(sidepanel-close-and-visibility): Coordinate side panel closing via port/messages + window.close() until chrome.sidePanel.close() and onOpened/onClosed events are universally available
   const prepareAndCloseSidePanel = useCallback(async (injectIntoOpenTabs: boolean) => {
     isClosingPanelRef.current = true;
+    flushTabBindingsBootstrap();
     let winId = sidePanelWindowIdRef.current;
     if (typeof winId !== 'number' && chrome?.windows?.getCurrent) {
       try {
@@ -649,7 +690,7 @@ export const App: React.FC = () => {
     if (typeof window !== 'undefined' && typeof window.close === 'function') {
       window.close();
     }
-  }, []);
+  }, [flushTabBindingsBootstrap]);
 
   const handleHideSidebarClick = useCallback(() => {
     if (edgeTriggerEnabled && hasEdgeHostPermission) {
@@ -2951,12 +2992,70 @@ export const App: React.FC = () => {
 
   const handleSelectSpace = useCallback(
     async (spaceId: string) => {
+      if (spaceId === activeSpaceId) return;
+      const currentSpaces = spacesRef.current;
+      const prevIdx = currentSpaces.findIndex((s) => s.id === activeSpaceId);
+      const nextIdx = currentSpaces.findIndex((s) => s.id === spaceId);
+      spaceSwitchDirRef.current =
+        prevIdx !== -1 && nextIdx !== -1 && nextIdx < prevIdx ? -1 : 1;
+
       const selectPromise = selectSpace(spaceId);
-      await activateSpaceMruTab(spaceId);
-      await selectPromise;
+      const mruPromise = activateSpaceMruTab(spaceId);
+      await Promise.all([selectPromise, mruPromise]);
     },
-    [activateSpaceMruTab, selectSpace]
+    [activeSpaceId, activateSpaceMruTab, selectSpace]
   );
+
+  // Smooth directional compositor glide & scroll reset on Active Space switch
+  useLayoutEffect(() => {
+    if (prevRenderedSpaceIdRef.current === activeSpaceId) return;
+    prevRenderedSpaceIdRef.current = activeSpaceId;
+
+    if (mainScrollRef.current) {
+      mainScrollRef.current.scrollTop = 0;
+    }
+    if (quickAccessScrollRef.current) {
+      quickAccessScrollRef.current.scrollTop = 0;
+    }
+
+    for (const anim of spaceSwitchAnimsRef.current) {
+      try {
+        anim.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    spaceSwitchAnimsRef.current = [];
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (prefersReducedMotion) return;
+
+    const dx = spaceSwitchDirRef.current * 6;
+    const targets = [quickAccessScrollRef.current, mainScrollRef.current].filter(
+      (el): el is HTMLDivElement => Boolean(el && typeof el.animate === 'function')
+    );
+
+    for (const el of targets) {
+      try {
+        const anim = el.animate(
+          [
+            { opacity: 0.62, transform: `translate3d(${dx}px, 0, 0)` },
+            { opacity: 1, transform: 'translate3d(0, 0, 0)' }
+          ],
+          {
+            duration: 155,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)'
+          }
+        );
+        spaceSwitchAnimsRef.current.push(anim);
+      } catch {
+        // Ignore environments without Web Animations API
+      }
+    }
+  }, [activeSpaceId]);
 
   const handleCreateNewTabInActiveSpace = useCallback(() => {
     createNewTab(undefined, activeSpaceId);

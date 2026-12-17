@@ -30,6 +30,10 @@ import {
   removePersistedBindings,
   upsertPersistedBindings
 } from '../utils/reconcileBindings';
+import {
+  persistSidebarBootstrap,
+  readSidebarBootstrap
+} from '../utils/sidebarBootstrap';
 
 export { isArcticCommandTab };
 
@@ -174,30 +178,63 @@ function areNumberStringMapsEqual(
   return true;
 }
 
-export function useTabBindings(activeSpaceId: string = 'home') {
-  const [bindingsByBookmarkId, setBindingsByBookmarkId] = useState<Record<string, TabBinding>>({});
-  const [bookmarkIdByTabId, setBookmarkIdByTabId] = useState<Record<number, string>>({});
-  const bindingsByBookmarkIdRef = useRef<Record<string, TabBinding>>({});
+export interface UseTabBindingsOptions {
+  enableBootstrap?: boolean;
+}
+
+export function useTabBindings(
+  activeSpaceId: string = 'home',
+  hookOptions?: UseTabBindingsOptions
+) {
+  const enableBootstrap = hookOptions?.enableBootstrap === true;
+  const initialBootstrap = enableBootstrap ? readSidebarBootstrap() : null;
+  const hasWarmTabsBootstrap = Boolean(
+    initialBootstrap &&
+      Array.isArray(initialBootstrap.windowTabs) &&
+      initialBootstrap.windowTabs.length > 0
+  );
+  const isBootstrapBindingsOnlyRef = useRef<boolean>(hasWarmTabsBootstrap);
+  const isBootstrapTabSpacesOnlyRef = useRef<boolean>(hasWarmTabsBootstrap);
+  const isBootstrapActiveTabOnlyRef = useRef<boolean>(hasWarmTabsBootstrap);
+  const hasCompletedLiveInitRef = useRef<boolean>(false);
+
+  const [bindingsByBookmarkId, setBindingsByBookmarkId] = useState<Record<string, TabBinding>>(
+    () => (hasWarmTabsBootstrap && initialBootstrap?.bindingsByBookmarkId ? initialBootstrap.bindingsByBookmarkId : {})
+  );
+  const [bookmarkIdByTabId, setBookmarkIdByTabId] = useState<Record<number, string>>(
+    () => (hasWarmTabsBootstrap && initialBootstrap?.bookmarkIdByTabId ? initialBootstrap.bookmarkIdByTabId : {})
+  );
+  const bindingsByBookmarkIdRef = useRef<Record<string, TabBinding>>(bindingsByBookmarkId);
   bindingsByBookmarkIdRef.current = bindingsByBookmarkId;
-  const bookmarkIdByTabIdRef = useRef<Record<number, string>>({});
+  const bookmarkIdByTabIdRef = useRef<Record<number, string>>(bookmarkIdByTabId);
   bookmarkIdByTabIdRef.current = bookmarkIdByTabId;
   const unpinnedTabIdsRef = useRef<Set<number>>(new Set());
   const unpinnedBookmarkIdsRef = useRef<Set<string>>(new Set());
-  const [activeTabId, setActiveTabIdState] = useState<number | null>(null);
-  const activeTabIdRef = useRef<number | null>(null);
+  const [activeTabId, setActiveTabIdState] = useState<number | null>(() =>
+    hasWarmTabsBootstrap && typeof initialBootstrap?.activeTabId === 'number'
+      ? initialBootstrap.activeTabId
+      : null
+  );
+  const activeTabIdRef = useRef<number | null>(activeTabId);
   activeTabIdRef.current = activeTabId;
   const [suppressActiveTabAutoScroll, setSuppressActiveTabAutoScroll] = useState<boolean>(false);
   const closingActiveTabSuppressUntilRef = useRef<number>(0);
   const suppressedCloseTargetTabIdRef = useRef<number | null>(null);
-  const [windowTabs, setWindowTabs] = useState<chrome.tabs.Tab[]>([]);
-  const windowTabsRef = useRef<chrome.tabs.Tab[]>([]);
+  const [windowTabs, setWindowTabs] = useState<chrome.tabs.Tab[]>(() =>
+    hasWarmTabsBootstrap && initialBootstrap?.windowTabs ? initialBootstrap.windowTabs : []
+  );
+  const windowTabsRef = useRef<chrome.tabs.Tab[]>(windowTabs);
   windowTabsRef.current = windowTabs;
-  const [isInitialTabsLoaded, setIsInitialTabsLoaded] = useState<boolean>(false);
-  const [tabSpaceByTabId, setTabSpaceByTabId] = useState<Record<number, string>>({});
-  const tabSpaceByTabIdRef = useRef<Record<number, string>>({});
+  const [isInitialTabsLoaded, setIsInitialTabsLoaded] = useState<boolean>(() => hasWarmTabsBootstrap);
+  const [tabSpaceByTabId, setTabSpaceByTabId] = useState<Record<number, string>>(() =>
+    hasWarmTabsBootstrap && initialBootstrap?.tabSpaceByTabId ? initialBootstrap.tabSpaceByTabId : {}
+  );
+  const tabSpaceByTabIdRef = useRef<Record<number, string>>(tabSpaceByTabId);
   tabSpaceByTabIdRef.current = tabSpaceByTabId;
-  const [customTabTitles, setCustomTabTitles] = useState<Record<number, string>>({});
-  const customTabTitlesRef = useRef<Record<number, string>>({});
+  const [customTabTitles, setCustomTabTitles] = useState<Record<number, string>>(() =>
+    hasWarmTabsBootstrap && initialBootstrap?.customTabTitles ? initialBootstrap.customTabTitles : {}
+  );
+  const customTabTitlesRef = useRef<Record<number, string>>(customTabTitles);
   customTabTitlesRef.current = customTabTitles;
   const [autoArchiveInterval, setAutoArchiveIntervalState] = useState<'never' | '12h' | '24h' | '7d'>('24h');
   const currentWindowIdRef = useRef<number | null>(null);
@@ -256,6 +293,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
           setSuppressActiveTabAutoScroll(false);
         }
       }
+      isBootstrapActiveTabOnlyRef.current = false;
       activeTabIdRef.current = resolved;
       setActiveTabIdState(resolved);
     },
@@ -286,6 +324,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
       const prev = tabSpaceByTabIdRef.current;
       const next = updater(prev);
       if (next === prev || areNumberStringMapsEqual(prev, next)) return;
+      isBootstrapTabSpacesOnlyRef.current = false;
       tabSpaceByTabIdRef.current = next;
       setTabSpaceByTabId(next);
       if (persist && chrome?.storage?.local?.set) {
@@ -304,6 +343,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
       const hasBindings = payload.bindingsByBookmarkId !== undefined;
       const hasByTab = payload.bookmarkIdByTabId !== undefined;
       if (!hasBindings && !hasByTab) return;
+      isBootstrapBindingsOnlyRef.current = false;
 
       const entry = {
         hasBindings,
@@ -354,7 +394,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
   }, []);
 
   useEffect(() => {
-    if (typeof activeTabId === 'number') {
+    if (typeof activeTabId === 'number' && !isBootstrapActiveTabOnlyRef.current) {
       recordTabActivation(activeTabId);
     }
   }, [activeTabId, recordTabActivation]);
@@ -476,6 +516,8 @@ export function useTabBindings(activeSpaceId: string = 'home') {
         const active = tabs.find((t) => t.active);
         if (active?.id) {
           setActiveTabId(active.id);
+        } else if (isBootstrapActiveTabOnlyRef.current) {
+          setActiveTabId(null);
         }
       }
     } catch (err) {
@@ -582,15 +624,22 @@ export function useTabBindings(activeSpaceId: string = 'home') {
         ).catch(() => {});
       }
 
-      // Re-merge with latest in-memory refs so a concurrent reconcileTabsWithBookmarks / handleRowClick is never overwritten
-      const mergedBindings: Record<string, TabBinding> = {
-        ...bindings,
-        ...bindingsByBookmarkIdRef.current
-      };
-      const mergedByTab: Record<number, string> = {
-        ...byTab,
-        ...bookmarkIdByTabIdRef.current
-      };
+      // Re-merge with latest in-memory refs only when a live mutation occurred in this session
+      // (never overlay stale pre-mount bootstrap bindings onto authoritative storage.session)
+      const useSessionDirectly = isBootstrapBindingsOnlyRef.current;
+      isBootstrapBindingsOnlyRef.current = false;
+      const mergedBindings: Record<string, TabBinding> = useSessionDirectly
+        ? { ...bindings }
+        : {
+            ...bindings,
+            ...bindingsByBookmarkIdRef.current
+          };
+      const mergedByTab: Record<number, string> = useSessionDirectly
+        ? { ...byTab }
+        : {
+            ...byTab,
+            ...bookmarkIdByTabIdRef.current
+          };
 
       let dirty = false;
       const cleanBindings: Record<string, TabBinding> = {};
@@ -635,10 +684,14 @@ export function useTabBindings(activeSpaceId: string = 'home') {
       }
 
       // Prune dead tab spaces while preserving concurrent in-memory assignments
-      const existingSpaces: Record<number, string> = {
-        ...((localData.tabSpaceByTabId as Record<number, string>) || {}),
-        ...tabSpaceByTabIdRef.current
-      };
+      const useLocalTabSpacesDirectly = isBootstrapTabSpacesOnlyRef.current;
+      isBootstrapTabSpacesOnlyRef.current = false;
+      const existingSpaces: Record<number, string> = useLocalTabSpacesDirectly
+        ? { ...((localData.tabSpaceByTabId as Record<number, string>) || {}) }
+        : {
+            ...((localData.tabSpaceByTabId as Record<number, string>) || {}),
+            ...tabSpaceByTabIdRef.current
+          };
       const liveInWindowSet = new Set(
         windowTabsRef.current
           .map((t) => t.id)
@@ -933,14 +986,18 @@ export function useTabBindings(activeSpaceId: string = 'home') {
           const sessionByTab =
             (session.bookmarkIdByTabId as Record<number, string>) || {};
 
-          const currentBindings: Record<string, TabBinding> = {
-            ...sessionBindings,
-            ...bindingsByBookmarkIdRef.current
-          };
-          const currentByTab: Record<number, string> = {
-            ...sessionByTab,
-            ...bookmarkIdByTabIdRef.current
-          };
+          const currentBindings: Record<string, TabBinding> = isBootstrapBindingsOnlyRef.current
+            ? { ...sessionBindings }
+            : {
+                ...sessionBindings,
+                ...bindingsByBookmarkIdRef.current
+              };
+          const currentByTab: Record<number, string> = isBootstrapBindingsOnlyRef.current
+            ? { ...sessionByTab }
+            : {
+                ...sessionByTab,
+                ...bookmarkIdByTabIdRef.current
+              };
 
           const result = reconcileTabsAndBookmarksState({
             bookmarkNodes,
@@ -997,6 +1054,7 @@ export function useTabBindings(activeSpaceId: string = 'home') {
   useEffect(() => {
     isMountedRef.current = true;
     Promise.all([refreshWindowTabs(), loadSessionState()]).finally(() => {
+      hasCompletedLiveInitRef.current = true;
       if (isMountedRef.current) {
         setIsInitialTabsLoaded(true);
       }
@@ -3508,7 +3566,39 @@ export function useTabBindings(activeSpaceId: string = 'home') {
     [writeSessionBindingsPayload]
   );
 
+  const flushTabBindingsBootstrap = useCallback(() => {
+    if (!enableBootstrap) return;
+    persistSidebarBootstrap({
+      windowId: currentWindowIdRef.current,
+      activeTabId: activeTabIdRef.current,
+      windowTabs: windowTabsRef.current,
+      bindingsByBookmarkId: bindingsByBookmarkIdRef.current,
+      bookmarkIdByTabId: bookmarkIdByTabIdRef.current,
+      tabSpaceByTabId: tabSpaceByTabIdRef.current,
+      customTabTitles: customTabTitlesRef.current
+    });
+  }, [enableBootstrap]);
+
+  useEffect(() => {
+    if (!enableBootstrap || !isInitialTabsLoaded || !hasCompletedLiveInitRef.current) return;
+    const timer = setTimeout(() => {
+      flushTabBindingsBootstrap();
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [
+    enableBootstrap,
+    isInitialTabsLoaded,
+    activeTabId,
+    windowTabs,
+    bindingsByBookmarkId,
+    bookmarkIdByTabId,
+    tabSpaceByTabId,
+    customTabTitles,
+    flushTabBindingsBootstrap
+  ]);
+
   return {
+    flushTabBindingsBootstrap,
     bindingsByBookmarkId,
     bookmarkIdByTabId,
     tabsByTabId,

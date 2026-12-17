@@ -1317,4 +1317,385 @@ describe('useBookmarks hook', () => {
       await movePromise;
     });
   });
+
+  it('syncs Home and non-Home space renames across machines with different local bookmark folder IDs via storage.sync without echoing or corrupting folderIds', async () => {
+    // Machine A state: Home (folder '12') & Work (folder '20')
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [{ id: '11', title: 'Quick Access', children: [] }]
+                  },
+                  {
+                    id: '20',
+                    title: 'Work',
+                    children: [
+                      { id: '21', title: 'Quick Access', children: [] },
+                      { id: 'bm-work-a', title: 'Roadmap', url: 'https://roadmap.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({});
+    mockChrome.__setSyncStorage({});
+
+    const machineA = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const machineAWorkId = machineA.result.current.spaces.find((s) => s.name === 'Work')!.id;
+
+    // Machine A renames Home -> Main and Work -> Platform
+    await act(async () => {
+      await machineA.result.current.renameSpace('home', 'Main');
+      await machineA.result.current.renameSpace(machineAWorkId, 'Platform');
+    });
+
+    const syncedPayload = { ...mockChrome.__getSyncStorage() };
+    expect(Array.isArray(syncedPayload.spaces)).toBe(true);
+    // Synced payload must NOT leak device-local folderIds
+    for (const entry of syncedPayload.spaces as Array<Record<string, unknown>>) {
+      expect(entry.folderId).toBeUndefined();
+      expect(entry.quickAccessFolderId).toBeUndefined();
+    }
+    machineA.unmount();
+
+    // Now simulate Machine B with DIFFERENT local bookmark IDs ('52' for Home, '60' for Work) and older local storage
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '50',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '52',
+                    title: 'Home',
+                    children: [{ id: '51', title: 'Quick Access', children: [] }]
+                  },
+                  {
+                    id: '60',
+                    title: 'Work',
+                    children: [
+                      { id: '61', title: 'Quick Access', children: [] },
+                      { id: 'bm-work-b', title: 'Roadmap', url: 'https://roadmap.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({
+      spaces: [
+        { id: 'home', name: 'Home', folderId: '52', quickAccessFolderId: '51', icon: 'home' },
+        { id: 'space-60', name: 'Work', folderId: '60', quickAccessFolderId: '61', icon: 'briefcase' }
+      ],
+      spacesUpdatedAt: 100,
+      activeSpaceId: 'space-60',
+      tabSpaceByTabId: { 777: 'space-60' }
+    });
+    mockChrome.__setSyncStorage(syncedPayload);
+
+    vi.mocked(chrome.storage.sync.set).mockClear();
+
+    const machineB = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Machine B adopts synced names & aligned space ID while preserving its own local folderIds ('52', '60')
+    expect(machineB.result.current.spaces).toEqual([
+      expect.objectContaining({
+        id: 'home',
+        name: 'Main',
+        folderId: '52',
+        quickAccessFolderId: '51'
+      }),
+      expect.objectContaining({
+        id: machineAWorkId,
+        name: 'Platform',
+        folderId: '60',
+        quickAccessFolderId: '61'
+      })
+    ]);
+    expect(machineB.result.current.activeSpaceId).toBe(machineAWorkId);
+    expect(
+      (mockChrome.__getLocalStorage().tabSpaceByTabId as Record<number, string>)[777]
+    ).toBe(machineAWorkId);
+    // Machine B must NOT echo redundant storage.sync.set back
+    expect(chrome.storage.sync.set).not.toHaveBeenCalled();
+
+    // Live storage.sync update arriving while Machine B's Side Panel is already open
+    await act(async () => {
+      await chrome.storage.sync.set({
+        spaces: [
+          { id: 'home', name: 'HQ', icon: 'home', prevName: 'Main' },
+          { id: machineAWorkId, name: 'Core Infra', icon: 'code', prevName: 'Platform' }
+        ],
+        spacesUpdatedAt: Number(syncedPayload.spacesUpdatedAt) + 5000
+      });
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    expect(machineB.result.current.spaces.map((s) => ({ id: s.id, name: s.name, folderId: s.folderId }))).toEqual([
+      { id: 'home', name: 'HQ', folderId: '52' },
+      { id: machineAWorkId, name: 'Core Infra', folderId: '60' }
+    ]);
+    machineB.unmount();
+  });
+
+  it('preserves synced space names on a fresh Machine B install without spawning a duplicate Home folder or clobbering storage.sync', async () => {
+    // Bookmarks already synced from Machine A where Home was renamed to "Personal Hub"
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '80',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '82',
+                    title: 'Personal Hub',
+                    children: [
+                      { id: '81', title: 'Quick Access', children: [] },
+                      { id: 'bm-hub', title: 'Mail', url: 'https://mail.example.com' }
+                    ]
+                  },
+                  {
+                    id: '90',
+                    title: 'Client Ops',
+                    children: [{ id: '91', title: 'Quick Access', children: [] }]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    // Fresh install on Machine B: storage.local is completely empty, storage.sync has Machine A's spaces
+    mockChrome.__setLocalStorage({});
+    mockChrome.__setSyncStorage({
+      spaces: [
+        { id: 'home', name: 'Personal Hub', icon: 'home', prevName: 'Home' },
+        { id: 'space-client', name: 'Client Ops', icon: 'briefcase' }
+      ],
+      spacesUpdatedAt: 1700000000000
+    });
+
+    vi.mocked(chrome.storage.sync.set).mockClear();
+
+    const { result } = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(result.current.spaces).toHaveLength(2);
+    expect(result.current.spaces[0]).toEqual(
+      expect.objectContaining({
+        id: 'home',
+        name: 'Personal Hub',
+        folderId: '82',
+        quickAccessFolderId: '81'
+      })
+    );
+    expect(result.current.spaces[1]).toEqual(
+      expect.objectContaining({
+        id: 'space-client',
+        name: 'Client Ops',
+        folderId: '90',
+        quickAccessFolderId: '91'
+      })
+    );
+    // Did NOT spawn an extra 'Home' folder under Arctic
+    const arcticChildren = await chrome.bookmarks.getChildren('80');
+    expect(arcticChildren.map((c) => c.title)).toEqual(['Personal Hub', 'Client Ops']);
+    // Did NOT overwrite storage.sync with default 'Home'
+    expect(chrome.storage.sync.set).not.toHaveBeenCalled();
+  });
+
+  it('adopts Chrome Bookmarks Sync folder title renames on Arctic folders for both Home and non-Home spaces', async () => {
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [{ id: '11', title: 'Quick Access', children: [] }]
+                  },
+                  {
+                    id: '20',
+                    title: 'Work',
+                    children: [
+                      { id: '21', title: 'Quick Access', children: [] },
+                      { id: 'bm-work-a', title: 'Roadmap', url: 'https://roadmap.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({});
+    mockChrome.__setSyncStorage({});
+
+    const { result } = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(result.current.spaces.map((s) => s.name)).toEqual(['Home', 'Work']);
+
+    // Simulate Chrome Bookmarks Sync renaming folders '12' and '20' externally
+    await act(async () => {
+      await chrome.bookmarks.update('12', { title: 'Basecamp' });
+      await chrome.bookmarks.update('20', { title: 'Studio' });
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    expect(result.current.spaces.map((s) => ({ id: s.id, name: s.name }))).toEqual([
+      { id: 'home', name: 'Basecamp' },
+      expect.objectContaining({ name: 'Studio' })
+    ]);
+  });
+
+  it('switches activeSpaceId, workspaceNode, and quickAccessNode synchronously in frame 0 without torn intermediate frames or bookmark IPC roundtrips', async () => {
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      {
+                        id: '11',
+                        title: 'Quick Access',
+                        children: [{ id: 'qa-home', title: 'Home QA', url: 'https://home-qa.example.com' }]
+                      },
+                      { id: 'bm-home', title: 'Home Doc', url: 'https://home.example.com' }
+                    ]
+                  },
+                  {
+                    id: '20',
+                    title: 'Engineering',
+                    children: [
+                      {
+                        id: '21',
+                        title: 'Quick Access',
+                        children: [{ id: 'qa-eng', title: 'Eng QA', url: 'https://eng-qa.example.com' }]
+                      },
+                      { id: 'bm-eng', title: 'Eng Doc', url: 'https://eng.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({});
+    mockChrome.__setSyncStorage({});
+
+    const { result } = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const engSpace = result.current.spaces.find((s) => s.name === 'Engineering')!;
+    expect(engSpace).toBeDefined();
+
+    vi.mocked(chrome.bookmarks.getSubTree).mockClear();
+    vi.mocked(chrome.bookmarks.getChildren).mockClear();
+
+    // Hold storage.local.set open to verify state already switched synchronously before any IPC resolves
+    let finishStorageSet!: () => void;
+    const origSet = chrome.storage.local.set;
+    const setSpy = vi.spyOn(chrome.storage.local, 'set').mockImplementation(
+      (items: Record<string, unknown>) =>
+        new Promise<void>((resolve) => {
+          finishStorageSet = () => {
+            void origSet(items).then(() => resolve());
+          };
+        }) as unknown as Promise<void>
+    );
+
+    let selectPromise!: Promise<void>;
+    act(() => {
+      selectPromise = result.current.selectSpace(engSpace.id);
+    });
+
+    // Synchronously updated in one atomic batch with zero torn state!
+    expect(result.current.activeSpaceId).toBe(engSpace.id);
+    expect(result.current.workspaceNode?.id).toBe('20');
+    expect(result.current.quickAccessNode?.id).toBe('21');
+    expect(result.current.activeFolderIds.workspaceId).toBe('20');
+    expect(result.current.activeFolderIds.quickAccessId).toBe('21');
+    expect(result.current.allSpaceBookmarkNodes.map((n) => n.id)).toEqual(['21', '20', '11', '12']);
+
+    setSpy.mockRestore();
+    await act(async () => {
+      finishStorageSet();
+      await selectPromise;
+    });
+
+    // Zero chrome.bookmarks IPC calls executed on cached space switch
+    expect(chrome.bookmarks.getSubTree).not.toHaveBeenCalled();
+    expect(chrome.bookmarks.getChildren).not.toHaveBeenCalled();
+  });
 });

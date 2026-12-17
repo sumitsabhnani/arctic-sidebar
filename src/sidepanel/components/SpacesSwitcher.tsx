@@ -235,7 +235,7 @@ export const SpacesSwitcher: React.FC<SpacesSwitcherProps> = React.memo(({
               data-tooltip="Scratchpad (Quick notes synced across devices)"
               title="Scratchpad (Quick notes synced across devices)"
               onClick={onToggleScratchpad}
-              className={`relative p-1.5 rounded-xl transition-all ${
+              className={`relative p-1.5 rounded-xl border border-transparent transition-[background-color,border-color,color,box-shadow] duration-150 ${
                 isScratchpadOpen
                   ? 'theme-active-card theme-accent-text'
                   : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-black/5 dark:hover:bg-white/10'
@@ -280,11 +280,11 @@ export const SpacesSwitcher: React.FC<SpacesSwitcherProps> = React.memo(({
                     onDropItemToSpace?.(data as { type: string; [key: string]: unknown }, space.folderId);
                   }
                 }}
-                className={`group relative flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs transition-all duration-150 flex-1 min-w-0 ${
+                className={`group relative flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-transparent font-medium text-xs transition-[background-color,border-color,color,box-shadow,transform] duration-150 ease-out flex-1 min-w-0 ${
                   isDragOver
                     ? 'theme-drag-over-inside scale-105'
                     : isActive
-                    ? 'theme-active-card text-zinc-900 dark:text-white font-semibold shadow-sm'
+                    ? 'theme-active-card text-zinc-900 dark:text-white shadow-sm'
                     : 'text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
                 }`}
               >

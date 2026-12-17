@@ -41,6 +41,7 @@ import {
   focusActiveMediaOrPageInTab,
   isInjectableWebUrl
 } from '../sidepanel/utils/tabPageFocus';
+import { reconcileSyncedSpacesInBackground } from '../sidepanel/utils/spaceSync';
 import {
   buildHighlightUrl,
   collectBookmarkSubtreeIds,
@@ -94,6 +95,9 @@ export async function handleInstalled(): Promise<void> {
     }
   }
 
+  // Reconcile cross-machine synced space names before binding/script sync
+  await reconcileSyncedSpacesInBackground();
+
   // Reconcile scratchpad backup bookmark & storage on install / update
   await reconcileScratchpadStorageAndBookmark();
 
@@ -124,6 +128,9 @@ export async function handleStartup(): Promise<void> {
       // ignore
     }
   }
+
+  // Reconcile cross-machine synced space names before binding/script sync
+  await reconcileSyncedSpacesInBackground();
 
   // Reconcile scratchpad backup bookmark & storage on startup
   await reconcileScratchpadStorageAndBookmark();
@@ -946,6 +953,13 @@ if (chrome.storage && chrome.storage.onChanged) {
       void syncHighlightPillContentScript(enabled);
     }
     if (
+      areaName === 'sync' &&
+      (changes.spaces !== undefined || changes.spacesUpdatedAt !== undefined) &&
+      sidePanelPorts.size === 0
+    ) {
+      void reconcileSyncedSpacesInBackground();
+    }
+    if (
       areaName === 'local' &&
       (changes.activeSpaceId !== undefined ||
         changes.spaces !== undefined ||
@@ -1271,8 +1285,10 @@ async function resolveActiveSpaceBookmarkTrees(): Promise<{
 }
 
 export async function getEdgeRailDataForWindow(
-  windowId: number | null
+  windowId: number | null,
+  options?: { fastCacheOnly?: boolean }
 ): Promise<EdgeRailData> {
+  const fastCacheOnly = options?.fastCacheOnly === true;
   try {
     const [
       { qaBookmarks, spaceNodes, spaceName, activeSpaceId, tabSpaceByTabId },
@@ -1324,6 +1340,14 @@ export async function getEdgeRailDataForWindow(
       })
       .sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
 
+    const coldTargets: Array<{ url: string; tab?: chrome.tabs.Tab }> = [];
+    const seenColdUrls = new Set<string>();
+    const trackColdFavicon = (url: string, tab?: chrome.tabs.Tab) => {
+      if (!url || seenColdUrls.has(url)) return;
+      seenColdUrls.add(url);
+      coldTargets.push({ url, tab });
+    };
+
     const buildBookmarkItem = async (
       bm: chrome.bookmarks.BookmarkTreeNode,
       eagerFavicon: boolean
@@ -1336,9 +1360,13 @@ export async function getEdgeRailDataForWindow(
         boundTab && activeTabInWindow && boundTab.id === activeTabInWindow.id
       );
       const isNavigatedAway = Boolean(isOpen && binding?.isNavigatedAway);
-      const faviconDataUrl = eagerFavicon
-        ? await resolveFaviconDataUrl(url, boundTab)
-        : getCachedFaviconDataUrl(url, boundTab);
+      const faviconDataUrl =
+        eagerFavicon && !fastCacheOnly
+          ? await resolveFaviconDataUrl(url, boundTab)
+          : getCachedFaviconDataUrl(url, boundTab);
+      if (eagerFavicon && fastCacheOnly && !faviconDataUrl && url) {
+        trackColdFavicon(url, boundTab);
+      }
 
       return {
         id: bm.id,
@@ -1403,7 +1431,12 @@ export async function getEdgeRailDataForWindow(
       const effectiveUrl = getEffectiveTabUrl(tab) || tab.url || '';
       const title = customTabTitles[tabId] || tab.title || effectiveUrl || 'Untitled Tab';
       const isActive = Boolean(activeTabInWindow && activeTabInWindow.id === tabId);
-      const faviconDataUrl = await resolveFaviconDataUrl(effectiveUrl, tab);
+      const faviconDataUrl = fastCacheOnly
+        ? getCachedFaviconDataUrl(effectiveUrl, tab)
+        : await resolveFaviconDataUrl(effectiveUrl, tab);
+      if (fastCacheOnly && !faviconDataUrl && effectiveUrl) {
+        trackColdFavicon(effectiveUrl, tab);
+      }
 
       return {
         tabId,
@@ -1430,6 +1463,16 @@ export async function getEdgeRailDataForWindow(
       ),
       Promise.all(rawTodayTabs.map((t) => buildTodayTabItem(t)))
     ]);
+
+    if (fastCacheOnly && coldTargets.length > 0) {
+      void Promise.all(
+        coldTargets.map(({ url, tab }) => resolveFaviconDataUrl(url, tab))
+      ).then((resolved) => {
+        if (resolved.some((dataUrl) => Boolean(dataUrl))) {
+          scheduleEdgeItemsBroadcast(targetWindowId);
+        }
+      });
+    }
 
     return { quickAccessItems, spaceItems, todayTabItems, spaceName };
   } catch {
@@ -2030,7 +2073,7 @@ async function broadcastWindowVisibility(
       const activeTabs = tabs.filter((t) => typeof t.id === 'number' && !t.discarded && t.active);
       const railData =
         !isOpen && activeTabs.length > 0
-          ? await getEdgeRailDataForWindow(windowId)
+          ? await getEdgeRailDataForWindow(windowId, { fastCacheOnly: true })
           : { quickAccessItems: [], spaceItems: [], todayTabItems: [], spaceName: 'Home' };
 
       for (const t of tabs) {
@@ -2120,8 +2163,10 @@ export async function markSidePanelWindowState(
     }
 
     const updated = Array.from(current);
-    await chrome.storage.session.set({ openSidePanelWindowIds: updated });
-    await broadcastWindowVisibility(windowId, isOpen, updated, justCollapsed);
+    await Promise.all([
+      chrome.storage.session.set({ openSidePanelWindowIds: updated }),
+      broadcastWindowVisibility(windowId, isOpen, updated, justCollapsed)
+    ]);
     return updated;
   });
 }
@@ -2857,10 +2902,12 @@ export function handleRuntimeMessage(
           // ignore
         }
       }
-      const active = await syncEdgeTriggerContentScript(Boolean(message.injectIntoOpenTabs), true);
-      if (typeof winId === 'number') {
-        await markSidePanelWindowState(winId, false, true);
-      }
+      const [active] = await Promise.all([
+        syncEdgeTriggerContentScript(Boolean(message.injectIntoOpenTabs), true),
+        typeof winId === 'number'
+          ? markSidePanelWindowState(winId, false, true)
+          : Promise.resolve([])
+      ]);
       sendResponse({ ok: true, active });
     })();
     return true;

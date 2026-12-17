@@ -405,7 +405,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
               }
             ]
           : []),
-        ...(isRunning && binding && onToggleMuteTab
+        ...(isRunning && binding && (isAudible || isMuted) && onToggleMuteTab
           ? [
               {
                 label: isMuted ? 'Unmute Tab' : 'Mute Tab',

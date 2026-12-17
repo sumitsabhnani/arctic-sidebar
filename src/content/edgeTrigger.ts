@@ -764,7 +764,7 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
-  function shiftEdgeFixedElements(side: 'left' | 'right'): void {
+  function shiftEdgeFixedElements(side: 'left' | 'right', includeFullDomScan = false): void {
     if (typeof document === 'undefined' || !document.body) return;
 
     // Pass 1 (Pure DOM Reads): collect any previously shifted elements that are no longer fixed,
@@ -781,23 +781,32 @@
     }
 
     const candidates = new Set<HTMLElement>();
+    let usedPointSampling = false;
 
     // 1. Fast C++ hit-test along the docked edge
-    if (typeof document.elementsFromPoint === 'function' && window.innerHeight > 0) {
+    if (
+      hasRealViewportLayout() &&
+      typeof document.elementsFromPoint === 'function' &&
+      window.innerHeight > 0
+    ) {
       const sampleX = side === 'left' ? 4 : Math.max(0, window.innerWidth - 4);
       const vh = window.innerHeight;
       const sampleYs = [
         12,
-        64,
-        160,
-        Math.round(vh * 0.45),
-        Math.round(vh * 0.72),
-        Math.max(12, vh - 24)
+        56,
+        120,
+        Math.round(vh * 0.32),
+        Math.round(vh * 0.55),
+        Math.round(vh * 0.78),
+        Math.max(12, vh - 20)
       ];
       for (const y of sampleYs) {
         if (y < 0 || y >= vh) continue;
         try {
           const stack = document.elementsFromPoint(sampleX, y);
+          if (Array.isArray(stack) && stack.length > 0) {
+            usedPointSampling = true;
+          }
           for (const node of stack) {
             let curr = node as HTMLElement | null;
             while (curr && curr !== document.body && curr !== document.documentElement) {
@@ -814,24 +823,28 @@
       }
     }
 
-    // 2. Shallow DOM scan (depth <= 4, capped at 240 elements) for fixed wrappers & headless/test environments
-    let visited = 0;
-    const walkShallow = (parent: Element, depth: number) => {
-      if (depth > 4 || visited >= 240) return;
-      const children = parent.children;
-      for (let i = 0; i < children.length && visited < 240; i++) {
-        const child = children[i];
-        if (child.id === 'arctic-edge-trigger-host') continue;
-        const tag = child.tagName;
-        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'NOSCRIPT') continue;
-        visited++;
-        if (child instanceof HTMLElement) {
-          candidates.add(child);
-          walkShallow(child, depth + 1);
+    // 2. Shallow DOM scan (depth <= 4, capped at 240 elements) for fixed wrappers & headless/test environments.
+    // On real viewports during synchronous transition frames, skip the 240-node getComputedStyle walk
+    // when C++ elementsFromPoint already sampled the docked edge, then run the full scan on the 180ms settle pass.
+    if (includeFullDomScan || !usedPointSampling) {
+      let visited = 0;
+      const walkShallow = (parent: Element, depth: number) => {
+        if (depth > 4 || visited >= 240) return;
+        const children = parent.children;
+        for (let i = 0; i < children.length && visited < 240; i++) {
+          const child = children[i];
+          if (child.id === 'arctic-edge-trigger-host') continue;
+          const tag = child.tagName;
+          if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'NOSCRIPT') continue;
+          visited++;
+          if (child instanceof HTMLElement) {
+            candidates.add(child);
+            walkShallow(child, depth + 1);
+          }
         }
-      }
-    };
-    walkShallow(document.body, 1);
+      };
+      walkShallow(document.body, 1);
+    }
 
     const fixedCandidates: HTMLElement[] = [];
     const fixedCandidateSet = new Set<HTMLElement>();
@@ -954,7 +967,7 @@
     pagePushSettleTimer = setTimeout(() => {
       pagePushSettleTimer = null;
       if (activePushedSide && shouldShowTrigger() && triggerMode === 'push') {
-        shiftEdgeFixedElements(activePushedSide);
+        shiftEdgeFixedElements(activePushedSide, true);
       }
     }, 180);
   }
@@ -1056,15 +1069,27 @@
         box-shadow: 0 0 20px rgba(0, 0, 0, 0.14);
         transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), opacity 140ms ease;
       }
+      @keyframes arctic-rail-enter {
+        from {
+          opacity: 0;
+          transform: translate3d(var(--arctic-enter-x, -6px), 0, 0);
+        }
+        to {
+          opacity: 1;
+          transform: translate3d(0, 0, 0);
+        }
+      }
       .arctic-rail[data-side="left"] {
         left: 0;
         border-right: 1px solid var(--arctic-rail-border);
         --arctic-slide-off: -100%;
+        --arctic-enter-x: -6px;
       }
       .arctic-rail[data-side="right"] {
         right: 0;
         border-left: 1px solid var(--arctic-rail-border);
         --arctic-slide-off: 100%;
+        --arctic-enter-x: 6px;
       }
       .arctic-rail[data-mode="hover"][data-expanded="false"] {
         transform: translateX(var(--arctic-slide-off, -100%));
@@ -1077,6 +1102,14 @@
         transform: translateX(0);
         opacity: 1;
         pointer-events: auto;
+      }
+      .arctic-rail[data-mode="push"] {
+        animation: arctic-rail-enter 135ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .arctic-rail[data-mode="push"] {
+          animation: none;
+        }
       }
       .arctic-rail[data-opening="true"] {
         pointer-events: none !important;
@@ -2879,6 +2912,8 @@
     }
   }
 
+  let pendingHydrateTimer: ReturnType<typeof setTimeout> | null = null;
+
   const handleStorageChanged = (
     changes: { [key: string]: chrome.storage.StorageChange },
     areaName: string
@@ -2897,7 +2932,13 @@
       }
       syncMountState();
       if (shouldShowTrigger() && !hasHydratedItems) {
-        refreshStateFromBackgroundIfVisible();
+        if (pendingHydrateTimer) clearTimeout(pendingHydrateTimer);
+        pendingHydrateTimer = setTimeout(() => {
+          pendingHydrateTimer = null;
+          if (shouldShowTrigger() && !hasHydratedItems) {
+            refreshStateFromBackgroundIfVisible();
+          }
+        }, 45);
       }
       return;
     }
@@ -2988,6 +3029,10 @@
           todayTabItems = message.todayTabItems;
           hasHydratedItems = true;
         }
+        if (hasHydratedItems && pendingHydrateTimer) {
+          clearTimeout(pendingHydrateTimer);
+          pendingHydrateTimer = null;
+        }
       }
       if (message.isSidePanelOpen === true) {
         isOptimisticallyOpening = false;
@@ -3017,6 +3062,10 @@
         todayTabItems = message.todayTabItems;
         hasHydratedItems = true;
         updated = true;
+      }
+      if (updated && pendingHydrateTimer) {
+        clearTimeout(pendingHydrateTimer);
+        pendingHydrateTimer = null;
       }
       if (updated && hostEl) {
         renderRailItems();
@@ -3144,6 +3193,10 @@
     if (openWidthSettleTimer) {
       clearTimeout(openWidthSettleTimer);
       openWidthSettleTimer = null;
+    }
+    if (pendingHydrateTimer) {
+      clearTimeout(pendingHydrateTimer);
+      pendingHydrateTimer = null;
     }
     clearOpenHandoff(false);
     clearCloseHandoff();
