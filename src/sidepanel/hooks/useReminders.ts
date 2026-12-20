@@ -1,16 +1,35 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { TabReminder } from '../../types';
-import { normalizeUrl } from '../utils/url';
 import {
+  doesTabUrlMatchBookmark,
+  getEffectiveTabUrl,
+  normalizeUrl
+} from '../utils/url';
+import {
+  areReminderListsEqual,
   getStoredReminders,
+  sanitizeReminders,
   saveStoredReminders,
   updateBadgeCount,
   REMINDERS_STORAGE_KEY
 } from '../utils/reminderStorage';
 
+const MAX_TIMEOUT_MS = 2147483647;
+
 export function useReminders() {
   const [reminders, setReminders] = useState<TabReminder[]>([]);
   const [loading, setLoading] = useState(true);
+  const mutationLockRef = useRef<Promise<void>>(Promise.resolve());
+  const reconcileRequestedForRef = useRef<string>('');
+
+  const withMutationLock = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => {
+    const next = mutationLockRef.current.then(fn, fn);
+    mutationLockRef.current = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }, []);
 
   // Initial load from storage
   useEffect(() => {
@@ -36,8 +55,8 @@ export function useReminders() {
     ) => {
       if (areaName === 'sync' || areaName === 'local') {
         if (changes[REMINDERS_STORAGE_KEY]) {
-          const newList = (changes[REMINDERS_STORAGE_KEY].newValue as TabReminder[]) || [];
-          setReminders(newList);
+          const newList = sanitizeReminders(changes[REMINDERS_STORAGE_KEY].newValue);
+          setReminders((prev) => (areReminderListsEqual(prev, newList) ? prev : newList));
         }
       }
     };
@@ -48,36 +67,96 @@ export function useReminders() {
     };
   }, []);
 
-  // 1-second ticker to ensure overdue reminders reflect in UI in real-time
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setNow(Date.now());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, []);
+  // Exact next-trigger timer (0 idle re-renders when no scheduled reminders are pending)
+  const [now, setNow] = useState(() => Date.now());
 
-  // When reminders become overdue while sidebar is open, sync status to storage
+  const hasScheduledReminders = useMemo(
+    () => reminders.some((r) => r.status === 'scheduled'),
+    [reminders]
+  );
+
+  const nextScheduledTriggerAt = useMemo(() => {
+    let earliest: number | null = null;
+    for (const r of reminders) {
+      if (r.status === 'scheduled' && r.triggerAt > now) {
+        if (earliest === null || r.triggerAt < earliest) {
+          earliest = r.triggerAt;
+        }
+      }
+    }
+    return earliest;
+  }, [reminders, now]);
+
+  useEffect(() => {
+    if (nextScheduledTriggerAt === null) return;
+    const delay = Math.min(Math.max(10, nextScheduledTriggerAt - Date.now() + 25), MAX_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      setNow(Date.now());
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [nextScheduledTriggerAt]);
+
+  useEffect(() => {
+    if (!hasScheduledReminders || typeof document === 'undefined') return;
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        setNow(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [hasScheduledReminders]);
+
+  // When reminders become overdue while sidebar is open, ask background worker to reconcile
+  // (serialized under alarmLock + triggers native OS notification)
   useEffect(() => {
     const overdueScheduled = reminders.filter(
       (r) => r.status === 'scheduled' && r.triggerAt <= now
     );
-    if (overdueScheduled.length > 0) {
-      getStoredReminders().then((currentList) => {
+    if (overdueScheduled.length === 0) {
+      reconcileRequestedForRef.current = '';
+      return;
+    }
+
+    const requestKey = overdueScheduled.map((r) => `${r.id}:${r.triggerAt}`).join(',');
+    if (reconcileRequestedForRef.current === requestKey) return;
+    reconcileRequestedForRef.current = requestKey;
+
+    const fallbackLocalReconcile = () => {
+      void withMutationLock(async () => {
+        const currentList = await getStoredReminders();
         let changed = false;
+        const ts = Date.now();
         for (const item of currentList) {
-          if (item.status === 'scheduled' && item.triggerAt <= Date.now()) {
+          if (item.status === 'scheduled' && item.triggerAt <= ts) {
             item.status = 'fired';
             changed = true;
           }
         }
         if (changed) {
-          saveStoredReminders(currentList);
-          updateBadgeCount(currentList);
+          await saveStoredReminders(currentList);
+          await updateBadgeCount(currentList);
+          setReminders([...currentList]);
         }
       });
+    };
+
+    if (chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+      try {
+        Promise.resolve(chrome.runtime.sendMessage({ type: 'RECONCILE_DUE_REMINDERS' })).catch(
+          () => {
+            fallbackLocalReconcile();
+          }
+        );
+      } catch {
+        fallbackLocalReconcile();
+      }
+    } else {
+      fallbackLocalReconcile();
     }
-  }, [reminders, now]);
+  }, [reminders, now, withMutationLock]);
 
   const firedReminders = useMemo(() => {
     return reminders.filter(
@@ -91,36 +170,74 @@ export function useReminders() {
     );
   }, [reminders, now]);
 
+  // Memoized O(1) lookup indices
+  const reminderIndices = useMemo(() => {
+    const byBookmarkId = new Map<string, TabReminder>();
+    const byTabId = new Map<number, TabReminder>();
+    const byNormalizedUrl = new Map<string, TabReminder>();
+
+    for (const r of reminders) {
+      if (r.bookmarkId && !byBookmarkId.has(r.bookmarkId)) {
+        byBookmarkId.set(r.bookmarkId, r);
+      }
+      if (typeof r.tabId === 'number' && !byTabId.has(r.tabId)) {
+        byTabId.set(r.tabId, r);
+      }
+      const norm = r.url ? normalizeUrl(r.url) : '';
+      if (norm && !byNormalizedUrl.has(norm)) {
+        byNormalizedUrl.set(norm, r);
+      }
+    }
+
+    return { byBookmarkId, byTabId, byNormalizedUrl };
+  }, [reminders]);
+
   /**
    * Find reminder attached to a bookmark node
    */
   const getReminderForBookmark = useCallback(
     (bookmarkId: string): TabReminder | undefined => {
-      return reminders.find((r) => r.bookmarkId === bookmarkId);
+      return reminderIndices.byBookmarkId.get(bookmarkId);
     },
-    [reminders]
+    [reminderIndices]
   );
 
   /**
-   * Find reminder attached to an open tab (matching tabId or normalized URL)
+   * Find reminder attached to an open tab (matching URL-verified tabId or normalized URL)
    */
   const getReminderForTab = useCallback(
     (tabId: number, url?: string): TabReminder | undefined => {
+      if (reminders.length === 0) return undefined;
+
       const normalizedUrl = url ? normalizeUrl(url) : '';
-      return reminders.find(
-        (r) =>
-          r.tabId === tabId ||
-          (Boolean(normalizedUrl) && normalizeUrl(r.url) === normalizedUrl)
-      );
+      const byTab = reminderIndices.byTabId.get(tabId);
+      if (byTab) {
+        if (
+          !url ||
+          !byTab.url ||
+          normalizeUrl(byTab.url) === normalizedUrl ||
+          doesTabUrlMatchBookmark(url, byTab.url)
+        ) {
+          return byTab;
+        }
+      }
+
+      if (normalizedUrl) {
+        const exact = reminderIndices.byNormalizedUrl.get(normalizedUrl);
+        if (exact) return exact;
+        return reminders.find((r) => Boolean(r.url) && doesTabUrlMatchBookmark(url!, r.url));
+      }
+
+      return undefined;
     },
-    [reminders]
+    [reminders, reminderIndices]
   );
 
   /**
    * Create or update a tab reminder and schedule its Chrome alarm
    */
   const createOrUpdateReminder = useCallback(
-    async (params: {
+    (params: {
       targetType: 'bookmark' | 'tab';
       bookmarkId?: string;
       tabId?: number;
@@ -129,27 +246,40 @@ export function useReminders() {
       note: string;
       triggerAt: number;
       reminderId?: string;
-    }): Promise<TabReminder> => {
-      const currentList = await getStoredReminders();
-      const existingId = params.reminderId;
+    }): Promise<TabReminder> =>
+      withMutationLock(async () => {
+        const currentList = await getStoredReminders();
+        const existingId = params.reminderId;
 
-      let targetReminder: TabReminder;
+        let targetReminder: TabReminder;
+        let matchIndex = existingId
+          ? currentList.findIndex((r) => r.id === existingId)
+          : currentList.findIndex(
+              (r) =>
+                (params.targetType === 'bookmark' &&
+                  Boolean(params.bookmarkId) &&
+                  r.bookmarkId === params.bookmarkId) ||
+                (params.targetType === 'tab' &&
+                  typeof params.tabId === 'number' &&
+                  r.tabId === params.tabId)
+            );
 
-      if (existingId) {
-        const index = currentList.findIndex((r) => r.id === existingId);
-        if (index !== -1) {
+        if (matchIndex !== -1) {
           targetReminder = {
-            ...currentList[index],
+            ...currentList[matchIndex],
+            targetType: params.targetType,
+            bookmarkId: params.bookmarkId ?? currentList[matchIndex].bookmarkId,
+            tabId: params.tabId ?? currentList[matchIndex].tabId,
             note: params.note,
             triggerAt: params.triggerAt,
             status: 'scheduled',
-            url: params.url || currentList[index].url,
-            title: params.title || currentList[index].title
+            url: params.url || currentList[matchIndex].url,
+            title: params.title || currentList[matchIndex].title
           };
-          currentList[index] = targetReminder;
+          currentList[matchIndex] = targetReminder;
         } else {
           targetReminder = {
-            id: existingId,
+            id: existingId || `rem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             targetType: params.targetType,
             bookmarkId: params.bookmarkId,
             tabId: params.tabId,
@@ -162,102 +292,106 @@ export function useReminders() {
           };
           currentList.push(targetReminder);
         }
-      } else {
-        targetReminder = {
-          id: `rem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          targetType: params.targetType,
-          bookmarkId: params.bookmarkId,
-          tabId: params.tabId,
-          url: params.url,
-          title: params.title,
-          note: params.note,
-          triggerAt: params.triggerAt,
-          status: 'scheduled',
-          createdAt: Date.now()
-        };
-        currentList.push(targetReminder);
-      }
 
-      // Schedule Chrome alarm
-      if (chrome.alarms && chrome.alarms.create) {
-        await chrome.alarms.create(`reminder:${targetReminder.id}`, {
-          when: targetReminder.triggerAt
-        });
-      }
+        // Clear any stale OS notification if rescheduling an existing/fired reminder
+        if (chrome.notifications && chrome.notifications.clear) {
+          try {
+            await chrome.notifications.clear(`notif:${targetReminder.id}`);
+          } catch {
+            // ignore
+          }
+        }
 
-      await saveStoredReminders(currentList);
-      await updateBadgeCount(currentList);
-      setReminders([...currentList]);
+        // Schedule Chrome alarm
+        if (chrome.alarms && chrome.alarms.create) {
+          await chrome.alarms.create(`reminder:${targetReminder.id}`, {
+            when: targetReminder.triggerAt
+          });
+        }
 
-      return targetReminder;
-    },
-    []
+        await saveStoredReminders(currentList);
+        await updateBadgeCount(currentList);
+        setNow(Date.now());
+        setReminders([...currentList]);
+
+        return targetReminder;
+      }),
+    [withMutationLock]
   );
 
   /**
    * Delete reminder: clear alarm, clear notification, update storage & badge
    */
-  const deleteReminder = useCallback(async (id: string): Promise<void> => {
-    // Clear alarm
-    if (chrome.alarms && chrome.alarms.clear) {
-      try {
-        await chrome.alarms.clear(`reminder:${id}`);
-      } catch {
-        // ignore
-      }
-    }
+  const deleteReminder = useCallback(
+    (id: string): Promise<void> =>
+      withMutationLock(async () => {
+        // Clear alarm
+        if (chrome.alarms && chrome.alarms.clear) {
+          try {
+            await chrome.alarms.clear(`reminder:${id}`);
+          } catch {
+            // ignore
+          }
+        }
 
-    // Clear notification if any
-    if (chrome.notifications && chrome.notifications.clear) {
-      try {
-        await chrome.notifications.clear(`notif:${id}`);
-      } catch {
-        // ignore
-      }
-    }
+        // Clear notification if any
+        if (chrome.notifications && chrome.notifications.clear) {
+          try {
+            await chrome.notifications.clear(`notif:${id}`);
+          } catch {
+            // ignore
+          }
+        }
 
-    const currentList = await getStoredReminders();
-    const filtered = currentList.filter((r) => r.id !== id);
+        const currentList = await getStoredReminders();
+        const filtered = currentList.filter((r) => r.id !== id);
 
-    await saveStoredReminders(filtered);
-    await updateBadgeCount(filtered);
-    setReminders(filtered);
-  }, []);
+        await saveStoredReminders(filtered);
+        await updateBadgeCount(filtered);
+        setReminders(filtered);
+      }),
+    [withMutationLock]
+  );
 
   /**
    * Snooze reminder by N minutes (defaults to 15m)
    */
   const snoozeReminder = useCallback(
-    async (id: string, minutes = 15): Promise<void> => {
-      const currentList = await getStoredReminders();
-      const index = currentList.findIndex((r) => r.id === id);
-      if (index === -1) return;
+    (id: string, minutes = 15): Promise<void> =>
+      withMutationLock(async () => {
+        const currentList = await getStoredReminders();
+        const index = currentList.findIndex((r) => r.id === id);
+        if (index === -1) return;
 
-      const newTriggerAt = Date.now() + minutes * 60 * 1000;
-      currentList[index].triggerAt = newTriggerAt;
-      currentList[index].status = 'scheduled';
+        const newTriggerAt = Date.now() + minutes * 60 * 1000;
+        currentList[index] = {
+          ...currentList[index],
+          triggerAt: newTriggerAt,
+          status: 'scheduled'
+        };
 
-      // Clear any existing notification
-      if (chrome.notifications && chrome.notifications.clear) {
-        try {
-          await chrome.notifications.clear(`notif:${id}`);
-        } catch {
-          // ignore
+        // Clear any existing notification
+        if (chrome.notifications && chrome.notifications.clear) {
+          try {
+            await chrome.notifications.clear(`notif:${id}`);
+          } catch {
+            // ignore
+          }
         }
-      }
 
-      // Reschedule Chrome alarm
-      if (chrome.alarms && chrome.alarms.create) {
-        await chrome.alarms.create(`reminder:${id}`, {
-          when: newTriggerAt
-        });
-      }
+        // Reschedule Chrome alarm
+        if (chrome.alarms && chrome.alarms.create) {
+          await chrome.alarms.create(`reminder:${id}`, {
+            when: newTriggerAt
+          });
+        }
 
-      await saveStoredReminders(currentList);
-      await updateBadgeCount(currentList);
-      setReminders([...currentList]);
-    },
-    []
+        await saveStoredReminders(currentList);
+        await updateBadgeCount(currentList);
+        setNow(Date.now());
+        setReminders([...currentList]);
+      }),
+    [withMutationLock]
   );
 
   /**
@@ -275,33 +409,62 @@ export function useReminders() {
    */
   const openAndDismissReminder = useCallback(
     async (reminder: TabReminder): Promise<void> => {
+      let opened = false;
       try {
         const tabs = await chrome.tabs.query({});
         const targetNormalized = normalizeUrl(reminder.url);
 
-        const matchingTab = tabs.find((t) => {
-          if (typeof reminder.tabId === 'number' && t.id === reminder.tabId) {
-            return true;
-          }
-          if (t.url && normalizeUrl(t.url) === targetNormalized) {
-            return true;
-          }
-          return false;
+        const matchesUrl = (t: chrome.tabs.Tab): boolean => {
+          const effectiveUrl = getEffectiveTabUrl(t);
+          if (!effectiveUrl || !reminder.url) return false;
+          return (
+            normalizeUrl(effectiveUrl) === targetNormalized ||
+            doesTabUrlMatchBookmark(effectiveUrl, reminder.url)
+          );
+        };
+
+        // Priority 1: matching tabId whose URL is still compatible (or empty while loading)
+        let matchingTab = tabs.find((t) => {
+          if (typeof reminder.tabId !== 'number' || t.id !== reminder.tabId) return false;
+          const effectiveUrl = getEffectiveTabUrl(t);
+          return !effectiveUrl || matchesUrl(t);
         });
+
+        // Priority 2: any open tab matching the reminder's URL (including sleeping/redirected tabs)
+        if (!matchingTab) {
+          matchingTab = tabs.find((t) => matchesUrl(t));
+        }
 
         if (matchingTab && typeof matchingTab.id === 'number') {
           if (typeof matchingTab.windowId === 'number') {
-            await chrome.windows.update(matchingTab.windowId, { focused: true });
+            try {
+              await chrome.windows.update(matchingTab.windowId, { focused: true });
+            } catch {
+              // ignore
+            }
           }
-          await chrome.tabs.update(matchingTab.id, { active: true });
-        } else {
+          try {
+            await chrome.tabs.update(matchingTab.id, { active: true });
+            opened = true;
+          } catch {
+            if (reminder.url) {
+              await chrome.tabs.create({ url: reminder.url, active: true });
+              opened = true;
+            }
+          }
+        } else if (reminder.url) {
           await chrome.tabs.create({ url: reminder.url, active: true });
+          opened = true;
+        } else {
+          opened = true;
         }
       } catch (err) {
         console.warn('[useReminders] Could not focus/open tab:', err);
       }
 
-      await deleteReminder(reminder.id);
+      if (opened) {
+        await deleteReminder(reminder.id);
+      }
     },
     [deleteReminder]
   );

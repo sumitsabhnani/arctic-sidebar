@@ -32,8 +32,39 @@ interface ReminderPopoverProps {
 
 function toDateTimeLocalString(timestamp: number): string {
   const d = new Date(timestamp);
+  if (Number.isNaN(d.getTime())) return '';
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${String(d.getFullYear()).padStart(4, '0')}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function parseDateTimeLocalString(value: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const d = new Date(year, month - 1, day, hour, minute, 0, 0);
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getFullYear() !== year ||
+    d.getMonth() !== month - 1 ||
+    d.getDate() !== day ||
+    d.getHours() !== hour ||
+    d.getMinutes() !== minute
+  ) {
+    return null;
+  }
+  return d.getTime();
+}
+
+function getDefaultTriggerAt(activeReminder?: TabReminder): number {
+  const now = Date.now();
+  if (activeReminder && activeReminder.triggerAt > now) {
+    return activeReminder.triggerAt;
+  }
+  return now + 15 * 60 * 1000;
 }
 
 function getTomorrow9AM(): number {
@@ -69,12 +100,19 @@ export const ReminderPopover: React.FC<ReminderPopoverProps> = ({
 }) => {
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  // Default trigger: 15 minutes from now
-  const [triggerAt, setTriggerAt] = useState<number>(
-    activeReminder ? activeReminder.triggerAt : Date.now() + 15 * 60 * 1000
-  );
+  // Default trigger: existing future time or 15 minutes from now
+  const [triggerAt, setTriggerAt] = useState<number>(() => getDefaultTriggerAt(activeReminder));
   const [note, setNote] = useState<string>(activeReminder ? activeReminder.note : '');
   const [isEditing, setIsEditing] = useState<boolean>(!activeReminder);
+  const [timeError, setTimeError] = useState<string | null>(null);
+
+  // Reset form state when switching target or active reminder while mounted
+  useEffect(() => {
+    setTriggerAt(getDefaultTriggerAt(activeReminder));
+    setNote(activeReminder ? activeReminder.note : '');
+    setIsEditing(!activeReminder);
+    setTimeError(null);
+  }, [target.type, target.bookmarkId, target.tabId, target.url, activeReminder?.id]);
 
   // Close on outside click
   useEffect(() => {
@@ -89,17 +127,18 @@ export const ReminderPopover: React.FC<ReminderPopoverProps> = ({
     };
   }, [onClose]);
 
-  // Close on Escape key
+  // Close on Escape key (capture phase so sidebar global shortcuts don't also trigger)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
     return () => {
-      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [onClose]);
 
@@ -108,6 +147,12 @@ export const ReminderPopover: React.FC<ReminderPopoverProps> = ({
     const cleanNote = note.trim();
     if (!cleanNote) return;
 
+    if (!Number.isFinite(triggerAt) || triggerAt <= Date.now()) {
+      setTimeError('Please choose a future time');
+      return;
+    }
+
+    setTimeError(null);
     onSave({
       note: cleanNote,
       triggerAt,
@@ -116,33 +161,52 @@ export const ReminderPopover: React.FC<ReminderPopoverProps> = ({
     onClose();
   };
 
-  // Compute fixed position relative to anchor button
+  // Compute fixed position relative to anchor button, clamped within viewport
+  const viewportW = typeof window !== 'undefined' ? window.innerWidth : 360;
+  const viewportH = typeof window !== 'undefined' ? window.innerHeight : 640;
+  const margin = 8;
+  const width = Math.min(280, Math.max(200, viewportW - margin * 2));
+
   const popoverStyle: React.CSSProperties = {
     position: 'fixed',
-    width: '280px',
+    width: `${width}px`,
+    maxHeight: `calc(100vh - ${margin * 2}px)`,
+    overflowY: 'auto',
     zIndex: 70
   };
 
   let placementY: 'above' | 'below' = 'below';
   if (anchorRect) {
-    const right = Math.max(8, window.innerWidth - anchorRect.right);
-    const showAbove = anchorRect.bottom + 320 > window.innerHeight;
+    const maxRight = Math.max(margin, viewportW - width - margin);
+    const right = Math.min(Math.max(margin, viewportW - anchorRect.right), maxRight);
+    const estimatedHeight = 320;
+    const spaceBelow = viewportH - anchorRect.bottom - margin;
+    const spaceAbove = anchorRect.top - margin;
+    const showAbove = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
+
     if (showAbove) {
       placementY = 'above';
-      popoverStyle.bottom = `${Math.max(8, window.innerHeight - anchorRect.top + 6)}px`;
+      const maxBottom = Math.max(margin, viewportH - 180 - margin);
+      const bottom = Math.min(Math.max(margin, viewportH - anchorRect.top + 6), maxBottom);
+      popoverStyle.bottom = `${bottom}px`;
       popoverStyle.transformOrigin = 'bottom right';
     } else {
-      popoverStyle.top = `${anchorRect.bottom + 6}px`;
+      const maxTop = Math.max(margin, viewportH - 180 - margin);
+      const top = Math.min(Math.max(margin, anchorRect.bottom + 6), maxTop);
+      popoverStyle.top = `${top}px`;
       popoverStyle.transformOrigin = 'top right';
     }
     popoverStyle.right = `${right}px`;
   } else {
     popoverStyle.top = '80px';
-    popoverStyle.right = '16px';
+    popoverStyle.right = `${Math.min(16, Math.max(margin, viewportW - width - margin))}px`;
     popoverStyle.transformOrigin = 'top right';
   }
 
-  const isFired = activeReminder?.status === 'fired';
+  const isFired = Boolean(
+    activeReminder && (activeReminder.status === 'fired' || activeReminder.triggerAt <= Date.now())
+  );
+  const isPastTime = !Number.isFinite(triggerAt) || triggerAt <= Date.now();
 
   return (
     <div
@@ -224,7 +288,12 @@ export const ReminderPopover: React.FC<ReminderPopoverProps> = ({
             {/* Edit Button */}
             <button
               type="button"
-              onClick={() => setIsEditing(true)}
+              onClick={() => {
+                setTriggerAt(getDefaultTriggerAt(activeReminder));
+                setNote(activeReminder.note);
+                setTimeError(null);
+                setIsEditing(true);
+              }}
               className="px-2.5 py-1.5 rounded-xl text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
             >
               Edit
@@ -271,28 +340,40 @@ export const ReminderPopover: React.FC<ReminderPopoverProps> = ({
             <div className="grid grid-cols-2 gap-1">
               <button
                 type="button"
-                onClick={() => setTriggerAt(Date.now() + 15 * 60 * 1000)}
+                onClick={() => {
+                  setTriggerAt(Date.now() + 15 * 60 * 1000);
+                  setTimeError(null);
+                }}
                 className="px-2 py-1 rounded-lg text-[11px] font-medium bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.07] dark:hover:bg-white/[0.1] text-zinc-700 dark:text-zinc-200 border border-black/[0.04] dark:border-white/[0.06] transition-colors text-center"
               >
                 In 15m
               </button>
               <button
                 type="button"
-                onClick={() => setTriggerAt(Date.now() + 60 * 60 * 1000)}
+                onClick={() => {
+                  setTriggerAt(Date.now() + 60 * 60 * 1000);
+                  setTimeError(null);
+                }}
                 className="px-2 py-1 rounded-lg text-[11px] font-medium bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.07] dark:hover:bg-white/[0.1] text-zinc-700 dark:text-zinc-200 border border-black/[0.04] dark:border-white/[0.06] transition-colors text-center"
               >
                 In 1h
               </button>
               <button
                 type="button"
-                onClick={() => setTriggerAt(Date.now() + 3 * 60 * 60 * 1000)}
+                onClick={() => {
+                  setTriggerAt(Date.now() + 3 * 60 * 60 * 1000);
+                  setTimeError(null);
+                }}
                 className="px-2 py-1 rounded-lg text-[11px] font-medium bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.07] dark:hover:bg-white/[0.1] text-zinc-700 dark:text-zinc-200 border border-black/[0.04] dark:border-white/[0.06] transition-colors text-center"
               >
                 In 3h
               </button>
               <button
                 type="button"
-                onClick={() => setTriggerAt(getTomorrow9AM())}
+                onClick={() => {
+                  setTriggerAt(getTomorrow9AM());
+                  setTimeError(null);
+                }}
                 className="px-2 py-1 rounded-lg text-[11px] font-medium bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.07] dark:hover:bg-white/[0.1] text-zinc-700 dark:text-zinc-200 border border-black/[0.04] dark:border-white/[0.06] transition-colors text-center"
               >
                 Tomorrow 9 AM
@@ -307,22 +388,29 @@ export const ReminderPopover: React.FC<ReminderPopoverProps> = ({
             </span>
             <input
               type="datetime-local"
+              min={toDateTimeLocalString(Date.now())}
               value={toDateTimeLocalString(triggerAt)}
               onChange={(e) => {
-                const parsed = new Date(e.target.value).getTime();
-                if (!isNaN(parsed)) {
+                const parsed = parseDateTimeLocalString(e.target.value);
+                if (parsed !== null) {
                   setTriggerAt(parsed);
+                  setTimeError(parsed <= Date.now() ? 'Please choose a future time' : null);
                 }
               }}
               className="w-full bg-black/[0.04] dark:bg-white/[0.06] border border-black/10 dark:border-white/10 rounded-xl px-2 py-1 text-xs text-zinc-900 dark:text-white focus:outline-none focus:border-[var(--theme-accent)]"
             />
+            {(timeError || isPastTime) && (
+              <span role="alert" className="text-[10px] text-rose-500">
+                {timeError || 'Please choose a future time'}
+              </span>
+            )}
           </div>
 
           {/* Submit Actions */}
           <div className="flex items-center space-x-1.5 pt-1">
             <button
               type="submit"
-              disabled={!note.trim()}
+              disabled={!note.trim() || isPastTime}
               className="flex-1 flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold theme-accent-bg text-white dark:text-black hover:opacity-90 disabled:opacity-50 transition-opacity"
             >
               <Check className="w-3.5 h-3.5 stroke-[2.5]" />
