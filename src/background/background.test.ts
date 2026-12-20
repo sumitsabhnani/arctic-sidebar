@@ -648,6 +648,124 @@ describe('Background service worker reminder lifecycle', () => {
     expect(chrome.tabs.update).toHaveBeenCalledWith(61, { active: true });
   });
 
+  it('handleAlarmTrigger does not prematurely fire a reminder snoozed into the future', async () => {
+    const snoozedReminder: TabReminder = {
+      id: 'rem_snoozed',
+      targetType: 'tab',
+      tabId: 1,
+      url: 'https://example.com',
+      title: 'Snoozed Tab',
+      note: 'Later',
+      triggerAt: Date.now() + 15 * 60 * 1000,
+      status: 'scheduled',
+      createdAt: Date.now() - 1000
+    };
+
+    await chrome.storage.sync.set({
+      [REMINDERS_STORAGE_KEY]: [snoozedReminder]
+    });
+
+    await handleAlarmTrigger({
+      name: 'reminder:rem_snoozed',
+      scheduledTime: Date.now()
+    });
+
+    const stored = await chrome.storage.sync.get(REMINDERS_STORAGE_KEY);
+    const list = stored[REMINDERS_STORAGE_KEY] as TabReminder[];
+    expect(list[0].status).toBe('scheduled');
+    expect(chrome.notifications.create).not.toHaveBeenCalled();
+  });
+
+  it('handleNotificationOpenTab ignores reused tabId on unrelated URL and falls back to tabs.create on update failure', async () => {
+    mockChrome.__setTabs([
+      {
+        id: 5,
+        windowId: 10,
+        url: 'https://youtube.com/watch?v=xyz',
+        title: 'YouTube',
+        active: false
+      } as chrome.tabs.Tab
+    ]);
+
+    const reminder: TabReminder = {
+      id: 'rem_reused_tab',
+      targetType: 'tab',
+      tabId: 5,
+      url: 'https://linear.app/issue/123',
+      title: 'Linear Issue',
+      note: 'Review ticket',
+      triggerAt: Date.now() - 100,
+      status: 'fired',
+      createdAt: Date.now() - 1000
+    };
+
+    await chrome.storage.sync.set({
+      [REMINDERS_STORAGE_KEY]: [reminder]
+    });
+
+    mockChrome.tabs.update.mockClear();
+    mockChrome.tabs.create.mockClear();
+    await handleNotificationOpenTab('rem_reused_tab');
+
+    expect(mockChrome.tabs.update).not.toHaveBeenCalled();
+    expect(mockChrome.tabs.create).toHaveBeenCalledWith({
+      url: 'https://linear.app/issue/123',
+      active: true
+    });
+  });
+
+  it('migrates reminder tabId on handleTabReplaced, clears on handleTabRemoved, and cancels bookmark reminders on handleBookmarkRemoved', async () => {
+    const tabReminder: TabReminder = {
+      id: 'rem_tab_life',
+      targetType: 'tab',
+      tabId: 50,
+      url: 'https://docs.example.com/spec',
+      title: 'Spec',
+      note: 'Read spec',
+      triggerAt: Date.now() + 60000,
+      status: 'scheduled',
+      createdAt: Date.now() - 1000
+    };
+    const bookmarkReminder: TabReminder = {
+      id: 'rem_bm_life',
+      targetType: 'bookmark',
+      bookmarkId: 'bm_removed',
+      url: 'https://github.com/org/repo',
+      title: 'Repo',
+      note: 'Check PR',
+      triggerAt: Date.now() + 60000,
+      status: 'scheduled',
+      createdAt: Date.now() - 1000
+    };
+
+    await chrome.storage.sync.set({
+      [REMINDERS_STORAGE_KEY]: [tabReminder, bookmarkReminder]
+    });
+
+    // 1. Tab replacement migrates tabId 50 -> 500
+    await handleTabReplaced(500, 50);
+    let list = (await chrome.storage.sync.get(REMINDERS_STORAGE_KEY))[
+      REMINDERS_STORAGE_KEY
+    ] as TabReminder[];
+    expect(list.find((r) => r.id === 'rem_tab_life')?.tabId).toBe(500);
+
+    // 2. Closing the tab clears ephemeral tabId while preserving the reminder URL
+    await handleTabRemoved(500, { windowId: 10, isWindowClosing: false });
+    list = (await chrome.storage.sync.get(REMINDERS_STORAGE_KEY))[
+      REMINDERS_STORAGE_KEY
+    ] as TabReminder[];
+    expect(list.find((r) => r.id === 'rem_tab_life')?.tabId).toBeUndefined();
+
+    // 3. Removing the bookmark cancels alarm/notification and removes the bookmark reminder
+    await handleBookmarkRemoved('bm_removed');
+    list = (await chrome.storage.sync.get(REMINDERS_STORAGE_KEY))[
+      REMINDERS_STORAGE_KEY
+    ] as TabReminder[];
+    expect(list.map((r) => r.id)).toEqual(['rem_tab_life']);
+    expect(chrome.alarms.clear).toHaveBeenCalledWith('reminder:rem_bm_life');
+    expect(chrome.notifications.clear).toHaveBeenCalledWith('notif:rem_bm_life');
+  });
+
   describe('Edge Trigger & Side Panel Visibility Lifecycle', () => {
     it('OPEN_SIDE_PANEL_FROM_EDGE calls chrome.sidePanel.open synchronously before any microtask gap', async () => {
       let calledSynchronously = false;

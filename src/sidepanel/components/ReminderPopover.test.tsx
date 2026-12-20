@@ -80,10 +80,82 @@ describe('ReminderPopover component', () => {
     expect(defaultProps.onDelete).toHaveBeenCalledWith('rem_123');
   });
 
-  it('closes when Escape key is pressed', () => {
+  it('closes when Escape key is pressed and stops propagation', () => {
+    const bubbleSpy = vi.fn();
+    window.addEventListener('keydown', bubbleSpy);
+
     render(<ReminderPopover {...defaultProps} />);
 
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(defaultProps.onClose).toHaveBeenCalled();
+    expect(bubbleSpy).not.toHaveBeenCalled();
+
+    window.removeEventListener('keydown', bubbleSpy);
+  });
+
+  it('clamps popover horizontally inside narrow side panels when anchored near the left edge', () => {
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { value: 320, configurable: true });
+
+    const leftTileRect = {
+      top: 40,
+      bottom: 80,
+      left: 12,
+      right: 80,
+      width: 68,
+      height: 40,
+      x: 12,
+      y: 40,
+      toJSON: () => ({})
+    } as DOMRect;
+
+    const { container } = render(<ReminderPopover {...defaultProps} anchorRect={leftTileRect} />);
+    const popover = container.querySelector('.arctic-reminder-popover') as HTMLElement;
+    expect(popover).not.toBeNull();
+
+    // width=280, viewport=320, margin=8 -> maxRight is 32px so left edge stays >= 8px
+    expect(parseFloat(popover.style.width)).toBe(280);
+    expect(parseFloat(popover.style.right)).toBeLessThanOrEqual(32);
+
+    Object.defineProperty(window, 'innerWidth', { value: origInnerWidth, configurable: true });
+  });
+
+  it('rejects past custom timestamps and defaults overdue reminder edits to a future time', () => {
+    const onSave = vi.fn();
+    const onClose = vi.fn();
+    const overdueReminder: TabReminder = {
+      id: 'rem_overdue',
+      targetType: 'bookmark',
+      bookmarkId: 'bm_1',
+      url: 'https://github.com',
+      title: 'GitHub',
+      note: 'Old note',
+      triggerAt: Date.now() - 2 * 60 * 60 * 1000,
+      status: 'fired',
+      createdAt: Date.now() - 3 * 60 * 60 * 1000
+    };
+
+    const { container } = render(
+      <ReminderPopover
+        {...defaultProps}
+        activeReminder={overdueReminder}
+        onSave={onSave}
+        onClose={onClose}
+      />
+    );
+
+    // Enter edit mode on overdue reminder -> defaults to a future time so Save Changes works
+    fireEvent.click(screen.getByText('Edit'));
+    const saveBtn = screen.getByText('Save Changes').closest('button')!;
+    expect(saveBtn).not.toBeDisabled();
+
+    // Selecting a past date disables submission and shows inline validation alert
+    const dateInput = container.querySelector('input[type="datetime-local"]') as HTMLInputElement;
+    fireEvent.change(dateInput, { target: { value: '2020-01-01T09:00' } });
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/future time/i);
+    expect(saveBtn).toBeDisabled();
+    fireEvent.submit(dateInput.closest('form')!);
+    expect(onSave).not.toHaveBeenCalled();
   });
 });

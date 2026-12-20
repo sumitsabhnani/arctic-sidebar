@@ -34,6 +34,7 @@ import {
 import {
   getStoredReminders,
   saveStoredReminders,
+  sanitizeReminders,
   updateBadgeCount,
   REMINDERS_STORAGE_KEY
 } from '../sidepanel/utils/reminderStorage';
@@ -143,8 +144,8 @@ export async function handleStartup(): Promise<void> {
   await syncEdgeTriggerContentScript(true);
   await syncHighlightPillContentScript(true, true);
 
-  // Reconcile and schedule alarms on startup
-  await reconcileReminders();
+  // Reconcile and schedule alarms on startup (clear ephemeral previous-session tabIds)
+  await reconcileReminders({ clearEphemeralTabIds: true });
 }
 
 chrome.runtime.onInstalled.addListener(handleInstalled);
@@ -365,6 +366,7 @@ export async function handleTabRemoved(
     }
 
     scheduleEdgeItemsBroadcast(removeInfo?.windowId);
+    await clearTabIdFromReminders(tabId);
   }
 }
 
@@ -579,6 +581,8 @@ export async function handleTabReplaced(
       }
     }
   });
+
+  await migrateTabIdInReminders(removedTabId, addedTabId);
 }
 
 chrome.tabs.onReplaced.addListener(handleTabReplaced);
@@ -730,6 +734,142 @@ chrome.tabs.onUpdated.addListener(handleTabUpdated);
 let alarmLock: Promise<void> = Promise.resolve();
 const recentlyNotified = new Map<string, number>();
 
+function withAlarmLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = alarmLock.then(fn, fn);
+  alarmLock = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+function doesReminderMatchTabUrl(tab: chrome.tabs.Tab, reminderUrl: string): boolean {
+  const effectiveUrl = getEffectiveTabUrl(tab);
+  if (!effectiveUrl || !reminderUrl) return false;
+  return (
+    normalizeUrl(effectiveUrl) === normalizeUrl(reminderUrl) ||
+    doesTabUrlMatchBookmark(effectiveUrl, reminderUrl)
+  );
+}
+
+async function clearTabIdFromReminders(tabId: number): Promise<void> {
+  await withAlarmLock(async () => {
+    try {
+      const reminders = await getStoredReminders();
+      let changed = false;
+      for (const r of reminders) {
+        if (r.tabId === tabId) {
+          delete r.tabId;
+          changed = true;
+        }
+      }
+      if (changed) {
+        await saveStoredReminders(reminders);
+      }
+    } catch {
+      // ignore
+    }
+  });
+}
+
+async function migrateTabIdInReminders(removedTabId: number, addedTabId: number): Promise<void> {
+  await withAlarmLock(async () => {
+    try {
+      const reminders = await getStoredReminders();
+      let changed = false;
+      for (const r of reminders) {
+        if (r.tabId === removedTabId) {
+          r.tabId = addedTabId;
+          changed = true;
+        }
+      }
+      if (changed) {
+        await saveStoredReminders(reminders);
+      }
+    } catch {
+      // ignore
+    }
+  });
+}
+
+async function removeRemindersForBookmarks(bookmarkIds: string[]): Promise<void> {
+  if (bookmarkIds.length === 0) return;
+  const removedSet = new Set(bookmarkIds);
+  await withAlarmLock(async () => {
+    try {
+      const reminders = await getStoredReminders();
+      const removedReminders: TabReminder[] = [];
+      const keptReminders: TabReminder[] = [];
+
+      for (const r of reminders) {
+        if (r.targetType === 'bookmark' && r.bookmarkId && removedSet.has(r.bookmarkId)) {
+          removedReminders.push(r);
+        } else {
+          keptReminders.push(r);
+        }
+      }
+
+      if (removedReminders.length === 0) return;
+
+      for (const r of removedReminders) {
+        if (chrome.alarms && chrome.alarms.clear) {
+          try {
+            await chrome.alarms.clear(`reminder:${r.id}`);
+          } catch {
+            // ignore
+          }
+        }
+        if (chrome.notifications && chrome.notifications.clear) {
+          try {
+            await chrome.notifications.clear(`notif:${r.id}`);
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      await saveStoredReminders(keptReminders);
+      await updateBadgeCount(keptReminders);
+    } catch (err) {
+      console.warn('[Arctic Background] Error cleaning up reminders for removed bookmarks:', err);
+    }
+  });
+}
+
+async function syncReminderAlarms(reminders: TabReminder[]): Promise<void> {
+  const now = Date.now();
+  const activeScheduledIds = new Set<string>();
+
+  for (const reminder of reminders) {
+    if (reminder.status === 'scheduled' && reminder.triggerAt > now) {
+      activeScheduledIds.add(reminder.id);
+      if (chrome.alarms && chrome.alarms.create) {
+        try {
+          await chrome.alarms.create(`reminder:${reminder.id}`, { when: reminder.triggerAt });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  if (chrome.alarms && typeof chrome.alarms.getAll === 'function' && chrome.alarms.clear) {
+    try {
+      const existingAlarms = await chrome.alarms.getAll();
+      for (const alarm of existingAlarms) {
+        if (alarm.name && alarm.name.startsWith('reminder:')) {
+          const id = alarm.name.slice('reminder:'.length);
+          if (!activeScheduledIds.has(id)) {
+            await chrome.alarms.clear(alarm.name);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
 /**
  * Trigger native browser notification for a due/overdue reminder
  */
@@ -752,7 +892,7 @@ export async function showReminderNotification(reminder: TabReminder): Promise<v
     await chrome.notifications.create(`notif:${reminder.id}`, {
       type: 'basic',
       iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
-      title: `Reminder: ${reminder.title}`,
+      title: `Reminder: ${reminder.title || reminder.url || 'Saved Tab'}`,
       message: reminder.note || 'Time to check this tab',
       priority: 2,
       requireInteraction: true,
@@ -768,14 +908,14 @@ export async function showReminderNotification(reminder: TabReminder): Promise<v
 
 /**
  * Handle Alarm Trigger: mark status 'fired', display notification, update badge
- * Safely serialized via alarmLock mutex to prevent read-modify-write race conditions,
+ * Safely serialized via withAlarmLock mutex to prevent read-modify-write race conditions,
  * and batches all simultaneous/due reminders together.
  */
 export async function handleAlarmTrigger(alarm: chrome.alarms.Alarm): Promise<void> {
   if (!alarm.name || !alarm.name.startsWith('reminder:')) return;
   const reminderId = alarm.name.slice('reminder:'.length);
 
-  alarmLock = alarmLock.then(async () => {
+  await withAlarmLock(async () => {
     try {
       const reminders = await getStoredReminders();
       const now = Date.now();
@@ -786,11 +926,11 @@ export async function handleAlarmTrigger(alarm: chrome.alarms.Alarm): Promise<vo
         const isTarget = r.id === reminderId;
         const isDue = r.status === 'scheduled' && r.triggerAt <= now + 2000;
 
-        if (isTarget || isDue) {
-          if (r.status !== 'fired') {
-            r.status = 'fired';
-            hasUpdates = true;
-          }
+        if (isDue) {
+          r.status = 'fired';
+          hasUpdates = true;
+          dueToNotify.push(r);
+        } else if (isTarget && r.status === 'fired') {
           dueToNotify.push(r);
         }
       }
@@ -807,8 +947,6 @@ export async function handleAlarmTrigger(alarm: chrome.alarms.Alarm): Promise<vo
       console.error('[Arctic Background] Error handling alarm trigger:', err);
     }
   });
-
-  await alarmLock;
 }
 
 if (chrome.alarms && chrome.alarms.onAlarm) {
@@ -819,28 +957,27 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
  * Handle Notification Clicks: Focus or open tab, remove reminder, clear notification
  */
 export async function handleNotificationOpenTab(reminderId: string): Promise<void> {
+  let openedOrNotFound = true;
+
   try {
     const reminders = await getStoredReminders();
     const reminder = reminders.find((r) => r.id === reminderId);
 
     if (reminder) {
+      openedOrNotFound = false;
       const tabs = await chrome.tabs.query({});
-      const targetNormalized = normalizeUrl(reminder.url);
 
-      const matchingTab = tabs.find((t) => {
-        if (typeof reminder.tabId === 'number' && t.id === reminder.tabId) {
-          return true;
-        }
+      // Priority 1: matching tabId whose URL is still compatible (or empty while loading)
+      let matchingTab = tabs.find((t) => {
+        if (typeof reminder.tabId !== 'number' || t.id !== reminder.tabId) return false;
         const effectiveUrl = getEffectiveTabUrl(t);
-        if (
-          effectiveUrl &&
-          (normalizeUrl(effectiveUrl) === targetNormalized ||
-            doesTabUrlMatchBookmark(effectiveUrl, reminder.url))
-        ) {
-          return true;
-        }
-        return false;
+        return !effectiveUrl || doesReminderMatchTabUrl(t, reminder.url);
       });
+
+      // Priority 2: any open tab matching the reminder's URL (including sleeping/redirected tabs)
+      if (!matchingTab) {
+        matchingTab = tabs.find((t) => doesReminderMatchTabUrl(t, reminder.url));
+      }
 
       if (matchingTab && typeof matchingTab.id === 'number') {
         if (typeof matchingTab.windowId === 'number') {
@@ -850,35 +987,65 @@ export async function handleNotificationOpenTab(reminderId: string): Promise<voi
             // ignore
           }
         }
-        await chrome.tabs.update(matchingTab.id, { active: true });
-      } else {
+        try {
+          await chrome.tabs.update(matchingTab.id, { active: true });
+          openedOrNotFound = true;
+        } catch {
+          // Tab may have closed mid-flight; fall back to creating a new tab
+          if (reminder.url) {
+            await chrome.tabs.create({ url: reminder.url, active: true });
+            openedOrNotFound = true;
+          }
+        }
+      } else if (reminder.url) {
         await chrome.tabs.create({ url: reminder.url, active: true });
+        openedOrNotFound = true;
+      } else {
+        openedOrNotFound = true;
       }
     }
   } catch (err) {
     console.warn('[Arctic Background] Could not focus/open tab for reminder:', err);
   }
 
-  await handleNotificationDismiss(reminderId);
+  if (openedOrNotFound) {
+    await handleNotificationDismiss(reminderId);
+  }
 }
 
 /**
- * Dismiss Notification: Remove from storage, clear notification, update badge
+ * Dismiss Notification: Remove from storage, clear alarm & notification, update badge
  */
 export async function handleNotificationDismiss(reminderId: string): Promise<void> {
-  try {
-    const notifId = `notif:${reminderId}`;
-    if (chrome.notifications && chrome.notifications.clear) {
-      await chrome.notifications.clear(notifId);
-    }
+  await withAlarmLock(async () => {
+    try {
+      const notifId = `notif:${reminderId}`;
+      if (chrome.notifications && chrome.notifications.clear) {
+        try {
+          await chrome.notifications.clear(notifId);
+        } catch {
+          // ignore
+        }
+      }
 
-    const reminders = await getStoredReminders();
-    const filtered = reminders.filter((r) => r.id !== reminderId);
-    await saveStoredReminders(filtered);
-    await updateBadgeCount(filtered);
-  } catch (err) {
-    console.error('[Arctic Background] Error dismissing reminder:', err);
-  }
+      if (chrome.alarms && chrome.alarms.clear) {
+        try {
+          await chrome.alarms.clear(`reminder:${reminderId}`);
+        } catch {
+          // ignore
+        }
+      }
+
+      const reminders = await getStoredReminders();
+      const filtered = reminders.filter((r) => r.id !== reminderId);
+      if (filtered.length !== reminders.length) {
+        await saveStoredReminders(filtered);
+      }
+      await updateBadgeCount(filtered);
+    } catch (err) {
+      console.error('[Arctic Background] Error dismissing reminder:', err);
+    }
+  });
 }
 
 if (chrome.notifications) {
@@ -906,42 +1073,59 @@ if (chrome.notifications) {
 }
 
 /**
- * Startup Reconciliation: Check scheduled reminders; fire if overdue, otherwise ensure alarm exists
+ * Startup & Wake Reconciliation: Check scheduled reminders; fire if overdue,
+ * ensure future alarms exist, prune orphaned alarms, and optionally clear stale session tabIds.
  */
-export async function reconcileReminders(): Promise<void> {
-  try {
-    const reminders = await getStoredReminders();
-    let hasChanges = false;
-    const now = Date.now();
+export async function reconcileReminders(options?: {
+  clearEphemeralTabIds?: boolean;
+}): Promise<void> {
+  await withAlarmLock(async () => {
+    try {
+      const reminders = await getStoredReminders();
+      let hasChanges = false;
+      const now = Date.now();
+      const dueToNotify: TabReminder[] = [];
 
-    for (const reminder of reminders) {
-      if (reminder.status === 'scheduled') {
-        if (reminder.triggerAt <= now) {
+      for (const reminder of reminders) {
+        if (options?.clearEphemeralTabIds && typeof reminder.tabId === 'number') {
+          delete reminder.tabId;
+          hasChanges = true;
+        }
+        if (reminder.status === 'scheduled' && reminder.triggerAt <= now) {
           reminder.status = 'fired';
           hasChanges = true;
-          await showReminderNotification(reminder);
-        } else if (chrome.alarms && chrome.alarms.create) {
-          await chrome.alarms.create(`reminder:${reminder.id}`, { when: reminder.triggerAt });
+          dueToNotify.push(reminder);
         }
       }
-    }
 
-    if (hasChanges) {
-      await saveStoredReminders(reminders);
+      await syncReminderAlarms(reminders);
+
+      if (hasChanges) {
+        await saveStoredReminders(reminders);
+      }
+      await updateBadgeCount(reminders);
+
+      for (const reminder of dueToNotify) {
+        await showReminderNotification(reminder);
+      }
+    } catch (err) {
+      console.error('[Arctic Background] Error reconciling reminders:', err);
     }
-    await updateBadgeCount(reminders);
-  } catch (err) {
-    console.error('[Arctic Background] Error reconciling reminders:', err);
-  }
+  });
 }
 
-// Keep badge count and edge trigger registration synced when storage changes
+// Keep badge count, synced alarms, and edge trigger registration synced when storage changes
 if (chrome.storage && chrome.storage.onChanged) {
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName === 'sync' || areaName === 'local') {
       if (changes[REMINDERS_STORAGE_KEY]) {
-        const newReminders = changes[REMINDERS_STORAGE_KEY].newValue as TabReminder[] | undefined;
-        updateBadgeCount(newReminders);
+        const newReminders = sanitizeReminders(changes[REMINDERS_STORAGE_KEY].newValue);
+        void updateBadgeCount(newReminders);
+        if (areaName === 'sync') {
+          void withAlarmLock(async () => {
+            await syncReminderAlarms(newReminders);
+          });
+        }
       }
     }
     if (areaName === 'local' && changes.edgeTriggerEnabled !== undefined) {
@@ -1846,6 +2030,7 @@ export async function handleBookmarkRemoved(
   if (isScratchpadBookmarkMutation(removeInfo)) return;
 
   if (removedIds.length > 0) {
+    await removeRemindersForBookmarks(removedIds);
     await withSessionLock(async () => {
       const session = await getSessionState();
       const removedSet = new Set(removedIds);
@@ -2862,6 +3047,13 @@ export function handleRuntimeMessage(
         });
       }
     })();
+    return true;
+  }
+
+  if (message.type === 'RECONCILE_DUE_REMINDERS') {
+    void reconcileReminders().then(() => {
+      sendResponse({ ok: true });
+    });
     return true;
   }
 
