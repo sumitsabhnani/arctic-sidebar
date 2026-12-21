@@ -528,4 +528,257 @@ describe('NewTabEdgeTrigger component', () => {
       mockChrome.runtime.onMessage.addListener = origAddListener;
     }
   });
+
+  it('does not resurrect the push rail when openSidePanelWindowIds updates after viewport resize already completed', async () => {
+    const origInnerWidth = window.innerWidth;
+    let mockViewportWidth = 1440;
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      get: () => mockViewportWidth
+    });
+    const rectSpy = vi
+      .spyOn(document.documentElement, 'getBoundingClientRect')
+      .mockImplementation(
+        () =>
+          ({
+            width: mockViewportWidth,
+            height: 900,
+            top: 0,
+            left: 0,
+            right: mockViewportWidth,
+            bottom: 900,
+            x: 0,
+            y: 0,
+            toJSON: () => ({})
+          }) as DOMRect
+      );
+
+    try {
+      mockChrome.__setLocalStorage({
+        edgeTriggerEnabled: true,
+        edgeTriggerMode: 'push',
+        sidebarDockSide: 'left'
+      });
+      mockChrome.__setSessionStorage({ openSidePanelWindowIds: [] });
+
+      const winIdRef = { current: 10 } as React.MutableRefObject<number | null>;
+      render(<NewTabEdgeTrigger theme="dark" colorTheme="glacier-blue" windowIdRef={winIdRef} />);
+
+      const expandBtn = await screen.findByLabelText('Show Arctic Sidebar');
+      expect(document.documentElement.style.paddingLeft).toBe('36px');
+
+      // 1. User clicks Expand -> holds 36px rail until Chrome shrinks viewport
+      await act(async () => {
+        fireEvent.click(expandBtn);
+      });
+      expect(screen.queryByTestId('newtab-edge-trigger')).toBeInTheDocument();
+
+      // 2. Chrome shrinks viewport (1440 -> 1120) -> hold completes, rail unmounts and padding clears
+      mockViewportWidth = 1120;
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'));
+      });
+      expect(screen.queryByTestId('newtab-edge-trigger')).not.toBeInTheDocument();
+      expect(document.documentElement.style.paddingLeft).toBe('');
+
+      // 3. sidepanel.html finishes booting and writes openSidePanelWindowIds: [10] -> must NOT re-mount rail!
+      await act(async () => {
+        await chrome.storage.session.set({ openSidePanelWindowIds: [10] });
+      });
+      expect(screen.queryByTestId('newtab-edge-trigger')).not.toBeInTheDocument();
+      expect(document.documentElement.style.paddingLeft).toBe('');
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        value: origInnerWidth
+      });
+    }
+  });
+
+  it('handles EDGE_WINDOW_CHANGED migration, suppresses push padding in fullscreen, clamps tall folder flyouts, and hydrates cold folder favicons', async () => {
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerHeight', {
+      configurable: true,
+      value: 500
+    });
+
+    let runtimeMessageListener: ((msg: unknown) => void) | null = null;
+    const origAddListener = mockChrome.runtime.onMessage.addListener;
+    mockChrome.runtime.onMessage.addListener = vi.fn((fn: any) => {
+      runtimeMessageListener = fn;
+      return origAddListener(fn);
+    }) as any;
+
+    let backendWinId = 10;
+    mockChrome.runtime.onMessage.addListener(
+      (
+        msg: unknown,
+        _sender: chrome.runtime.MessageSender,
+        sendResponse: (resp?: unknown) => void
+      ) => {
+        const m = msg as { type?: string; windowId?: number };
+        if (m?.type === 'GET_EDGE_TRIGGER_STATE') {
+          sendResponse({
+            windowId: m.windowId ?? backendWinId,
+            openWindowIds: [],
+            edgeTriggerEnabled: true,
+            side: 'left',
+            mode: 'push',
+            quickAccessItems: [],
+            spaceItems: [
+              {
+                type: 'folder',
+                id: 'f-tall',
+                title: 'Tall Folder',
+                hasActiveChild: false,
+                hasOpenChild: false,
+                hasNavigatedAwayChild: false,
+                itemCount: 1,
+                children: [
+                  {
+                    type: 'bookmark',
+                    id: 'f-cold-bm',
+                    title: 'Cold Spec',
+                    url: 'https://cold.example.com/spec',
+                    faviconDataUrl: '',
+                    isActive: false,
+                    isOpen: false,
+                    isNavigatedAway: false
+                  }
+                ]
+              }
+            ],
+            todayTabItems:
+              (m.windowId ?? backendWinId) === 10
+                ? [
+                    {
+                      tabId: 111,
+                      title: 'Win10 Today',
+                      url: 'https://w10.example.com',
+                      faviconDataUrl: '',
+                      isActive: false
+                    }
+                  ]
+                : [
+                    {
+                      tabId: 222,
+                      title: 'Win20 Today',
+                      url: 'https://w20.example.com',
+                      faviconDataUrl: '',
+                      isActive: true
+                    }
+                  ]
+          });
+        } else if (m?.type === 'GET_EDGE_FOLDER_FAVICONS') {
+          sendResponse({
+            ok: true,
+            favicons: {
+              'https://cold.example.com/spec': 'data:image/png;base64,LAZY_FOLDER_ICON'
+            }
+          });
+        }
+      }
+    );
+
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get() {
+        return this.getAttribute?.('role') === 'menu' ? 380 : 28;
+      }
+    });
+
+    try {
+      mockChrome.__setLocalStorage({
+        edgeTriggerEnabled: true,
+        edgeTriggerMode: 'push',
+        sidebarDockSide: 'left'
+      });
+      mockChrome.__setSessionStorage({ openSidePanelWindowIds: [] });
+
+      const winIdRef = { current: 10 } as React.MutableRefObject<number | null>;
+      render(<NewTabEdgeTrigger theme="dark" colorTheme="glacier-blue" windowIdRef={winIdRef} />);
+
+      expect(await screen.findByLabelText('Win10 Today')).toBeInTheDocument();
+      expect(document.documentElement.style.paddingLeft).toBe('36px');
+
+      // 1. Opening a tall 380px folder near y=420 in a 500px-high viewport clamps top to 500 - 380 - 8 = 112px (never clipped at 260px)
+      const folderBtn = screen.getByLabelText('Tall Folder');
+      vi.spyOn(folderBtn, 'getBoundingClientRect').mockReturnValue({
+        top: 420,
+        bottom: 448,
+        left: 4,
+        right: 32,
+        width: 28,
+        height: 28,
+        x: 4,
+        y: 420,
+        toJSON: () => ({})
+      } as DOMRect);
+
+      await act(async () => {
+        fireEvent.click(folderBtn);
+      });
+
+      const menu = screen.getByRole('menu', { name: 'Tall Folder' });
+      expect(menu.style.top).toBe('112px');
+
+      // Cold folder item hydrated via GET_EDGE_FOLDER_FAVICONS
+      const coldImg = screen.getByText('Cold Spec').closest('button')?.querySelector('img');
+      expect(coldImg?.getAttribute('src')).toBe('data:image/png;base64,LAZY_FOLDER_ICON');
+
+      // 2. Fullscreen suppresses rail and removes 36px root padding cleanly
+      Object.defineProperty(document, 'fullscreenElement', {
+        configurable: true,
+        value: document.documentElement
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event('fullscreenchange'));
+      });
+      expect(screen.queryByTestId('newtab-edge-trigger')).not.toBeInTheDocument();
+      expect(document.documentElement.style.paddingLeft).toBe('');
+
+      Object.defineProperty(document, 'fullscreenElement', {
+        configurable: true,
+        value: null
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event('fullscreenchange'));
+      });
+      expect(await screen.findByTestId('newtab-edge-trigger')).toBeInTheDocument();
+      expect(document.documentElement.style.paddingLeft).toBe('36px');
+
+      // 3. Moving tab to Window 20 via EDGE_WINDOW_CHANGED updates windowId, re-hydrates Window 20 items, and targets Window 20 on Expand
+      backendWinId = 20;
+      await act(async () => {
+        runtimeMessageListener?.({
+          type: 'EDGE_WINDOW_CHANGED',
+          windowId: 20,
+          openWindowIds: []
+        });
+      });
+
+      expect(await screen.findByLabelText('Win20 Today')).toBeInTheDocument();
+      expect(screen.queryByLabelText('Win10 Today')).not.toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(screen.getByLabelText('Show Arctic Sidebar'));
+      });
+      expect(mockChrome.sidePanel.open).toHaveBeenCalledWith({ windowId: 20 });
+    } finally {
+      Object.defineProperty(document, 'fullscreenElement', {
+        configurable: true,
+        value: null
+      });
+      Object.defineProperty(window, 'innerHeight', {
+        configurable: true,
+        value: origInnerHeight
+      });
+      if (origOffsetHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
+      }
+      mockChrome.runtime.onMessage.addListener = origAddListener;
+    }
+  });
 });

@@ -1010,4 +1010,154 @@ describe('edgeTrigger content script (full-height Quick Access stripe)', () => {
       });
     }
   });
+
+  it('restores shifted host position:fixed elements across extension reloads when the prior isolated world was destroyed', async () => {
+    const fixedHeader = document.createElement('header');
+    fixedHeader.style.position = 'fixed';
+    fixedHeader.style.left = '0px';
+    fixedHeader.style.top = '0px';
+    fixedHeader.style.maxWidth = 'none';
+    document.body.appendChild(fixedHeader);
+
+    try {
+      mockChrome.__setLocalStorage({
+        edgeTriggerEnabled: true,
+        edgeTriggerMode: 'push',
+        sidebarDockSide: 'left'
+      });
+
+      let sidePanelOpenWindowIds: number[] = [];
+      mockChrome.runtime.onMessage.addListener(
+        (
+          msg: unknown,
+          _sender: chrome.runtime.MessageSender,
+          sendResponse: (resp?: unknown) => void
+        ) => {
+          const m = msg as { type?: string };
+          if (m?.type === 'GET_EDGE_TRIGGER_STATE') {
+            sendResponse({
+              windowId: 10,
+              openWindowIds: sidePanelOpenWindowIds,
+              edgeTriggerEnabled: true,
+              side: 'left',
+              mode: 'push',
+              quickAccessItems: []
+            });
+          }
+        }
+      );
+
+      await import('./edgeTrigger');
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(fixedHeader.style.left).toBe('36px');
+      expect(fixedHeader.getAttribute('data-arctic-fixed-saved')).not.toBeNull();
+
+      // Simulate extension reload/update where the old isolated world was destroyed leaving orphaned DOM shifts behind
+      const win = window as Window & { __arcticEdgeTriggerCleanup?: () => void };
+      win.__arcticEdgeTriggerCleanup?.();
+      delete win.__arcticEdgeTriggerCleanup;
+      sidePanelOpenWindowIds = [10];
+      mockChrome.__setSessionStorage({ openSidePanelWindowIds: [10] });
+
+      fixedHeader.setAttribute(
+        'data-arctic-fixed-saved',
+        JSON.stringify({
+          prop: 'left',
+          value: '0px',
+          priority: '',
+          maxWidthValue: 'none',
+          maxWidthPriority: '',
+          adjustedMaxWidth: true
+        })
+      );
+      fixedHeader.style.setProperty('left', '36px', 'important');
+      fixedHeader.style.setProperty('max-width', 'calc(100vw - 36px)', 'important');
+
+      vi.resetModules();
+      await import('./edgeTrigger');
+      await new Promise((r) => setTimeout(r, 15));
+
+      // New isolated world restores the orphaned shifted fixed element cleanly even while Side Panel is open
+      expect(fixedHeader.style.left).toBe('0px');
+      expect(fixedHeader.style.maxWidth).toBe('none');
+      expect(fixedHeader.getAttribute('data-arctic-fixed-saved')).toBeNull();
+    } finally {
+      fixedHeader.remove();
+    }
+  });
+
+  it('validates EDGE_WINDOW_CHANGED payloads and re-hydrates window-scoped Today Tabs when attached to a new window', async () => {
+    mockChrome.__setLocalStorage({
+      edgeTriggerEnabled: true,
+      edgeTriggerMode: 'push',
+      sidebarDockSide: 'left'
+    });
+
+    let currentBackendWindowId = 10;
+    mockChrome.runtime.onMessage.addListener(
+      (
+        msg: unknown,
+        _sender: chrome.runtime.MessageSender,
+        sendResponse: (resp?: unknown) => void
+      ) => {
+        const m = msg as { type?: string };
+        if (m?.type === 'GET_EDGE_TRIGGER_STATE') {
+          sendResponse({
+            windowId: currentBackendWindowId,
+            openWindowIds: [],
+            edgeTriggerEnabled: true,
+            side: 'left',
+            mode: 'push',
+            quickAccessItems: [],
+            spaceItems: [],
+            todayTabItems:
+              currentBackendWindowId === 10
+                ? [
+                    {
+                      tabId: 101,
+                      title: 'Window 10 Tab',
+                      url: 'https://win10.example.com',
+                      faviconDataUrl: '',
+                      isActive: true
+                    }
+                  ]
+                : [
+                    {
+                      tabId: 202,
+                      title: 'Window 20 Tab',
+                      url: 'https://win20.example.com',
+                      faviconDataUrl: '',
+                      isActive: true
+                    }
+                  ]
+          });
+        }
+      }
+    );
+
+    await import('./edgeTrigger');
+    await new Promise((r) => setTimeout(r, 15));
+
+    const root = capturedShadowRoots[0];
+    expect(root.querySelector('button[data-tab-id="101"]')).not.toBeNull();
+
+    // 1. Malformed EDGE_WINDOW_CHANGED without numeric windowId is ignored (never overwrites myWindowId with undefined)
+    chrome.runtime.sendMessage({ type: 'EDGE_WINDOW_CHANGED' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(document.getElementById('arctic-edge-trigger-host')).not.toBeNull();
+    expect(root.querySelector('button[data-tab-id="101"]')).not.toBeNull();
+
+    // 2. Valid EDGE_WINDOW_CHANGED to Window 20 clears Window 10 items and hydrates Window 20 items
+    currentBackendWindowId = 20;
+    chrome.runtime.sendMessage({
+      type: 'EDGE_WINDOW_CHANGED',
+      windowId: 20,
+      openWindowIds: []
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(root.querySelector('button[data-tab-id="101"]')).toBeNull();
+    expect(root.querySelector('button[data-tab-id="202"]')).not.toBeNull();
+  });
 });

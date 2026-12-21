@@ -58,6 +58,61 @@
 
   const HOST_ID = 'arctic-edge-trigger-host';
   const SUPERSEDE_EVENT = 'arctic-edge-trigger-supersede';
+  const SAVED_FIXED_ATTR = 'data-arctic-fixed-saved';
+  const MAX_LOCAL_FAVICON_CACHE_ENTRIES = 160;
+  const MAX_SUBFOLDER_OVERRIDES = 120;
+
+  function applyFixedStyleRestore(el: Element, saved: SavedFixedStyle): void {
+    if (!(el instanceof HTMLElement)) return;
+    try {
+      el.style.removeProperty(saved.prop);
+      if (saved.value) {
+        el.style.setProperty(saved.prop, saved.value, saved.priority);
+      }
+      if (saved.adjustedMaxWidth) {
+        el.style.removeProperty('max-width');
+        if (saved.maxWidthValue) {
+          el.style.setProperty('max-width', saved.maxWidthValue, saved.maxWidthPriority);
+        }
+      }
+      el.removeAttribute(SAVED_FIXED_ATTR);
+    } catch {
+      // ignore detached node errors
+    }
+  }
+
+  function restoreOrphanedShiftedFixedElements(): void {
+    if (typeof document === 'undefined') return;
+    try {
+      document.querySelectorAll(`[${SAVED_FIXED_ATTR}]`).forEach((node) => {
+        const raw = node.getAttribute(SAVED_FIXED_ATTR);
+        if (!raw) {
+          node.removeAttribute(SAVED_FIXED_ATTR);
+          return;
+        }
+        try {
+          const parsed = JSON.parse(raw) as Partial<SavedFixedStyle>;
+          if (parsed && (parsed.prop === 'left' || parsed.prop === 'right')) {
+            applyFixedStyleRestore(node, {
+              prop: parsed.prop,
+              value: typeof parsed.value === 'string' ? parsed.value : '',
+              priority: typeof parsed.priority === 'string' ? parsed.priority : '',
+              maxWidthValue: typeof parsed.maxWidthValue === 'string' ? parsed.maxWidthValue : '',
+              maxWidthPriority:
+                typeof parsed.maxWidthPriority === 'string' ? parsed.maxWidthPriority : '',
+              adjustedMaxWidth: Boolean(parsed.adjustedMaxWidth)
+            });
+            return;
+          }
+        } catch {
+          // ignore malformed attribute
+        }
+        node.removeAttribute(SAVED_FIXED_ATTR);
+      });
+    } catch {
+      // ignore
+    }
+  }
 
   interface GlobalWithCleanup extends Window {
     __arcticEdgeTriggerCleanup?: () => void;
@@ -72,12 +127,13 @@
     }
   }
 
-  // Tear down any orphaned DOM hosts/styles left behind by a previous extension isolated world (e.g. reload/update)
+  // Tear down any orphaned DOM hosts/styles/fixed shifts left behind by a previous extension isolated world (e.g. reload/update)
   try {
     document.dispatchEvent(new CustomEvent(SUPERSEDE_EVENT));
     document.querySelectorAll(`#${HOST_ID}`).forEach((el) => el.remove());
     document.querySelectorAll(`#${PAGE_PUSH_STYLE_ID}`).forEach((el) => el.remove());
     document.documentElement?.removeAttribute('data-arctic-edge-push');
+    restoreOrphanedShiftedFixedElements();
   } catch {
     // ignore
   }
@@ -529,8 +585,41 @@
 
   let openFolderId: string | null = null;
   let openFolderAnchorTop = 48;
+  let isFlyoutDismissTrackingActive = false;
+  let railItemsDirty = false;
   const subfolderExpansionOverrides = new Map<string, boolean>();
   const localFaviconCache = new Map<string, string>();
+
+  function setCachedLocalFavicon(url: string, dataUrl: string): void {
+    if (!url || !dataUrl) return;
+    if (localFaviconCache.has(url)) {
+      localFaviconCache.delete(url);
+    } else if (localFaviconCache.size >= MAX_LOCAL_FAVICON_CACHE_ENTRIES) {
+      const oldestKey = localFaviconCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        localFaviconCache.delete(oldestKey);
+      }
+    }
+    localFaviconCache.set(url, dataUrl);
+  }
+
+  function evictCachedLocalFaviconIfMatches(url: string, failedSrc: string): void {
+    if (url && failedSrc && localFaviconCache.get(url) === failedSrc) {
+      localFaviconCache.delete(url);
+    }
+  }
+
+  function setSubfolderExpansionOverride(folderId: string, expanded: boolean): void {
+    if (subfolderExpansionOverrides.has(folderId)) {
+      subfolderExpansionOverrides.delete(folderId);
+    } else if (subfolderExpansionOverrides.size >= MAX_SUBFOLDER_OVERRIDES) {
+      const oldestKey = subfolderExpansionOverrides.keys().next().value;
+      if (oldestKey !== undefined) {
+        subfolderExpansionOverrides.delete(oldestKey);
+      }
+    }
+    subfolderExpansionOverrides.set(folderId, expanded);
+  }
 
   // Page-push state
   let activePushedSide: 'left' | 'right' | null = null;
@@ -693,24 +782,10 @@
 
   function restoreShiftedFixedElements(): void {
     for (const [el, saved] of shiftedFixedElements.entries()) {
-      try {
-        if (saved.value) {
-          el.style.setProperty(saved.prop, saved.value, saved.priority);
-        } else {
-          el.style.removeProperty(saved.prop);
-        }
-        if (saved.adjustedMaxWidth) {
-          if (saved.maxWidthValue) {
-            el.style.setProperty('max-width', saved.maxWidthValue, saved.maxWidthPriority);
-          } else {
-            el.style.removeProperty('max-width');
-          }
-        }
-      } catch {
-        // ignore detached node errors
-      }
+      applyFixedStyleRestore(el, saved);
     }
     shiftedFixedElements.clear();
+    restoreOrphanedShiftedFixedElements();
   }
 
   function removePagePush(): void {
@@ -767,15 +842,11 @@
   function shiftEdgeFixedElements(side: 'left' | 'right', includeFullDomScan = false): void {
     if (typeof document === 'undefined' || !document.body) return;
 
-    // Pass 1 (Pure DOM Reads): collect any previously shifted elements that are no longer fixed,
+    // Pass 1 (Pure DOM Reads): collect any previously shifted elements that are detached or no longer fixed,
     // plus all new outermost fixed elements overlapping the docked edge, without mutating styles mid-loop.
     const toRestore: Array<[HTMLElement, SavedFixedStyle]> = [];
     for (const [el, saved] of Array.from(shiftedFixedElements.entries())) {
-      if (!el.isConnected) {
-        shiftedFixedElements.delete(el);
-        continue;
-      }
-      if (window.getComputedStyle(el).position !== 'fixed') {
+      if (!el.isConnected || window.getComputedStyle(el).position !== 'fixed') {
         toRestore.push([el, saved]);
       }
     }
@@ -941,19 +1012,16 @@
 
     // Pass 2 (Pure DOM Writes): apply all style restorations and fixed shifts in a single batch
     for (const [el, saved] of toRestore) {
-      if (saved.value) el.style.setProperty(saved.prop, saved.value, saved.priority);
-      else el.style.removeProperty(saved.prop);
-      if (saved.adjustedMaxWidth) {
-        if (saved.maxWidthValue) {
-          el.style.setProperty('max-width', saved.maxWidthValue, saved.maxWidthPriority);
-        } else {
-          el.style.removeProperty('max-width');
-        }
-      }
+      applyFixedStyleRestore(el, saved);
       shiftedFixedElements.delete(el);
     }
 
     for (const shift of pendingShifts) {
+      try {
+        shift.el.setAttribute(SAVED_FIXED_ATTR, JSON.stringify(shift.saved));
+      } catch {
+        // ignore attribute write errors
+      }
       shift.el.style.setProperty(shift.prop, `${shift.targetPx}px`, 'important');
       if (shift.spansFullViewport) {
         shift.el.style.setProperty('max-width', `calc(100vw - ${RAIL_WIDTH_PX}px)`, 'important');
@@ -1562,10 +1630,6 @@
   }
 
   const handleExpandedMouseMove = (e: MouseEvent) => {
-    if (!isExtensionContextValid()) {
-      cleanupAll();
-      return;
-    }
     if (triggerMode !== 'hover' || !isHoverExpanded) {
       syncHoverTrackingListeners();
       return;
@@ -1575,8 +1639,14 @@
       dockSide === 'left'
         ? e.clientX <= RAIL_WIDTH_PX + 4
         : e.clientX >= (window.innerWidth || 0) - (RAIL_WIDTH_PX + 4);
-    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-    const inHost = Boolean(hostEl && (e.target === hostEl || path.includes(hostEl)));
+    let inHost = false;
+    if (!inRailZone && hostEl) {
+      if (e.target === hostEl) {
+        inHost = true;
+      } else if (openFolderId && typeof e.composedPath === 'function') {
+        inHost = e.composedPath().includes(hostEl);
+      }
+    }
 
     if (inRailZone || inHost) {
       isPointerInsideRail = true;
@@ -1587,6 +1657,10 @@
     } else {
       isPointerInsideRail = false;
       if (!openFolderId && !isDraggingScrollbar && !hoverCollapseTimer) {
+        if (!isExtensionContextValid()) {
+          cleanupAll();
+          return;
+        }
         scheduleHoverCollapse();
       }
     }
@@ -1703,7 +1777,7 @@
       for (const n of nodes) {
         if (n.type === 'bookmark') {
           if (n.faviconDataUrl) {
-            localFaviconCache.set(n.url, n.faviconDataUrl);
+            setCachedLocalFavicon(n.url, n.faviconDataUrl);
           } else if (n.url && !localFaviconCache.has(n.url)) {
             urls.push(n.url);
           }
@@ -1730,7 +1804,7 @@
           let updatedAny = false;
           for (const [u, dataUrl] of Object.entries(resp.favicons)) {
             if (dataUrl) {
-              localFaviconCache.set(u, dataUrl);
+              setCachedLocalFavicon(u, dataUrl);
               updatedAny = true;
             }
           }
@@ -1741,6 +1815,19 @@
       );
     } catch {
       // ignore
+    }
+  }
+
+  function syncFlyoutDismissListeners(): void {
+    const shouldTrack = Boolean(hostEl && openFolderId);
+    if (shouldTrack && !isFlyoutDismissTrackingActive) {
+      isFlyoutDismissTrackingActive = true;
+      window.addEventListener('pointerdown', handleWindowPointerDown, true);
+      window.addEventListener('keydown', handleWindowKeyDown, true);
+    } else if (!shouldTrack && isFlyoutDismissTrackingActive) {
+      isFlyoutDismissTrackingActive = false;
+      window.removeEventListener('pointerdown', handleWindowPointerDown, true);
+      window.removeEventListener('keydown', handleWindowKeyDown, true);
     }
   }
 
@@ -1761,9 +1848,11 @@
 
   function closeFolderFlyout(): void {
     if (!openFolderId && (!flyoutEl || flyoutEl.getAttribute('data-visible') === 'false')) {
+      syncFlyoutDismissListeners();
       return;
     }
     openFolderId = null;
+    syncFlyoutDismissListeners();
     if (flyoutEl) {
       flyoutEl.setAttribute('data-visible', 'false');
       flyoutEl.textContent = '';
@@ -1886,6 +1975,7 @@
               img.alt = '';
               img.src = favSrc;
               img.addEventListener('error', () => {
+                evictCachedLocalFaviconIfMatches(node.url, favSrc);
                 img.remove();
                 appendRowMonogram();
               });
@@ -1970,7 +2060,7 @@
 
             subBtn.addEventListener('click', (e) => {
               e.stopPropagation();
-              subfolderExpansionOverrides.set(node.id, !isExpanded);
+              setSubfolderExpansionOverride(node.id, !isExpanded);
               renderFolderFlyout();
             });
 
@@ -1988,6 +2078,7 @@
 
     flyoutEl.appendChild(body);
     flyoutEl.setAttribute('data-visible', 'true');
+    syncFlyoutDismissListeners();
 
     if (dockSide === 'left') {
       flyoutEl.style.left = '42px';
@@ -2032,7 +2123,7 @@
 
     const favSrc = item.faviconDataUrl || localFaviconCache.get(item.url) || '';
     if (item.faviconDataUrl) {
-      localFaviconCache.set(item.url, item.faviconDataUrl);
+      setCachedLocalFavicon(item.url, item.faviconDataUrl);
     }
 
     if (favSrc) {
@@ -2041,6 +2132,7 @@
       img.alt = '';
       img.src = favSrc;
       img.addEventListener('error', () => {
+        evictCachedLocalFaviconIfMatches(item.url, favSrc);
         img.remove();
         appendMonogram();
       });
@@ -2234,7 +2326,7 @@
 
     const favSrc = item.faviconDataUrl || localFaviconCache.get(item.url) || '';
     if (item.faviconDataUrl && item.url) {
-      localFaviconCache.set(item.url, item.faviconDataUrl);
+      setCachedLocalFavicon(item.url, item.faviconDataUrl);
     }
 
     if (favSrc) {
@@ -2243,6 +2335,7 @@
       img.alt = '';
       img.src = favSrc;
       img.addEventListener('error', () => {
+        evictCachedLocalFaviconIfMatches(item.url, favSrc);
         img.remove();
         appendMonogram();
       });
@@ -2382,6 +2475,7 @@
 
   function renderRailItems(): void {
     if (!listEl || !dividerEl) return;
+    railItemsDirty = false;
     hideTooltip();
     listEl.textContent = '';
 
@@ -2475,6 +2569,7 @@
       listResizeObserver = null;
     }
     openFolderId = null;
+    syncFlyoutDismissListeners();
     lastActiveItemKey = null;
     isHoverExpanded = false;
     isPointerInsideRail = false;
@@ -2787,7 +2882,11 @@
     syncPagePush();
     updateVisualAttributes();
     if (wasMounted) {
-      renderRailItems();
+      if (railItemsDirty) {
+        renderRailItems();
+      } else if (openFolderId) {
+        renderFolderFlyout();
+      }
     }
   }
 
@@ -2886,17 +2985,24 @@
       chrome.runtime.sendMessage({ type: 'GET_EDGE_TRIGGER_STATE' }, (resp) => {
         void chrome.runtime.lastError;
         if (!isExtensionContextValid() || !resp || typeof resp !== 'object') return;
+        let updated = false;
         if (Array.isArray(resp.quickAccessItems)) {
           quickAccessItems = resp.quickAccessItems;
           hasHydratedItems = true;
+          updated = true;
         }
         if (Array.isArray(resp.spaceItems)) {
           spaceItems = resp.spaceItems;
           hasHydratedItems = true;
+          updated = true;
         }
         if (Array.isArray(resp.todayTabItems)) {
           todayTabItems = resp.todayTabItems;
           hasHydratedItems = true;
+          updated = true;
+        }
+        if (updated) {
+          railItemsDirty = true;
         }
         if (resp.mode === 'push' || resp.mode === 'hover') {
           triggerMode = resp.mode;
@@ -2904,7 +3010,9 @@
         if (hostEl) {
           syncPagePush();
           updateVisualAttributes();
-          renderRailItems();
+          if (updated) {
+            renderRailItems();
+          }
         }
       });
     } catch {
@@ -3020,14 +3128,17 @@
         if (Array.isArray(message.quickAccessItems)) {
           quickAccessItems = message.quickAccessItems;
           hasHydratedItems = true;
+          railItemsDirty = true;
         }
         if (Array.isArray(message.spaceItems)) {
           spaceItems = message.spaceItems;
           hasHydratedItems = true;
+          railItemsDirty = true;
         }
         if (Array.isArray(message.todayTabItems)) {
           todayTabItems = message.todayTabItems;
           hasHydratedItems = true;
+          railItemsDirty = true;
         }
         if (hasHydratedItems && pendingHydrateTimer) {
           clearTimeout(pendingHydrateTimer);
@@ -3063,6 +3174,9 @@
         hasHydratedItems = true;
         updated = true;
       }
+      if (updated) {
+        railItemsDirty = true;
+      }
       if (updated && pendingHydrateTimer) {
         clearTimeout(pendingHydrateTimer);
         pendingHydrateTimer = null;
@@ -3070,12 +3184,24 @@
       if (updated && hostEl) {
         renderRailItems();
       }
-    } else if (message.type === 'EDGE_WINDOW_CHANGED' && typeof eWindowIdValid(message.windowId)) {
-      myWindowId = message.windowId as number;
+    } else if (message.type === 'EDGE_WINDOW_CHANGED' && eWindowIdValid(message.windowId)) {
+      const windowChanged = myWindowId !== message.windowId;
+      myWindowId = message.windowId;
       if (Array.isArray(message.openWindowIds)) {
         openWindowIds = message.openWindowIds;
       }
+      if (windowChanged) {
+        hasHydratedItems = false;
+        todayTabItems = [];
+        railItemsDirty = true;
+        wasSidePanelOpenInMyWindow = isSidePanelOpenInMyWindow();
+        clearOpenHandoff(false);
+        clearCloseHandoff();
+      }
       syncMountState();
+      if (windowChanged && shouldShowTrigger()) {
+        refreshStateFromBackgroundIfVisible();
+      }
     } else if (message.type === 'ARCTIC_REMOVE_EDGE_TRIGGER') {
       isEnabled = false;
       clearOpenHandoff(false);
@@ -3111,6 +3237,9 @@
   };
 
   const handleWindowResize = () => {
+    if (!hostEl && !pendingOpenHandoff && !pendingCloseHandoff && !isSidePanelOpenInMyWindow()) {
+      return;
+    }
     if (!isExtensionContextValid()) {
       cleanupAll();
       return;
@@ -3201,6 +3330,7 @@
     clearOpenHandoff(false);
     clearCloseHandoff();
     unmountHost();
+    syncFlyoutDismissListeners();
     window.removeEventListener('pointerdown', handleWindowPointerDown, true);
     window.removeEventListener('keydown', handleWindowKeyDown, true);
     window.removeEventListener('resize', handleWindowResize);
@@ -3220,8 +3350,6 @@
 
   win.__arcticEdgeTriggerCleanup = cleanupAll;
 
-  window.addEventListener('pointerdown', handleWindowPointerDown, true);
-  window.addEventListener('keydown', handleWindowKeyDown, true);
   window.addEventListener('resize', handleWindowResize, { passive: true });
   document.addEventListener('fullscreenchange', handleFullscreenChange);
   document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -3284,18 +3412,21 @@
               }
               if (Array.isArray(resp.quickAccessItems)) {
                 quickAccessItems = resp.quickAccessItems;
+                railItemsDirty = true;
                 if (!openWindowIds.includes(resp.windowId)) {
                   hasHydratedItems = true;
                 }
               }
               if (Array.isArray(resp.spaceItems)) {
                 spaceItems = resp.spaceItems;
+                railItemsDirty = true;
                 if (!openWindowIds.includes(resp.windowId)) {
                   hasHydratedItems = true;
                 }
               }
               if (Array.isArray(resp.todayTabItems)) {
                 todayTabItems = resp.todayTabItems;
+                railItemsDirty = true;
                 if (!openWindowIds.includes(resp.windowId)) {
                   hasHydratedItems = true;
                 }
