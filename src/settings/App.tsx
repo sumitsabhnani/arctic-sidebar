@@ -202,7 +202,7 @@ function getExtensionVersion(): string {
   } catch {
     // ignore in non-extension contexts
   }
-  return '2.7.1';
+  return '2.8.0';
 }
 
 function matchesSearchQuery(haystack: string, normalizedQuery: string): boolean {

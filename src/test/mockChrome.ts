@@ -177,7 +177,7 @@ export function createMockChrome() {
     runtime: {
       id: 'mock-extension-id',
       getURL: vi.fn((path: string) => `chrome-extension://mock-extension-id/${path}`),
-      getManifest: vi.fn(() => ({ version: '2.7.1', name: 'Arctic: Vertical Sidebar & Tabs' })),
+      getManifest: vi.fn(() => ({ version: '2.8.0', name: 'Arctic: Vertical Sidebar & Tabs' })),
       openOptionsPage: vi.fn(async () => undefined),
       onInstalled: { addListener: vi.fn() },
       onStartup: { addListener: vi.fn() },
