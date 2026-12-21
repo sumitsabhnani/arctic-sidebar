@@ -1,7 +1,7 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 
-export type DragItemType = 'openTab' | 'bookmark' | 'folder' | 'quickAccess';
+export type DragItemType = 'openTab' | 'bookmark' | 'folder' | 'quickAccess' | 'externalLink';
 
 export interface ActiveDragSession {
   type: DragItemType;
@@ -225,8 +225,134 @@ export function useIsRecentlyMoved(id: string): boolean {
   return useSyncExternalStore(subscribeMoved, getSnapshot, () => false);
 }
 
+function decodeBasicHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ');
+}
+
+function isSupportedExternalUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function deriveTitleFromExternalUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.replace(/^www\./i, '');
+    const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+    return path ? `${host}${path}` : host || rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function extractAnchorFromHtml(html: string): { url?: string; title?: string } {
+  if (!html) return {};
+  const anchorMatch = html.match(/<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/i);
+  if (!anchorMatch) return {};
+  const rawHref = decodeBasicHtmlEntities((anchorMatch[1] || anchorMatch[2] || anchorMatch[3] || '').trim());
+  const rawInner = decodeBasicHtmlEntities(
+    (anchorMatch[4] || '')
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
+  return {
+    ...(rawHref && isSupportedExternalUrl(rawHref) ? { url: rawHref } : {}),
+    ...(rawInner ? { title: rawInner } : {})
+  };
+}
+
+export function extractExternalLinkFromDataTransfer(
+  dataTransfer?: Pick<DataTransfer, 'getData'> | null
+): { type: 'externalLink'; url: string; title: string } | null {
+  if (!dataTransfer || typeof dataTransfer.getData !== 'function') return null;
+
+  let url = '';
+  let title = '';
+
+  const html = (dataTransfer.getData('text/html') || '').trim();
+  const anchor = html ? extractAnchorFromHtml(html) : {};
+
+  const uriList = dataTransfer.getData('text/uri-list') || '';
+  if (uriList) {
+    for (const rawLine of uriList.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      if (isSupportedExternalUrl(line)) {
+        url = line;
+        break;
+      }
+    }
+  }
+
+  if (!url && anchor.url) {
+    url = anchor.url;
+  }
+
+  const plain = (dataTransfer.getData('text/plain') || '').trim();
+  if (!url && plain && !/\s/.test(plain) && isSupportedExternalUrl(plain)) {
+    url = plain;
+  }
+
+  if (!url) return null;
+
+  if (anchor.title && anchor.title !== url) {
+    title = anchor.title;
+  } else if (plain && plain !== url && !isSupportedExternalUrl(plain) && plain.length <= 200) {
+    title = plain.replace(/\s+/g, ' ').trim();
+  } else {
+    title = deriveTitleFromExternalUrl(url);
+  }
+
+  return { type: 'externalLink', url, title };
+}
+
 /**
- * Parse drop payload from DataTransfer JSON first, falling back to in-memory active drag session.
+ * Returns true when the ongoing drag appears to carry an external link/URL from a webpage or app.
+ */
+export function hasExternalLinkDrag(
+  e: Pick<React.DragEvent, 'dataTransfer'>
+): boolean {
+  if (currentDragSession !== null) return false;
+  const rawTypes = e.dataTransfer?.types;
+  if (!rawTypes) return false;
+  const types = Array.from(rawTypes);
+  if (types.includes('application/json')) return false;
+  return (
+    types.includes('text/uri-list') ||
+    types.includes('text/html') ||
+    types.includes('text/plain')
+  );
+}
+
+/**
+ * Picks a Chromium-compatible dropEffect: internal drags use 'move', while external webpage links
+ * (which often set effectAllowed='copyLink' or 'link') use 'copy' or 'link' so Chromium allows the drop.
+ */
+export function getPreferredDropEffect(
+  e: Pick<React.DragEvent, 'dataTransfer'>,
+  hasInternalDrag: boolean
+): 'move' | 'copy' | 'link' {
+  if (hasInternalDrag) return 'move';
+  const allowed = e.dataTransfer?.effectAllowed;
+  if (allowed === 'link') return 'link';
+  if (allowed === 'move') return 'move';
+  return 'copy';
+}
+
+/**
+ * Parse drop payload from DataTransfer JSON first, falling back to in-memory active drag session,
+ * and finally to external webpage links (`text/uri-list`, `text/html`, `text/plain`).
  */
 export function parseDragPayload(
   e: Pick<React.DragEvent, 'dataTransfer'>
@@ -246,6 +372,12 @@ export function parseDragPayload(
   if (currentDragSession) {
     return { ...currentDragSession };
   }
+
+  const externalLink = extractExternalLinkFromDataTransfer(e.dataTransfer);
+  if (externalLink) {
+    return externalLink;
+  }
+
   return null;
 }
 

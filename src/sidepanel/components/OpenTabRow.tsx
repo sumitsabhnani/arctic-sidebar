@@ -358,7 +358,7 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
       return;
     }
 
-    const editSubmenu: ContextMenuItem[] = [
+    const editItems: ContextMenuItem[] = [
       ...(canRename && typeof tabId === 'number'
         ? [
             {
@@ -381,26 +381,21 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
     ];
 
     const canPinCurrentTab = Boolean(tab.url && !isNewTab);
-    const pinSubmenu = buildMenuSections([
-      [
-        {
-          label: 'Active Space',
-          icon: <Pin className="w-3.5 h-3.5" />,
-          action: () => onPinToWorkspace(tab),
-          disabled: !canPinCurrentTab
-        },
-        {
-          label: 'Quick Access',
-          icon: <Sparkles className="w-3.5 h-3.5" />,
-          action: () => onPinToQuickAccess(tab),
-          disabled: !canPinCurrentTab
-        }
-      ],
+    const pinMoveSubmenu = buildMenuSections([
+      ...(onMoveTabToSpace && otherSpaces.length > 0 && spaces.length > 1
+        ? [
+            otherSpaces.map((sp) => ({
+              label: `Move to ${sp.name}`,
+              icon: <Folder className="w-3.5 h-3.5" />,
+              action: () => onMoveTabToSpace(tabId, sp.id)
+            }))
+          ]
+        : []),
       ...(onPinToSpace && otherSpaces.length > 0 && spaces.length > 1 && canPinCurrentTab
         ? [
             otherSpaces.map((sp) => ({
-              label: sp.name,
-              icon: <Folder className="w-3.5 h-3.5" />,
+              label: `Pin to ${sp.name}`,
+              icon: <Pin className="w-3.5 h-3.5" />,
               action: () => onPinToSpace(tab, sp.folderId)
             }))
           ]
@@ -423,35 +418,17 @@ const OpenTabRowComponent: React.FC<OpenTabRowProps> = ({
           action: () => onDuplicate(tabId)
         }
       ],
+      editItems,
       [
-        ...(editSubmenu.length > 0
-          ? [
-              {
-                label: 'Edit',
-                icon: <Edit2 className="w-3.5 h-3.5" />,
-                submenu: editSubmenu
-              }
-            ]
-          : []),
         {
-          label: 'Pin to',
-          icon: <Pin className="w-3.5 h-3.5" />,
+          label: 'Pin to Quick Access',
+          icon: <Sparkles className="w-3.5 h-3.5" />,
+          action: () => onPinToQuickAccess(tab),
           disabled: !canPinCurrentTab,
-          submenu: canPinCurrentTab ? pinSubmenu : undefined
-        },
-        ...(onMoveTabToSpace && otherSpaces.length > 0 && spaces.length > 1
-          ? [
-              {
-                label: 'Move to Space',
-                icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
-                submenu: otherSpaces.map((sp) => ({
-                  label: sp.name,
-                  icon: <Folder className="w-3.5 h-3.5" />,
-                  action: () => onMoveTabToSpace(tabId, sp.id)
-                }))
-              }
-            ]
-          : [])
+          submenu: pinMoveSubmenu.length > 0 ? pinMoveSubmenu : undefined,
+          submenuDisabled: pinMoveSubmenu.length === 0,
+          submenuToggleLabel: 'More pin and move options'
+        }
       ],
       [
         ...(onOpenReminderPopover && !isNewTab

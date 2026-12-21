@@ -3,11 +3,14 @@ import type { TabBinding, LocalSettings, TabWithFaviconMeta } from '../../types'
 import {
   doesTabUrlMatchBookmark,
   getEffectiveTabUrl,
+  isAutoRenameableDocumentUrl,
   isFileUrl,
+  isUntitledOrPlaceholderDocumentTitle,
   isUrlNavigatedAway,
   normalizeNavigationInput,
   normalizeUrl,
-  resolveDotNewRedirect
+  resolveDotNewRedirect,
+  resolveUntitledDocumentTitleUpdate
 } from '../utils/url';
 import { captureVerifiedTabFavicon } from '../utils/faviconCache';
 import {
@@ -20,7 +23,7 @@ import {
   hasTextFragment,
   scrollToHighlightInTab
 } from '../utils/highlight';
-import { markRecentlyMoved } from '../utils/dnd';
+import { findNodeInTrees, markRecentlyMoved } from '../utils/dnd';
 import {
   clearAllPersistedBindings,
   findMatchingUnboundTabForBookmark,
@@ -248,6 +251,7 @@ export function useTabBindings(
   const creatingManualTabCountRef = useRef<number>(0);
   const tabsAwaitingRestoreUrlRef = useRef<Set<number>>(new Set());
   const closingTabIdsRef = useRef<Set<number>>(new Set());
+  const checkedUntitledDocBookmarksRef = useRef<Set<string>>(new Set());
   const faviconRevByTabIdRef = useRef<Record<number, number>>({});
   const tabOpenedAtRef = useRef<Record<number, number>>({});
   const tabLastActivatedAtRef = useRef<Record<number, number>>({});
@@ -1314,6 +1318,7 @@ export function useTabBindings(
           if (dotNewRedirect) {
             nextOriginalUrl = dotNewRedirect.nextOriginalUrl;
             isNavAway = false;
+            checkedUntitledDocBookmarksRef.current.delete(`${bookmarkId}:${dotNewRedirect.nextOriginalUrl}`);
             chrome.bookmarks
               .update(bookmarkId, {
                 url: dotNewRedirect.nextOriginalUrl,
@@ -1322,6 +1327,47 @@ export function useTabBindings(
                   : {})
               })
               .catch(() => {});
+          } else {
+            const incomingTabTitle = changeInfo.title || tab.title;
+            const untitledKey = `${bookmarkId}:${nextOriginalUrl}`;
+            if (
+              incomingTabTitle &&
+              !checkedUntitledDocBookmarksRef.current.has(untitledKey) &&
+              isAutoRenameableDocumentUrl(nextOriginalUrl) &&
+              doesTabUrlMatchBookmark(currentUrl, nextOriginalUrl) &&
+              !isUntitledOrPlaceholderDocumentTitle(incomingTabTitle)
+            ) {
+              const liveBookmarkNode = findNodeInTrees(latestBookmarkNodesRef.current, bookmarkId);
+              if (liveBookmarkNode) {
+                checkedUntitledDocBookmarksRef.current.add(untitledKey);
+                const nextTitle = resolveUntitledDocumentTitleUpdate(
+                  liveBookmarkNode.title,
+                  nextOriginalUrl,
+                  currentUrl,
+                  incomingTabTitle
+                );
+                if (nextTitle) {
+                  chrome.bookmarks.update(bookmarkId, { title: nextTitle }).catch(() => {});
+                }
+              } else if (chrome.bookmarks?.get) {
+                checkedUntitledDocBookmarksRef.current.add(untitledKey);
+                Promise.resolve(chrome.bookmarks.get(bookmarkId))
+                  .then((nodes) => {
+                    const bm = Array.isArray(nodes) ? nodes[0] : undefined;
+                    if (!bm) return;
+                    const nextTitle = resolveUntitledDocumentTitleUpdate(
+                      bm.title,
+                      nextOriginalUrl,
+                      currentUrl,
+                      incomingTabTitle
+                    );
+                    if (nextTitle) {
+                      return chrome.bookmarks.update(bookmarkId, { title: nextTitle });
+                    }
+                  })
+                  .catch(() => {});
+              }
+            }
           }
 
           if (

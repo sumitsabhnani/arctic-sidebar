@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 
 export interface ContextMenuItem {
   label: string;
@@ -10,6 +10,8 @@ export interface ContextMenuItem {
   disabled?: boolean;
   dividerBefore?: boolean;
   submenu?: ContextMenuItem[];
+  submenuDisabled?: boolean;
+  submenuToggleLabel?: string;
 }
 
 export function buildMenuSections(sections: ContextMenuItem[][]): ContextMenuItem[] {
@@ -189,10 +191,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
 
     if (el && prevIdx !== null && !reducedMotion) {
       const prevSubEl = el.querySelector<HTMLDivElement>(`[data-submenu-for="${prevIdx}"]`);
-      const prevParentBtn = el.querySelector<HTMLElement>(
-        `button[data-menu-item-idx="${prevIdx}"]`
+      const prevParentEl = el.querySelector<HTMLElement>(
+        `[data-menu-row-idx="${prevIdx}"], button[data-menu-item-idx="${prevIdx}"]`
       );
-      if (prevSubEl && prevParentBtn && typeof prevSubEl.animate === 'function') {
+      if (prevSubEl && prevParentEl && typeof prevSubEl.animate === 'function') {
         const fromH = prevSubEl.getBoundingClientRect().height;
         if (fromH > 0) {
           el.querySelectorAll(`[data-submenu-collapsing-for="${prevIdx}"]`).forEach((n) =>
@@ -209,7 +211,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
               btn.disabled = true;
               btn.tabIndex = -1;
             });
-            prevParentBtn.insertAdjacentElement('afterend', ghost);
+            prevParentEl.insertAdjacentElement('afterend', ghost);
 
             const collapseAnim = ghost.animate(
               [
@@ -428,7 +430,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
         `[data-submenu-for="${expandedSubmenuIdx}"]`
       );
       const parentBtn = el.querySelector<HTMLElement>(
-        `button[data-menu-item-idx="${expandedSubmenuIdx}"]`
+        `[data-menu-row-idx="${expandedSubmenuIdx}"], button[data-menu-item-idx="${expandedSubmenuIdx}"]`
       );
       if (subContainer && parentBtn) {
         const elRect = el.getBoundingClientRect();
@@ -576,11 +578,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
       if (e.key === 'ArrowRight') {
         const activeBtn =
           document.activeElement instanceof HTMLButtonElement ? document.activeElement : null;
-        const itemIdxStr = activeBtn?.dataset.menuItemIdx;
+        const itemIdxStr = activeBtn?.dataset.menuItemIdx ?? activeBtn?.dataset.submenuToggleIdx;
         if (itemIdxStr !== undefined) {
           const itemIdx = Number(itemIdxStr);
           const item = itemsRef.current[itemIdx];
-          if (item && !item.disabled && item.submenu && item.submenu.length > 0) {
+          const isSubDisabled = item?.submenuDisabled ?? item?.disabled;
+          if (item && !isSubDisabled && item.submenu && item.submenu.length > 0) {
             e.preventDefault();
             e.stopPropagation();
             if (expandedSubmenuIdxRef.current === itemIdx) {
@@ -604,9 +607,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
         e.stopPropagation();
         pendingFocusSubmenuParentIdxRef.current = null;
         transitionSubmenuTo(null);
-        const parentBtn = menuEl.querySelector<HTMLButtonElement>(
-          `button[data-menu-item-idx="${parentIdx}"]`
-        );
+        const parentBtn =
+          menuEl.querySelector<HTMLButtonElement>(
+            `button[data-submenu-toggle-idx="${parentIdx}"]`
+          ) ||
+          menuEl.querySelector<HTMLButtonElement>(
+            `button[data-menu-item-idx="${parentIdx}"]`
+          );
         parentBtn?.focus({ preventScroll: true });
       }
     };
@@ -723,8 +730,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
       window.removeEventListener('resize', handleClose);
       window.removeEventListener('scroll', handleScroll, true);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      document.documentElement.addEventListener('mouseleave', handleMouseLeaveDocument);
-      document.documentElement.addEventListener('mouseenter', handleMouseEnterDocument);
+      document.documentElement.removeEventListener('mouseleave', handleMouseLeaveDocument);
+      document.documentElement.removeEventListener('mouseenter', handleMouseEnterDocument);
       window.removeEventListener('mousedown', handleMouseDownOutside, true);
       window.removeEventListener('contextmenu', handleContextMenuOutside, true);
       if (chrome?.tabs?.onActivated) {
@@ -757,7 +764,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
     >
       {items.map((item, idx) => {
         const hasSubmenu = Boolean(item.submenu && item.submenu.length > 0);
+        const isSplitItem = Boolean(item.action && hasSubmenu);
         const isSubmenuOpen = expandedSubmenuIdx === idx;
+        const isSubmenuToggleDisabled = item.submenuDisabled ?? item.disabled;
 
         return (
           <React.Fragment key={idx}>
@@ -767,52 +776,121 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ x, y, items, onClose }
                 className="my-1 border-0 border-t border-black/[0.08] dark:border-white/[0.08]"
               />
             )}
-            <button
-              type="button"
-              data-menu-item-idx={idx}
-              aria-haspopup={hasSubmenu ? 'menu' : undefined}
-              aria-expanded={hasSubmenu ? isSubmenuOpen : undefined}
-              disabled={item.disabled}
-              onClick={() => {
-                if (hasSubmenu) {
-                  transitionSubmenuTo(expandedSubmenuIdx === idx ? null : idx);
-                  return;
-                }
-                item.action?.();
-                onClose();
-              }}
-              className={`w-full flex items-center justify-between space-x-2 px-2.5 py-1.5 rounded-lg text-left transition-colors duration-150 outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] group ${
-                item.disabled
-                  ? 'opacity-40 cursor-not-allowed'
-                  : item.danger
-                  ? 'text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 dark:hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-300'
-                  : isSubmenuOpen
-                  ? 'bg-black/[0.06] dark:bg-white/10 text-zinc-900 dark:text-white font-medium'
-                  : 'hover:bg-black/[0.06] dark:hover:bg-white/10 text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
-              }`}
-            >
-              <div className="flex items-center space-x-2 min-w-0 flex-1">
-                {item.icon && (
-                  <span
-                    className={`w-3.5 h-3.5 flex items-center justify-center flex-shrink-0 transition-colors ${
-                      item.danger
-                        ? 'text-rose-500 dark:text-rose-400 group-hover:text-rose-600 dark:group-hover:text-rose-300'
-                        : 'text-zinc-400 dark:text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200'
-                    }`}
-                  >
-                    {item.icon}
-                  </span>
-                )}
-                <span className="truncate flex-1 font-normal text-[12px]">{item.label}</span>
-              </div>
-              {hasSubmenu && (
-                <ChevronRight
-                  className={`w-3.5 h-3.5 text-zinc-400 transition-transform duration-200 ${
-                    isSubmenuOpen ? 'rotate-90 theme-accent-text' : ''
+            {isSplitItem ? (
+              <div
+                data-menu-row-idx={idx}
+                className={`w-full flex items-center rounded-lg transition-colors duration-150 ${
+                  isSubmenuOpen ? 'bg-black/[0.04] dark:bg-white/[0.06]' : ''
+                }`}
+              >
+                <button
+                  type="button"
+                  data-menu-item-idx={idx}
+                  disabled={item.disabled}
+                  onClick={() => {
+                    item.action?.();
+                    onClose();
+                  }}
+                  className={`flex-1 min-w-0 flex items-center space-x-2 px-2.5 py-1.5 rounded-l-lg text-left transition-colors duration-150 outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] group ${
+                    item.disabled
+                      ? 'opacity-40 cursor-not-allowed'
+                      : item.danger
+                      ? 'text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 dark:hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-300'
+                      : 'hover:bg-black/[0.06] dark:hover:bg-white/10 text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
                   }`}
+                >
+                  {item.icon && (
+                    <span
+                      className={`w-3.5 h-3.5 flex items-center justify-center flex-shrink-0 transition-colors ${
+                        item.danger
+                          ? 'text-rose-500 dark:text-rose-400 group-hover:text-rose-600 dark:group-hover:text-rose-300'
+                          : 'text-zinc-400 dark:text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200'
+                      }`}
+                    >
+                      {item.icon}
+                    </span>
+                  )}
+                  <span className="truncate flex-1 font-normal text-[12px]">{item.label}</span>
+                </button>
+                <span
+                  aria-hidden="true"
+                  className="w-[1px] h-3.5 bg-black/10 dark:bg-white/10 flex-shrink-0"
                 />
-              )}
-            </button>
+                <button
+                  type="button"
+                  data-submenu-toggle-idx={idx}
+                  aria-label={item.submenuToggleLabel || `More ${item.label} options`}
+                  title={item.submenuToggleLabel || `More ${item.label} options`}
+                  aria-haspopup="menu"
+                  aria-expanded={isSubmenuOpen}
+                  disabled={isSubmenuToggleDisabled}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    transitionSubmenuTo(expandedSubmenuIdx === idx ? null : idx);
+                  }}
+                  className={`flex items-center justify-center px-2 py-1.5 rounded-r-lg transition-colors duration-150 outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] ${
+                    isSubmenuToggleDisabled
+                      ? 'opacity-40 cursor-not-allowed'
+                      : isSubmenuOpen
+                      ? 'bg-black/[0.06] dark:bg-white/10 theme-accent-text'
+                      : 'text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-black/[0.06] dark:hover:bg-white/10'
+                  }`}
+                >
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                      isSubmenuOpen ? 'rotate-180 theme-accent-text' : ''
+                    }`}
+                  />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-menu-item-idx={idx}
+                aria-haspopup={hasSubmenu ? 'menu' : undefined}
+                aria-expanded={hasSubmenu ? isSubmenuOpen : undefined}
+                disabled={item.disabled}
+                onClick={() => {
+                  if (hasSubmenu) {
+                    transitionSubmenuTo(expandedSubmenuIdx === idx ? null : idx);
+                    return;
+                  }
+                  item.action?.();
+                  onClose();
+                }}
+                className={`w-full flex items-center justify-between space-x-2 px-2.5 py-1.5 rounded-lg text-left transition-colors duration-150 outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] group ${
+                  item.disabled
+                    ? 'opacity-40 cursor-not-allowed'
+                    : item.danger
+                    ? 'text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 dark:hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-300'
+                    : isSubmenuOpen
+                    ? 'bg-black/[0.06] dark:bg-white/10 text-zinc-900 dark:text-white font-medium'
+                    : 'hover:bg-black/[0.06] dark:hover:bg-white/10 text-zinc-700 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white'
+                }`}
+              >
+                <div className="flex items-center space-x-2 min-w-0 flex-1">
+                  {item.icon && (
+                    <span
+                      className={`w-3.5 h-3.5 flex items-center justify-center flex-shrink-0 transition-colors ${
+                        item.danger
+                          ? 'text-rose-500 dark:text-rose-400 group-hover:text-rose-600 dark:group-hover:text-rose-300'
+                          : 'text-zinc-400 dark:text-zinc-400 group-hover:text-zinc-600 dark:group-hover:text-zinc-200'
+                      }`}
+                    >
+                      {item.icon}
+                    </span>
+                  )}
+                  <span className="truncate flex-1 font-normal text-[12px]">{item.label}</span>
+                </div>
+                {hasSubmenu && (
+                  <ChevronRight
+                    className={`w-3.5 h-3.5 text-zinc-400 transition-transform duration-200 ${
+                      isSubmenuOpen ? 'rotate-90 theme-accent-text' : ''
+                    }`}
+                  />
+                )}
+              </button>
+            )}
 
             {hasSubmenu && isSubmenuOpen && item.submenu && (
               <div

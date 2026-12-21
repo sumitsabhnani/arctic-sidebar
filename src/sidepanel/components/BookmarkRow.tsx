@@ -30,6 +30,7 @@ import {
   attachMultiDragPreview,
   endDragSession,
   getActiveDrag,
+  getPreferredDropEffect,
   isFolderSelfOrDescendant,
   parseDragPayload,
   startDragSession,
@@ -252,7 +253,16 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
       return;
     }
 
-    const editSubmenu: ContextMenuItem[] = [
+    const editItems: ContextMenuItem[] = [
+      ...(onReplaceUrl && bookmark.url
+        ? [
+            {
+              label: 'Replace with Current URL',
+              icon: <RefreshCw className="w-3.5 h-3.5" />,
+              action: () => onReplaceUrl(bookmark.id)
+            }
+          ]
+        : []),
       ...(onRenameBookmark
         ? [
             {
@@ -277,49 +287,37 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
               action: () => onEditUrl(bookmark)
             }
           ]
-        : []),
-      ...(onReplaceUrl && bookmark.url
-        ? [
-            {
-              label: 'Replace with Current URL',
-              icon: <RefreshCw className="w-3.5 h-3.5" />,
-              action: () => onReplaceUrl(bookmark.id)
-            }
-          ]
         : [])
     ];
 
-    const pinMoveSubmenu = buildMenuSections([
-      [
-        ...(onMoveToQuickAccess
-          ? [
-              {
-                label: 'Pin to Quick Access',
-                icon: <Sparkles className="w-3.5 h-3.5" />,
-                action: () => onMoveToQuickAccess(bookmark)
-              }
-            ]
-          : []),
-        ...(onUnpinBookmark
-          ? [
-              {
-                label: 'Unpin Tab',
-                icon: <PinOff className="w-3.5 h-3.5" />,
-                action: () => onUnpinBookmark(bookmark)
-              }
-            ]
-          : [])
-      ],
-      ...(onMoveToSpace && otherSpaces.length > 0
-        ? [
-            otherSpaces.map((sp) => ({
-              label: `Move to ${sp.name}`,
-              icon: <Folder className="w-3.5 h-3.5" />,
-              action: () => onMoveToSpace(bookmark.id, sp.folderId)
-            }))
-          ]
-        : [])
-    ]);
+    const moveOtherSpacesSubmenu: ContextMenuItem[] =
+      onMoveToSpace && otherSpaces.length > 0
+        ? otherSpaces.map((sp) => ({
+            label: `Move to ${sp.name}`,
+            icon: <Folder className="w-3.5 h-3.5" />,
+            action: () => onMoveToSpace(bookmark.id, sp.folderId)
+          }))
+        : [];
+
+    const pinMoveItems: ContextMenuItem[] = onMoveToQuickAccess
+      ? [
+          {
+            label: 'Move to Quick Access',
+            icon: <Sparkles className="w-3.5 h-3.5" />,
+            action: () => onMoveToQuickAccess(bookmark),
+            submenu: moveOtherSpacesSubmenu.length > 0 ? moveOtherSpacesSubmenu : undefined,
+            submenuToggleLabel: 'Move to another space'
+          }
+        ]
+      : moveOtherSpacesSubmenu.length > 0
+      ? [
+          {
+            label: 'Move to Space',
+            icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
+            submenu: moveOtherSpacesSubmenu
+          }
+        ]
+      : [];
 
     const items = buildMenuSections([
       [
@@ -366,26 +364,8 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
           }
         }
       ],
-      [
-        ...(editSubmenu.length > 0
-          ? [
-              {
-                label: 'Edit',
-                icon: <Edit2 className="w-3.5 h-3.5" />,
-                submenu: editSubmenu
-              }
-            ]
-          : []),
-        ...(pinMoveSubmenu.length > 0
-          ? [
-              {
-                label: 'Pin / Move',
-                icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
-                submenu: pinMoveSubmenu
-              }
-            ]
-          : [])
-      ],
+      editItems,
+      pinMoveItems,
       [
         ...(onOpenReminderPopover && bookmark.url
           ? [
@@ -512,7 +492,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
 
     e.preventDefault();
     e.stopPropagation();
-    e.dataTransfer.dropEffect = 'move';
+    e.dataTransfer.dropEffect = getPreferredDropEffect(e, Boolean(activeDrag));
     if (lastDragOverYRef.current === e.clientY && dropPosition !== null) {
       return;
     }
@@ -575,7 +555,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
       } else if (onMoveBookmarkToIndex && typeof data.id === 'string') {
         onMoveBookmarkToIndex(data.id, targetParentId, targetIndex);
       }
-    } else if (data.type === 'openTab' && onDropItemToFolder) {
+    } else if ((data.type === 'openTab' || data.type === 'externalLink') && onDropItemToFolder) {
       onDropItemToFolder(data as { type: string; [key: string]: unknown }, targetParentId, targetIndex);
     }
   };

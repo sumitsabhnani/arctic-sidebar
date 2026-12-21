@@ -387,6 +387,18 @@ export function createMockChrome() {
       }
     },
     bookmarks: {
+      get: vi.fn(async (idOrIdList: string | string[]) => {
+        stampTreeIndices(bookmarksTree);
+        const ids = Array.isArray(idOrIdList) ? idOrIdList : [idOrIdList];
+        const results: chrome.bookmarks.BookmarkTreeNode[] = [];
+        for (const id of ids) {
+          const node = findNode(bookmarksTree, id);
+          if (!node) throw new Error(`Bookmark node ${id} not found`);
+          const { children: _children, ...rest } = cloneTree(node);
+          results.push(rest as chrome.bookmarks.BookmarkTreeNode);
+        }
+        return results;
+      }),
       getTree: vi.fn(async () => {
         stampTreeIndices(bookmarksTree);
         return cloneTree(bookmarksTree);

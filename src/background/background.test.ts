@@ -2104,5 +2104,87 @@ describe('Background service worker reminder lifecycle', () => {
         globalThis.fetch = origFetch;
       }
     });
+
+    it('auto-renames an untitled Google Doc bookmark once when the user names it while the sidebar is closed', async () => {
+      const docUrl = 'https://docs.google.com/document/d/bgDocAutoRename1/edit';
+      mockChrome.__setBookmarksTree([
+        {
+          id: '0',
+          title: 'Root',
+          children: [
+            {
+              id: '2',
+              title: 'Other Bookmarks',
+              children: [
+                {
+                  id: '10',
+                  title: 'Arctic',
+                  children: [
+                    {
+                      id: '12',
+                      title: 'Home',
+                      children: [
+                        {
+                          id: 'bm-untitled-doc',
+                          title: 'Untitled document',
+                          url: docUrl
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]);
+      mockChrome.__setSessionStorage({
+        bindingsByBookmarkId: {
+          'bm-untitled-doc': {
+            bookmarkId: 'bm-untitled-doc',
+            tabId: 777,
+            windowId: 10,
+            originalUrl: docUrl,
+            currentUrl: docUrl,
+            currentTitle: 'Untitled document - Google Docs',
+            isNavigatedAway: false
+          }
+        },
+        bookmarkIdByTabId: { 777: 'bm-untitled-doc' },
+        openSidePanelWindowIds: []
+      });
+
+      const updateSpy = vi.spyOn(chrome.bookmarks, 'update');
+      updateSpy.mockClear();
+
+      // 1. First real title change updates the bookmark title
+      await handleTabUpdated(
+        777,
+        { title: 'Architecture Spec - Google Docs' },
+        {
+          id: 777,
+          windowId: 10,
+          url: `${docUrl}?tab=t.0`,
+          title: 'Architecture Spec - Google Docs'
+        } as chrome.tabs.Tab
+      );
+
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+      expect(updateSpy).toHaveBeenCalledWith('bm-untitled-doc', { title: 'Architecture Spec' });
+
+      // 2. Subsequent rename inside Google Docs does NOT overwrite the bookmark again
+      updateSpy.mockClear();
+      await handleTabUpdated(
+        777,
+        { title: 'Architecture Spec v2 - Google Docs' },
+        {
+          id: 777,
+          windowId: 10,
+          url: `${docUrl}?tab=t.0`,
+          title: 'Architecture Spec v2 - Google Docs'
+        } as chrome.tabs.Tab
+      );
+      expect(updateSpy).not.toHaveBeenCalled();
+    });
   });
 });

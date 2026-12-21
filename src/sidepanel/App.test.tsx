@@ -873,14 +873,14 @@ describe('Sidepanel App Integration', () => {
 
     const gmailTile = (await screen.findByText('Gmail')).closest('button')!;
 
-    // Right-click Gmail Quick Access tile -> Pin / Move -> Move to Work
+    // Right-click Gmail Quick Access tile -> expand Move to Active Space dropdown -> Move to Work
     await act(async () => {
       fireEvent.contextMenu(gmailTile);
     });
 
-    const pinMoveBtn = await screen.findByText('Pin / Move');
+    const moreMoveBtn = await screen.findByRole('button', { name: 'More move options' });
     await act(async () => {
-      fireEvent.click(pinMoveBtn);
+      fireEvent.click(moreMoveBtn);
     });
 
     const workSubmenuBtn = await screen.findByRole('button', { name: 'Move to Work' });
@@ -1407,12 +1407,9 @@ describe('Sidepanel App Integration', () => {
     createTabSpy.mockClear();
     updateBmSpy.mockClear();
 
-    // 1. On chrome://extensions active tab, right-click -> Edit -> Edit URL falls back to Sidebar URL Editor Modal
+    // 1. On chrome://extensions active tab, right-click -> Edit URL falls back to Sidebar URL Editor Modal
     await act(async () => {
       fireEvent.contextMenu(bmRow);
-    });
-    await act(async () => {
-      fireEvent.click(await screen.findByText('Edit'));
     });
     const editUrlMenuBtn = await screen.findByText('Edit URL');
     await act(async () => {
@@ -1437,13 +1434,10 @@ describe('Sidepanel App Integration', () => {
     });
     expect(createTabSpy).not.toHaveBeenCalled();
 
-    // 2. Reopen Edit -> Edit URL and click "Save & Open" -> updates bookmark URL AND opens & binds a tab
+    // 2. Reopen Edit URL and click "Save & Open" -> updates bookmark URL AND opens & binds a tab
     const updatedBmRow = (await screen.findByText('API Docs')).closest('[role="button"]')!;
     await act(async () => {
       fireEvent.contextMenu(updatedBmRow);
-    });
-    await act(async () => {
-      fireEvent.click(await screen.findByText('Edit'));
     });
     await act(async () => {
       fireEvent.click(await screen.findByText('Edit URL'));
