@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Folder, FolderOpen, ChevronRight, ChevronDown } from 'lucide-react';
 import type {
   ColorThemeId,
@@ -15,6 +15,30 @@ import { getFaviconUrl } from '../../sidepanel/utils/url';
 
 // @chrome-workaround(sidepanel-min-width-and-resize): Mirror the 36px collapsed rail on command.html because content scripts do not run on chrome-extension:// pages
 const MIN_THUMB_HEIGHT_PX = 24;
+const MAX_FAILED_FAVICON_KEYS = 160;
+const MAX_LAZY_FOLDER_FAVICONS = 160;
+
+function collectColdFolderUrls(
+  folder: EdgeFolderNode,
+  knownFavicons: Record<string, string>,
+  requestedUrls: Set<string>
+): string[] {
+  const urls: string[] = [];
+  const walk = (nodes: EdgeSpaceNode[]) => {
+    for (const n of nodes) {
+      if (n.type === 'bookmark') {
+        if (!n.faviconDataUrl && n.url && !knownFavicons[n.url] && !requestedUrls.has(n.url)) {
+          requestedUrls.add(n.url);
+          urls.push(n.url);
+        }
+      } else {
+        walk(n.children);
+      }
+    }
+  };
+  walk(folder.children);
+  return urls;
+}
 
 interface NewTabEdgeTriggerProps {
   theme: ThemeMode;
@@ -78,12 +102,20 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
   const [spaceItems, setSpaceItems] = useState<EdgeSpaceNode[]>([]);
   const [todayTabItems, setTodayTabItems] = useState<EdgeTodayTabItem[]>([]);
   const [failedFaviconSrcs, setFailedFaviconSrcs] = useState<Record<string, string[]>>({});
+  const [lazyFolderFavicons, setLazyFolderFavicons] = useState<Record<string, string>>({});
   const [tooltip, setTooltip] = useState<{ text: string; top: number } | null>(null);
-  const [openFolder, setOpenFolder] = useState<{ id: string; top: number } | null>(null);
+  const [openFolder, setOpenFolder] = useState<{
+    id: string;
+    anchorTop: number;
+    top: number;
+  } | null>(null);
   const [expandedSubfolders, setExpandedSubfolders] = useState<Record<string, boolean>>({});
   const [isOptimisticallyOpening, setIsOptimisticallyOpening] = useState(false);
   const [isHoldingForOpen, setIsHoldingForOpen] = useState(false);
   const [isDeferringForClose, setIsDeferringForClose] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(
+    () => typeof document !== 'undefined' && Boolean(document.fullscreenElement)
+  );
   const [scrollMetrics, setScrollMetrics] = useState({
     isScrollable: false,
     thumbHeight: 0,
@@ -99,12 +131,18 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
   const resolvedWindowIdRef = useRef<number | null>(null);
   const modeRef = useRef<EdgeTriggerMode>('push');
   const isEnabledRef = useRef(false);
+  const isVisibleRef = useRef(false);
+  const hasHydratedItemsRef = useRef(false);
   const openWindowIdsRef = useRef<number[]>([]);
   const openBaselineWidthRef = useRef(0);
   const closeBaselineWidthRef = useRef(0);
   const lastOpenWidthRef = useRef<number | null>(null);
   const openHandoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeHandoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const optimisticOpenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingHydrateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const requestedFolderFaviconUrlsRef = useRef<Set<string>>(new Set());
+  const lazyFolderFaviconsRef = useRef<Record<string, string>>({});
   const railRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const scrollTrackRef = useRef<HTMLDivElement | null>(null);
@@ -120,6 +158,15 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
   modeRef.current = mode;
   isEnabledRef.current = isEnabled;
   openWindowIdsRef.current = openWindowIds;
+  lazyFolderFaviconsRef.current = lazyFolderFavicons;
+
+  const clearOptimisticOpen = useCallback(() => {
+    if (optimisticOpenTimerRef.current) {
+      clearTimeout(optimisticOpenTimerRef.current);
+      optimisticOpenTimerRef.current = null;
+    }
+    setIsOptimisticallyOpening(false);
+  }, []);
 
   const cancelOpenHold = useCallback(() => {
     if (openHandoffTimerRef.current) {
@@ -138,7 +185,12 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
   }, []);
 
   const startOpenHoldIfNeeded = useCallback(() => {
-    if (modeRef.current !== 'push' || !isEnabledRef.current || !hasRealViewportLayout()) {
+    if (
+      !isVisibleRef.current ||
+      modeRef.current !== 'push' ||
+      !isEnabledRef.current ||
+      !hasRealViewportLayout()
+    ) {
       return;
     }
     if (openHandoffTimerRef.current) return;
@@ -175,6 +227,63 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
 
   useEffect(() => {
     let unmounted = false;
+
+    const hydrateItemsFromBackground = (
+      explicitWinId?: number | null,
+      explicitOpenIds?: number[]
+    ) => {
+      if (unmounted || hasHydratedItemsRef.current || !isEnabledRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const targetWin =
+        explicitWinId !== undefined
+          ? explicitWinId
+          : resolvedWindowIdRef.current ?? windowIdRef.current;
+      const openIds = explicitOpenIds ?? openWindowIdsRef.current;
+      if (typeof targetWin === 'number' && openIds.includes(targetWin)) return;
+
+      try {
+        chrome?.runtime?.sendMessage?.(
+          {
+            type: 'GET_EDGE_TRIGGER_STATE',
+            ...(typeof targetWin === 'number' ? { windowId: targetWin } : {})
+          },
+          (resp) => {
+            void chrome.runtime?.lastError;
+            if (unmounted || !resp || typeof resp !== 'object') return;
+            const currentWin = resolvedWindowIdRef.current ?? windowIdRef.current;
+            if (
+              typeof resp.windowId === 'number' &&
+              currentWin !== null &&
+              resp.windowId !== currentWin
+            ) {
+              return;
+            }
+            const respOpenIds = Array.isArray(resp.openWindowIds)
+              ? (resp.openWindowIds as number[])
+              : openWindowIdsRef.current;
+            const checkWin =
+              typeof resp.windowId === 'number' ? resp.windowId : currentWin;
+            const openInWin = typeof checkWin === 'number' && respOpenIds.includes(checkWin);
+            if (!openInWin) {
+              if (Array.isArray(resp.quickAccessItems)) {
+                setQuickAccessItems(resp.quickAccessItems as EdgeQuickAccessItem[]);
+                hasHydratedItemsRef.current = true;
+              }
+              if (Array.isArray(resp.spaceItems)) {
+                setSpaceItems(resp.spaceItems as EdgeSpaceNode[]);
+                hasHydratedItemsRef.current = true;
+              }
+              if (Array.isArray(resp.todayTabItems)) {
+                setTodayTabItems(resp.todayTabItems as EdgeTodayTabItem[]);
+                hasHydratedItemsRef.current = true;
+              }
+            }
+          }
+        );
+      } catch {
+        // ignore
+      }
+    };
 
     if (chrome?.windows?.getCurrent) {
       Promise.resolve(chrome.windows.getCurrent())
@@ -218,13 +327,17 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
       chrome?.runtime?.sendMessage?.({ type: 'GET_EDGE_TRIGGER_STATE' }, (resp) => {
         void chrome.runtime?.lastError;
         if (unmounted || !resp || typeof resp !== 'object') return;
+        let respWinId = resolvedWindowIdRef.current ?? windowIdRef.current;
         if (typeof resp.windowId === 'number') {
+          respWinId = resp.windowId;
           resolvedWindowIdRef.current = resp.windowId;
           setResolvedWindowId(resp.windowId);
         }
+        let respOpenIds = openWindowIdsRef.current;
         if (Array.isArray(resp.openWindowIds)) {
-          openWindowIdsRef.current = resp.openWindowIds as number[];
-          setOpenWindowIds(resp.openWindowIds as number[]);
+          respOpenIds = resp.openWindowIds as number[];
+          openWindowIdsRef.current = respOpenIds;
+          setOpenWindowIds(respOpenIds);
         }
         if (resp.side === 'left' || resp.side === 'right') {
           setDockSide(resp.side);
@@ -233,14 +346,21 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
           modeRef.current = resp.mode;
           setMode(resp.mode);
         }
+        const isOpenInWin = typeof respWinId === 'number' && respOpenIds.includes(respWinId);
         if (Array.isArray(resp.quickAccessItems)) {
           setQuickAccessItems(resp.quickAccessItems as EdgeQuickAccessItem[]);
+          if (!isOpenInWin) hasHydratedItemsRef.current = true;
         }
         if (Array.isArray(resp.spaceItems)) {
           setSpaceItems(resp.spaceItems as EdgeSpaceNode[]);
+          if (!isOpenInWin) hasHydratedItemsRef.current = true;
         }
         if (Array.isArray(resp.todayTabItems)) {
           setTodayTabItems(resp.todayTabItems as EdgeTodayTabItem[]);
+          if (!isOpenInWin) hasHydratedItemsRef.current = true;
+        }
+        if (resp.justCollapsed && !isOpenInWin) {
+          startCloseDeferIfNeeded();
         }
         setIsInitialized(true);
       });
@@ -271,7 +391,16 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
         }
         openWindowIdsRef.current = nextIds;
         setOpenWindowIds(nextIds);
-        setIsOptimisticallyOpening(false);
+        clearOptimisticOpen();
+        if (!nowOpen && !hasHydratedItemsRef.current && isEnabledRef.current) {
+          if (pendingHydrateTimerRef.current) {
+            clearTimeout(pendingHydrateTimerRef.current);
+          }
+          pendingHydrateTimerRef.current = setTimeout(() => {
+            pendingHydrateTimerRef.current = null;
+            hydrateItemsFromBackground();
+          }, 45);
+        }
       } else if (areaName === 'local') {
         if (changes.edgeTriggerEnabled !== undefined) {
           const nextEnabled = Boolean(changes.edgeTriggerEnabled.newValue);
@@ -279,6 +408,8 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
           if (!nextEnabled) {
             cancelOpenHold();
             cancelCloseDefer();
+          } else if (!hasHydratedItemsRef.current) {
+            hydrateItemsFromBackground();
           }
           setIsEnabled(nextEnabled);
         }
@@ -351,45 +482,98 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
           setOpenWindowIds(message.openWindowIds);
         }
         if (!message.isSidePanelOpen) {
+          let hydratedAny = false;
           if (Array.isArray(message.quickAccessItems)) {
             setQuickAccessItems(message.quickAccessItems);
+            hydratedAny = true;
           }
           if (Array.isArray(message.spaceItems)) {
             setSpaceItems(message.spaceItems);
+            hydratedAny = true;
           }
           if (Array.isArray(message.todayTabItems)) {
             setTodayTabItems(message.todayTabItems);
+            hydratedAny = true;
+          }
+          if (hydratedAny) {
+            hasHydratedItemsRef.current = true;
+            if (pendingHydrateTimerRef.current) {
+              clearTimeout(pendingHydrateTimerRef.current);
+              pendingHydrateTimerRef.current = null;
+            }
           }
         }
         if (message.isSidePanelOpen === true) {
-          setIsOptimisticallyOpening(false);
+          clearOptimisticOpen();
           setOpenFolder(null);
         }
       } else if (message.type === 'ARCTIC_EDGE_ITEMS_UPDATED') {
-        const myWin = resolvedWindowIdRef.current;
+        const myWin = resolvedWindowIdRef.current ?? windowIdRef.current;
         if (typeof message.windowId === 'number' && myWin !== null && message.windowId !== myWin) {
           return;
         }
+        let updated = false;
         if (Array.isArray(message.quickAccessItems)) {
           setQuickAccessItems(message.quickAccessItems);
+          updated = true;
         }
         if (Array.isArray(message.spaceItems)) {
           setSpaceItems(message.spaceItems);
+          updated = true;
         }
         if (Array.isArray(message.todayTabItems)) {
           setTodayTabItems(message.todayTabItems);
+          updated = true;
+        }
+        if (updated) {
+          hasHydratedItemsRef.current = true;
+          if (pendingHydrateTimerRef.current) {
+            clearTimeout(pendingHydrateTimerRef.current);
+            pendingHydrateTimerRef.current = null;
+          }
+        }
+      } else if (message.type === 'EDGE_WINDOW_CHANGED' && typeof message.windowId === 'number') {
+        const prevWin = resolvedWindowIdRef.current ?? windowIdRef.current;
+        const windowChanged = prevWin !== message.windowId;
+        resolvedWindowIdRef.current = message.windowId;
+        windowIdRef.current = message.windowId;
+        setResolvedWindowId(message.windowId);
+        if (Array.isArray(message.openWindowIds)) {
+          openWindowIdsRef.current = message.openWindowIds;
+          setOpenWindowIds(message.openWindowIds);
+        }
+        if (windowChanged) {
+          hasHydratedItemsRef.current = false;
+          setTodayTabItems([]);
+          setOpenFolder(null);
+          cancelOpenHold();
+          cancelCloseDefer();
+          hydrateItemsFromBackground(message.windowId, message.openWindowIds);
         }
       } else if (message.type === 'ARCTIC_REMOVE_EDGE_TRIGGER') {
         isEnabledRef.current = false;
         cancelOpenHold();
         cancelCloseDefer();
+        clearOptimisticOpen();
         setIsEnabled(false);
         setOpenFolder(null);
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        hydrateItemsFromBackground();
+      }
+    };
+
+    const handleFullscreenChange = () => {
+      setIsFullscreen(typeof document !== 'undefined' && Boolean(document.fullscreenElement));
+    };
+
     chrome?.storage?.onChanged?.addListener(handleStorageChange);
     chrome?.runtime?.onMessage?.addListener(handleRuntimeMessage);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
     return () => {
       unmounted = true;
       if (openHandoffTimerRef.current) {
@@ -400,10 +584,27 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
         clearTimeout(closeHandoffTimerRef.current);
         closeHandoffTimerRef.current = null;
       }
+      if (optimisticOpenTimerRef.current) {
+        clearTimeout(optimisticOpenTimerRef.current);
+        optimisticOpenTimerRef.current = null;
+      }
+      if (pendingHydrateTimerRef.current) {
+        clearTimeout(pendingHydrateTimerRef.current);
+        pendingHydrateTimerRef.current = null;
+      }
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
       chrome?.storage?.onChanged?.removeListener(handleStorageChange);
       chrome?.runtime?.onMessage?.removeListener(handleRuntimeMessage);
     };
-  }, [windowIdRef, cancelCloseDefer, cancelOpenHold, startCloseDeferIfNeeded, startOpenHoldIfNeeded]);
+  }, [
+    windowIdRef,
+    cancelCloseDefer,
+    cancelOpenHold,
+    clearOptimisticOpen,
+    startCloseDeferIfNeeded,
+    startOpenHoldIfNeeded
+  ]);
 
   // Dismiss folder flyout on outside click or Escape
   useEffect(() => {
@@ -436,12 +637,13 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
   const winId = resolvedWindowId ?? windowIdRef.current;
   const hasWinId = typeof winId === 'number';
   const isSidePanelOpen = hasWinId && openWindowIds.includes(winId);
-  const baseCanShow = isInitialized && hasWinId && isEnabled;
+  const baseCanShow = isInitialized && hasWinId && isEnabled && !isFullscreen;
   const rawShouldShow = baseCanShow && !isSidePanelOpen && !isOptimisticallyOpening;
   const effectiveHoldOpen =
     isHoldingForOpen && baseCanShow && mode === 'push' && (isSidePanelOpen || isOptimisticallyOpening);
   const effectiveDeferClose = isDeferringForClose && rawShouldShow && mode === 'push';
   const isVisible = (rawShouldShow && !effectiveDeferClose) || effectiveHoldOpen;
+  isVisibleRef.current = isVisible;
 
   // Synchronize open/close layout push handoff with Chrome's physical Side Panel resize frames
   useEffect(() => {
@@ -538,11 +740,14 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
     if (el && typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => updateScrollbarMetrics());
       ro.observe(el);
+    } else {
+      window.addEventListener('resize', updateScrollbarMetrics, { passive: true });
     }
-    window.addEventListener('resize', updateScrollbarMetrics);
     return () => {
       ro?.disconnect();
-      window.removeEventListener('resize', updateScrollbarMetrics);
+      if (!ro) {
+        window.removeEventListener('resize', updateScrollbarMetrics);
+      }
     };
   }, [isVisible, quickAccessItems, spaceItems, todayTabItems, updateScrollbarMetrics]);
 
@@ -677,6 +882,63 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
     };
   }, [isVisible, mode, isHoverExpanded, openFolder, isDraggingScrollbar, dockSide]);
 
+  // Dynamically clamp open folder flyout against its actual rendered height so tall folders never clip off-screen
+  useLayoutEffect(() => {
+    if (!isVisible || !openFolder || !flyoutRef.current || typeof window === 'undefined') return;
+    const measuredHeight = flyoutRef.current.offsetHeight || 220;
+    const maxTop = Math.max(8, (window.innerHeight || 0) - measuredHeight - 8);
+    const clampedTop = Math.max(8, Math.min(openFolder.anchorTop - 4, maxTop));
+    if (Math.abs(clampedTop - openFolder.top) > 0.5) {
+      setOpenFolder((prev) =>
+        prev && prev.id === openFolder.id ? { ...prev, top: clampedTop } : prev
+      );
+    }
+  }, [isVisible, openFolder, spaceItems, expandedSubfolders]);
+
+  // Lazily hydrate cold folder bookmark favicons from the background cache when opening a folder flyout
+  useEffect(() => {
+    if (!isVisible || !openFolder) return;
+    const folder = findFolderById(spaceItems, openFolder.id);
+    if (!folder) return;
+    const coldUrls = collectColdFolderUrls(
+      folder,
+      lazyFolderFaviconsRef.current,
+      requestedFolderFaviconUrlsRef.current
+    );
+    if (coldUrls.length === 0) return;
+
+    let cancelled = false;
+    try {
+      chrome?.runtime?.sendMessage?.(
+        { type: 'GET_EDGE_FOLDER_FAVICONS', urls: coldUrls },
+        (resp?: { ok?: boolean; favicons?: Record<string, string> }) => {
+          void chrome.runtime?.lastError;
+          if (cancelled || !resp?.favicons || typeof resp.favicons !== 'object') return;
+          const entries = Object.entries(resp.favicons).filter(([, dataUrl]) => Boolean(dataUrl));
+          if (entries.length === 0) return;
+          setLazyFolderFavicons((prev) => {
+            const next = { ...prev };
+            for (const [u, dataUrl] of entries) {
+              next[u] = dataUrl;
+            }
+            const keys = Object.keys(next);
+            if (keys.length > MAX_LAZY_FOLDER_FAVICONS) {
+              for (const staleKey of keys.slice(0, keys.length - MAX_LAZY_FOLDER_FAVICONS)) {
+                delete next[staleKey];
+              }
+            }
+            return next;
+          });
+        }
+      );
+    } catch {
+      // ignore
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [isVisible, openFolder?.id, spaceItems]);
+
   if (!isVisible) {
     return null;
   }
@@ -710,26 +972,47 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
     setOpenFolder(null);
     startOpenHoldIfNeeded();
     setIsOptimisticallyOpening(true);
-    const targetWinId = windowIdRef.current ?? resolvedWindowId;
+    if (optimisticOpenTimerRef.current) {
+      clearTimeout(optimisticOpenTimerRef.current);
+    }
+    optimisticOpenTimerRef.current = setTimeout(() => {
+      optimisticOpenTimerRef.current = null;
+      setIsOptimisticallyOpening(false);
+    }, 800);
+
+    const targetWinId = resolvedWindowId ?? windowIdRef.current;
 
     if (typeof targetWinId === 'number' && chrome?.sidePanel?.open) {
-      chrome.sidePanel.open({ windowId: targetWinId }).catch(() => {
-        cancelOpenHold();
-        setIsOptimisticallyOpening(false);
-      });
+      chrome.sidePanel
+        .open({ windowId: targetWinId })
+        .then(() => {
+          try {
+            chrome?.runtime?.sendMessage?.({
+              type: 'SIDEPANEL_OPENING_IN_WINDOW',
+              windowId: targetWinId
+            });
+          } catch {
+            // ignore
+          }
+        })
+        .catch(() => {
+          cancelOpenHold();
+          clearOptimisticOpen();
+        });
       return;
     }
 
     try {
       chrome?.runtime?.sendMessage?.({ type: 'OPEN_SIDE_PANEL_FROM_EDGE' }, (resp) => {
+        void chrome.runtime?.lastError;
         if (!resp || resp.ok !== true) {
           cancelOpenHold();
-          setIsOptimisticallyOpening(false);
+          clearOptimisticOpen();
         }
       });
     } catch {
       cancelOpenHold();
-      setIsOptimisticallyOpening(false);
+      clearOptimisticOpen();
     }
   };
 
@@ -888,9 +1171,10 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
     faviconDataUrl: string | undefined,
     pageUrl: string
   ): string => {
+    const lazyDataUrl = pageUrl ? lazyFolderFavicons[pageUrl] || '' : '';
     const normalizedPageUrl = normalizeFaviconPageUrl(pageUrl);
     const fallbackEndpoint = normalizedPageUrl ? getFaviconUrl(normalizedPageUrl, 48) : '';
-    const candidates = [faviconDataUrl || '', fallbackEndpoint].filter(Boolean);
+    const candidates = [faviconDataUrl || '', lazyDataUrl, fallbackEndpoint].filter(Boolean);
     const failedForKey = failedFaviconSrcs[itemKey];
     if (!failedForKey || failedForKey.length === 0) {
       return candidates[0] || '';
@@ -903,7 +1187,14 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
     setFailedFaviconSrcs((prev) => {
       const existing = prev[itemKey] || [];
       if (existing.includes(failedSrc)) return prev;
-      return { ...prev, [itemKey]: [...existing, failedSrc] };
+      const next: Record<string, string[]> = { ...prev, [itemKey]: [...existing, failedSrc] };
+      const keys = Object.keys(next);
+      if (keys.length > MAX_FAILED_FAVICON_KEYS) {
+        for (const staleKey of keys.slice(0, keys.length - MAX_FAILED_FAVICON_KEYS)) {
+          delete next[staleKey];
+        }
+      }
+      return next;
     });
   };
 
@@ -992,7 +1283,7 @@ export const NewTabEdgeTrigger: React.FC<NewTabEdgeTriggerProps> = ({
           } else {
             const rect = e.currentTarget.getBoundingClientRect();
             const clampedTop = Math.max(8, Math.min(rect.top - 4, window.innerHeight - 240));
-            setOpenFolder({ id: folder.id, top: clampedTop });
+            setOpenFolder({ id: folder.id, anchorTop: rect.top, top: clampedTop });
           }
         }}
         onMouseEnter={(e) => {

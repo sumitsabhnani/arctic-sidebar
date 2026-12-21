@@ -144,7 +144,7 @@ export async function handleStartup(): Promise<void> {
 
   // Sync side panel dock side & dynamic edge trigger / highlight pill content scripts
   await syncSidePanelLayoutSide();
-  await syncEdgeTriggerContentScript(true);
+  await syncEdgeTriggerContentScript(true, true);
   await syncHighlightPillContentScript(true, true);
 
   // Reconcile and schedule alarms on startup (clear ephemeral previous-session tabIds)
@@ -1715,220 +1715,296 @@ export async function activateQuickAccessFromEdge(
 ): Promise<boolean> {
   if (!bookmarkId || !chrome.bookmarks?.getSubTree) return false;
 
-  let activatedTarget: { tabId: number; url?: string } | null = null;
+  let activatedTarget: { tabId: number; windowId?: number; url?: string } | null = null;
 
-  const ok = await withSessionLock(async () => {
-    let bookmark: chrome.bookmarks.BookmarkTreeNode | undefined;
-    try {
-      const nodes = await chrome.bookmarks.getSubTree(bookmarkId);
-      bookmark = nodes?.[0];
-    } catch {
-      return false;
-    }
-    if (!bookmark || !bookmark.url) return false;
+  let ok = false;
+  try {
+    ok = await withSessionLock(async () => {
+      let bookmark: chrome.bookmarks.BookmarkTreeNode | undefined;
+      try {
+        const nodes = await chrome.bookmarks.getSubTree(bookmarkId);
+        bookmark = nodes?.[0];
+      } catch {
+        return false;
+      }
+      if (!bookmark || !bookmark.url) return false;
 
-    const [session, allTabs, persistedBindings] = await Promise.all([
-      getSessionState(),
-      chrome.tabs.query({}),
-      getPersistedBindings()
-    ]);
+      const [session, queriedTabs, persistedBindings] = await Promise.all([
+        getSessionState(),
+        chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[]),
+        getPersistedBindings()
+      ]);
 
-    const activeTabInWindow =
-      typeof windowId === 'number'
-        ? allTabs.find((t) => t.windowId === windowId && t.active)
-        : allTabs.find((t) => t.active);
+      let allTabs = queriedTabs;
+      let cleanedStaleBinding = false;
 
-    const existingBinding = session.bindingsByBookmarkId[bookmark.id];
-    if (existingBinding) {
-      const existingTab = allTabs.find((t) => t.id === existingBinding.tabId);
-      if (existingTab && typeof existingTab.id === 'number') {
-        const isAlreadyActiveInWin =
-          Boolean(activeTabInWindow) && existingTab.id === activeTabInWindow?.id;
+      const activeTabInWindow =
+        typeof windowId === 'number'
+          ? allTabs.find((t) => t.windowId === windowId && t.active)
+          : allTabs.find((t) => t.active);
 
-        if (forceReset || (isAlreadyActiveInWin && existingBinding.isNavigatedAway)) {
-          const effUrl = getEffectiveTabUrl(existingTab) || existingBinding.currentUrl || '';
-          const isLocalFile = isFileUrl(bookmark.url) || isFileUrl(effUrl);
-          const needsReset =
-            existingBinding.isNavigatedAway ||
-            isUrlNavigatedAway(effUrl, bookmark.url) ||
-            (isLocalFile && Boolean(effUrl) && effUrl !== bookmark.url);
+      const existingBinding = session.bindingsByBookmarkId[bookmark.id];
+      if (existingBinding) {
+        const existingTab = allTabs.find((t) => t.id === existingBinding.tabId);
+        if (existingTab && typeof existingTab.id === 'number') {
+          const isAlreadyActiveInWin =
+            Boolean(activeTabInWindow) && existingTab.id === activeTabInWindow?.id;
 
-          if (needsReset) {
-            await chrome.tabs.update(existingTab.id, { url: bookmark.url, active: true });
-            if (
-              isLocalFile &&
-              chrome.tabs.reload &&
-              effUrl !== bookmark.url &&
-              normalizeUrl(effUrl) === normalizeUrl(bookmark.url)
-            ) {
-              await chrome.tabs.reload(existingTab.id, { bypassCache: true });
-            }
-          } else {
-            await chrome.tabs.update(existingTab.id, { active: true });
-            if (chrome.tabs.reload) {
-              if (isLocalFile) {
-                await chrome.tabs.reload(existingTab.id, { bypassCache: true });
+          try {
+            if (forceReset || (isAlreadyActiveInWin && existingBinding.isNavigatedAway)) {
+              const effUrl = getEffectiveTabUrl(existingTab) || existingBinding.currentUrl || '';
+              const isLocalFile = isFileUrl(bookmark.url) || isFileUrl(effUrl);
+              const needsReset =
+                existingBinding.isNavigatedAway ||
+                isUrlNavigatedAway(effUrl, bookmark.url) ||
+                (isLocalFile && Boolean(effUrl) && effUrl !== bookmark.url);
+
+              if (needsReset) {
+                await chrome.tabs.update(existingTab.id, { url: bookmark.url, active: true });
+                if (
+                  isLocalFile &&
+                  chrome.tabs.reload &&
+                  effUrl !== bookmark.url &&
+                  normalizeUrl(effUrl) === normalizeUrl(bookmark.url)
+                ) {
+                  try {
+                    await chrome.tabs.reload(existingTab.id, { bypassCache: true });
+                  } catch {
+                    // ignore reload failure on live tab
+                  }
+                }
               } else {
-                await chrome.tabs.reload(existingTab.id);
+                await chrome.tabs.update(existingTab.id, { active: true });
+                if (chrome.tabs.reload) {
+                  try {
+                    if (isLocalFile) {
+                      await chrome.tabs.reload(existingTab.id, { bypassCache: true });
+                    } else {
+                      await chrome.tabs.reload(existingTab.id);
+                    }
+                  } catch {
+                    // ignore reload failure on live tab
+                  }
+                }
+              }
+
+              existingBinding.currentUrl = bookmark.url;
+              existingBinding.currentTitle = bookmark.title || bookmark.url;
+              existingBinding.isNavigatedAway = false;
+              session.bindingsByBookmarkId[bookmark.id] = existingBinding;
+              await saveSessionState(session);
+              await upsertPersistedBindings({ [bookmark.id]: existingBinding });
+              activatedTarget = {
+                tabId: existingTab.id,
+                windowId: existingTab.windowId,
+                url: bookmark.url
+              };
+            } else {
+              await chrome.tabs.update(existingTab.id, { active: true });
+              activatedTarget = {
+                tabId: existingTab.id,
+                windowId: existingTab.windowId,
+                url: getEffectiveTabUrl(existingTab) || existingBinding.currentUrl || bookmark.url
+              };
+            }
+
+            if (typeof existingTab.windowId === 'number' && chrome.windows?.update) {
+              try {
+                await chrome.windows.update(existingTab.windowId, { focused: true });
+              } catch {
+                // ignore
               }
             }
-          }
-
-          existingBinding.currentUrl = bookmark.url;
-          existingBinding.currentTitle = bookmark.title || bookmark.url;
-          existingBinding.isNavigatedAway = false;
-          session.bindingsByBookmarkId[bookmark.id] = existingBinding;
-          await saveSessionState(session);
-          await upsertPersistedBindings({ [bookmark.id]: existingBinding });
-          activatedTarget = { tabId: existingTab.id, url: bookmark.url };
-        } else {
-          await chrome.tabs.update(existingTab.id, { active: true });
-          activatedTarget = {
-            tabId: existingTab.id,
-            url: getEffectiveTabUrl(existingTab) || existingBinding.currentUrl || bookmark.url
-          };
-        }
-
-        if (typeof existingTab.windowId === 'number' && chrome.windows?.update) {
-          try {
-            await chrome.windows.update(existingTab.windowId, { focused: true });
+            return true;
           } catch {
-            // ignore
+            // Bound tab closed mid-flight between query and update; clean dead binding and fall through
+            allTabs = allTabs.filter((t) => t.id !== existingTab.id);
           }
         }
-        return true;
+
+        // Clean stale dead binding
+        delete session.bookmarkIdByTabId[existingBinding.tabId];
+        delete session.bindingsByBookmarkId[bookmark.id];
+        cleanedStaleBinding = true;
       }
 
-      // Clean stale dead binding
-      delete session.bookmarkIdByTabId[existingBinding.tabId];
-      delete session.bindingsByBookmarkId[bookmark.id];
-    }
+      const orderedTabs =
+        typeof windowId === 'number'
+          ? [
+              ...allTabs.filter((t) => t.windowId === windowId),
+              ...allTabs.filter((t) => t.windowId !== windowId)
+            ]
+          : allTabs;
 
-    const orderedTabs =
-      typeof windowId === 'number'
-        ? [
-            ...allTabs.filter((t) => t.windowId === windowId),
-            ...allTabs.filter((t) => t.windowId !== windowId)
-          ]
-        : allTabs;
+      const excludedTabIds =
+        session.unpinnedTabIds && session.unpinnedTabIds.length > 0
+          ? new Set<number>(session.unpinnedTabIds)
+          : undefined;
 
-    const excludedTabIds =
-      session.unpinnedTabIds && session.unpinnedTabIds.length > 0
-        ? new Set<number>(session.unpinnedTabIds)
-        : undefined;
+      const unboundMatch = findMatchingUnboundTabForBookmark({
+        bookmark: { id: bookmark.id, url: bookmark.url },
+        tabs: orderedTabs,
+        boundTabIds: session.bookmarkIdByTabId,
+        persistedBindings,
+        excludedTabIds
+      });
 
-    const unboundMatch = findMatchingUnboundTabForBookmark({
-      bookmark: { id: bookmark.id, url: bookmark.url },
-      tabs: orderedTabs,
-      boundTabIds: session.bookmarkIdByTabId,
-      persistedBindings,
-      excludedTabIds
-    });
-
-    if (unboundMatch && typeof unboundMatch.id === 'number') {
-      const matchUrl = getEffectiveTabUrl(unboundMatch) || bookmark.url;
-      const newBinding: TabBinding = {
-        bookmarkId: bookmark.id,
-        tabId: unboundMatch.id,
-        windowId: unboundMatch.windowId,
-        originalUrl: bookmark.url,
-        currentUrl: matchUrl,
-        currentTitle: unboundMatch.title || bookmark.title || '',
-        isNavigatedAway: isUrlNavigatedAway(matchUrl, bookmark.url)
-      };
-      session.bindingsByBookmarkId[bookmark.id] = newBinding;
-      session.bookmarkIdByTabId[unboundMatch.id] = bookmark.id;
-      await saveSessionState(session);
-      await upsertPersistedBindings({ [bookmark.id]: newBinding });
-
-      await chrome.tabs.update(unboundMatch.id, { active: true });
-      activatedTarget = { tabId: unboundMatch.id, url: bookmark.url };
-      if (typeof unboundMatch.windowId === 'number' && chrome.windows?.update) {
+      if (unboundMatch && typeof unboundMatch.id === 'number') {
         try {
-          await chrome.windows.update(unboundMatch.windowId, { focused: true });
+          await chrome.tabs.update(unboundMatch.id, { active: true });
+          const matchUrl = getEffectiveTabUrl(unboundMatch) || bookmark.url;
+          const newBinding: TabBinding = {
+            bookmarkId: bookmark.id,
+            tabId: unboundMatch.id,
+            windowId: unboundMatch.windowId,
+            originalUrl: bookmark.url,
+            currentUrl: matchUrl,
+            currentTitle: unboundMatch.title || bookmark.title || '',
+            isNavigatedAway: isUrlNavigatedAway(matchUrl, bookmark.url)
+          };
+          session.bindingsByBookmarkId[bookmark.id] = newBinding;
+          session.bookmarkIdByTabId[unboundMatch.id] = bookmark.id;
+          await saveSessionState(session);
+          await upsertPersistedBindings({ [bookmark.id]: newBinding });
+
+          activatedTarget = {
+            tabId: unboundMatch.id,
+            windowId: unboundMatch.windowId,
+            url: bookmark.url
+          };
+          if (typeof unboundMatch.windowId === 'number' && chrome.windows?.update) {
+            try {
+              await chrome.windows.update(unboundMatch.windowId, { focused: true });
+            } catch {
+              // ignore
+            }
+          }
+          return true;
         } catch {
-          // ignore
+          // Matched unbound tab closed mid-flight; fall through to create a new tab
         }
       }
-      return true;
-    }
 
-    if (hasTextFragment(bookmark.url)) {
-      const sharedPageTab = orderedTabs.find(
-        (t) =>
-          typeof t.id === 'number' &&
-          !excludedTabIds?.has(t.id) &&
-          !isArcticCommandTab(t) &&
-          doesTabUrlMatchBookmark(getEffectiveTabUrl(t), bookmark.url!)
-      );
-      if (sharedPageTab && typeof sharedPageTab.id === 'number') {
-        const prevBoundBmId = session.bookmarkIdByTabId[sharedPageTab.id];
-        if (prevBoundBmId && prevBoundBmId !== bookmark.id) {
-          delete session.bindingsByBookmarkId[prevBoundBmId];
-          await removePersistedBindings([prevBoundBmId]);
+      if (hasTextFragment(bookmark.url)) {
+        const sharedPageTab = orderedTabs.find(
+          (t) =>
+            typeof t.id === 'number' &&
+            t.id !== unboundMatch?.id &&
+            !excludedTabIds?.has(t.id) &&
+            !isArcticCommandTab(t) &&
+            doesTabUrlMatchBookmark(getEffectiveTabUrl(t), bookmark.url!)
+        );
+        if (sharedPageTab && typeof sharedPageTab.id === 'number') {
+          try {
+            await chrome.tabs.update(sharedPageTab.id, { active: true });
+            const prevBoundBmId = session.bookmarkIdByTabId[sharedPageTab.id];
+            if (prevBoundBmId && prevBoundBmId !== bookmark.id) {
+              delete session.bindingsByBookmarkId[prevBoundBmId];
+              await removePersistedBindings([prevBoundBmId]);
+            }
+            const matchUrl = getEffectiveTabUrl(sharedPageTab) || bookmark.url;
+            const newBinding: TabBinding = {
+              bookmarkId: bookmark.id,
+              tabId: sharedPageTab.id,
+              windowId: sharedPageTab.windowId,
+              originalUrl: bookmark.url,
+              currentUrl: matchUrl,
+              currentTitle: sharedPageTab.title || bookmark.title || '',
+              isNavigatedAway: false
+            };
+            session.bindingsByBookmarkId[bookmark.id] = newBinding;
+            session.bookmarkIdByTabId[sharedPageTab.id] = bookmark.id;
+            await saveSessionState(session);
+            await upsertPersistedBindings({ [bookmark.id]: newBinding });
+
+            activatedTarget = {
+              tabId: sharedPageTab.id,
+              windowId: sharedPageTab.windowId,
+              url: bookmark.url
+            };
+            if (typeof sharedPageTab.windowId === 'number' && chrome.windows?.update) {
+              try {
+                await chrome.windows.update(sharedPageTab.windowId, { focused: true });
+              } catch {
+                // ignore
+              }
+            }
+            return true;
+          } catch {
+            // Shared page tab closed mid-flight; fall through to create a new tab
+          }
         }
-        const matchUrl = getEffectiveTabUrl(sharedPageTab) || bookmark.url;
+      }
+
+      let createdTab: chrome.tabs.Tab | undefined;
+      try {
+        createdTab = await chrome.tabs.create({
+          url: bookmark.url,
+          active: true,
+          ...(typeof windowId === 'number' ? { windowId } : {})
+        });
+      } catch {
+        if (typeof windowId === 'number') {
+          try {
+            createdTab = await chrome.tabs.create({
+              url: bookmark.url,
+              active: true
+            });
+          } catch {
+            // fall through
+          }
+        }
+      }
+
+      if (!createdTab) {
+        if (cleanedStaleBinding) {
+          await saveSessionState(session);
+        }
+        return false;
+      }
+
+      if (typeof createdTab.id === 'number') {
         const newBinding: TabBinding = {
           bookmarkId: bookmark.id,
-          tabId: sharedPageTab.id,
-          windowId: sharedPageTab.windowId,
+          tabId: createdTab.id,
+          windowId: createdTab.windowId,
           originalUrl: bookmark.url,
-          currentUrl: matchUrl,
-          currentTitle: sharedPageTab.title || bookmark.title || '',
+          currentUrl: bookmark.url,
+          currentTitle: bookmark.title || bookmark.url,
           isNavigatedAway: false
         };
         session.bindingsByBookmarkId[bookmark.id] = newBinding;
-        session.bookmarkIdByTabId[sharedPageTab.id] = bookmark.id;
+        session.bookmarkIdByTabId[createdTab.id] = bookmark.id;
         await saveSessionState(session);
         await upsertPersistedBindings({ [bookmark.id]: newBinding });
-
-        await chrome.tabs.update(sharedPageTab.id, { active: true });
-        activatedTarget = { tabId: sharedPageTab.id, url: bookmark.url };
-        if (typeof sharedPageTab.windowId === 'number' && chrome.windows?.update) {
-          try {
-            await chrome.windows.update(sharedPageTab.windowId, { focused: true });
-          } catch {
-            // ignore
-          }
-        }
-        return true;
+        activatedTarget = {
+          tabId: createdTab.id,
+          windowId: createdTab.windowId,
+          url: bookmark.url
+        };
+      } else if (cleanedStaleBinding) {
+        await saveSessionState(session);
       }
-    }
-
-    const createdTab = await chrome.tabs.create({
-      url: bookmark.url,
-      active: true,
-      ...(typeof windowId === 'number' ? { windowId } : {})
+      return true;
     });
-
-    if (typeof createdTab.id === 'number') {
-      const newBinding: TabBinding = {
-        bookmarkId: bookmark.id,
-        tabId: createdTab.id,
-        windowId: createdTab.windowId,
-        originalUrl: bookmark.url,
-        currentUrl: bookmark.url,
-        currentTitle: bookmark.title || bookmark.url,
-        isNavigatedAway: false
-      };
-      session.bindingsByBookmarkId[bookmark.id] = newBinding;
-      session.bookmarkIdByTabId[createdTab.id] = bookmark.id;
-      await saveSessionState(session);
-      await upsertPersistedBindings({ [bookmark.id]: newBinding });
-      activatedTarget = { tabId: createdTab.id, url: bookmark.url };
-    }
-    return true;
-  });
+  } catch {
+    return false;
+  }
 
   if (ok) {
+    let targetWinId: number | undefined;
     if (activatedTarget) {
-      const target = activatedTarget as { tabId: number; url?: string };
+      const target = activatedTarget as { tabId: number; windowId?: number; url?: string };
+      targetWinId = target.windowId;
       void focusActiveMediaOrPageInTab(target.tabId, target.url);
       if (target.url && hasTextFragment(target.url)) {
         void scrollToHighlightInTab(target.tabId, target.url);
       }
     }
     scheduleEdgeItemsBroadcast(windowId);
+    if (typeof targetWinId === 'number' && targetWinId !== windowId) {
+      scheduleEdgeItemsBroadcast(targetWinId);
+    }
   }
   return ok;
 }
@@ -2192,7 +2268,9 @@ function withScriptSyncLock<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 // @chrome-workaround(sidepanel-dock-layout): Read side panel dock side via chrome.sidePanel.getLayout (Chrome 140+); replace cast and add setLayout when available in @types/chrome
-export async function syncSidePanelLayoutSide(): Promise<'left' | 'right' | null> {
+export async function syncSidePanelLayoutSide(
+  knownStoredSide?: unknown
+): Promise<'left' | 'right' | null> {
   const sp = chrome.sidePanel as typeof chrome.sidePanel & {
     getLayout?: () => Promise<{ side?: 'left' | 'right' }>;
   };
@@ -2200,7 +2278,16 @@ export async function syncSidePanelLayoutSide(): Promise<'left' | 'right' | null
     try {
       const layout = await sp.getLayout();
       if (layout?.side === 'left' || layout?.side === 'right') {
-        await chrome.storage.local.set({ sidebarDockSide: layout.side });
+        let currentStored = knownStoredSide;
+        if (currentStored === undefined && chrome.storage?.local?.get) {
+          const local = await chrome.storage.local
+            .get(['sidebarDockSide'])
+            .catch(() => ({} as Record<string, unknown>));
+          currentStored = local.sidebarDockSide;
+        }
+        if (currentStored !== layout.side && chrome.storage?.local?.set) {
+          await chrome.storage.local.set({ sidebarDockSide: layout.side });
+        }
         return layout.side;
       }
     } catch {
@@ -2214,6 +2301,64 @@ export async function syncSidePanelLayoutSide(): Promise<'left' | 'right' | null
 async function getStoredOpenWindowIds(): Promise<number[]> {
   if (!chrome.storage?.session?.get) return [];
   try {
+    const rt = chrome.runtime as typeof chrome.runtime & {
+      getContexts?: (filter: { contextTypes: string[] }) => Promise<Array<{ windowId?: number }>>;
+    };
+
+    // Query authoritative Chromium SIDE_PANEL contexts whenever available:
+    // - Hydrates open window IDs immediately after extension reload while Side Panel is already open
+    // - Clears stale session state (even across multi-window sessions) if SW terminated and a Side Panel closed while inactive
+    if (typeof rt?.getContexts === 'function') {
+      try {
+        const contexts = await rt.getContexts({ contextTypes: ['SIDE_PANEL'] });
+        if (Array.isArray(contexts)) {
+          return await withVisibilityLock(async () => {
+            const now = Date.now();
+            const data = await chrome.storage.session.get(['openSidePanelWindowIds']);
+            const rawStored = Array.isArray(data.openSidePanelWindowIds)
+              ? (data.openSidePanelWindowIds as number[]).filter((id) => typeof id === 'number')
+              : [];
+            const stored = rawStored.filter(
+              (id) => (closingGuardUntilByWindow.get(id) || 0) <= now
+            );
+            const portWinIds = Array.from(sidePanelPorts.values()).filter(
+              (id) => typeof id === 'number' && (closingGuardUntilByWindow.get(id) || 0) <= now
+            );
+            // Protect stored IDs that were just opened via OPEN_SIDE_PANEL_FROM_EDGE / SIDEPANEL_OPENING_IN_WINDOW while sidepanel.html boots
+            const recentlyOpenedStoredIds = stored.filter((id) => {
+              const until = openingGuardUntilByWindow.get(id) || 0;
+              if (until <= now) {
+                openingGuardUntilByWindow.delete(id);
+                return false;
+              }
+              return true;
+            });
+            const contextWinIds = contexts
+              .map((c) => c.windowId)
+              .filter(
+                (id): id is number =>
+                  typeof id === 'number' &&
+                  id > 0 &&
+                  (closingGuardUntilByWindow.get(id) || 0) <= now
+              );
+
+            const merged = Array.from(
+              new Set([...recentlyOpenedStoredIds, ...portWinIds, ...contextWinIds])
+            );
+            const changed =
+              merged.length !== rawStored.length ||
+              merged.some((id, idx) => rawStored[idx] !== id);
+            if (changed && chrome.storage?.session?.set) {
+              await chrome.storage.session.set({ openSidePanelWindowIds: merged });
+            }
+            return merged;
+          });
+        }
+      } catch {
+        // Fall back to session storage + active ports below
+      }
+    }
+
     const now = Date.now();
     const data = await chrome.storage.session.get(['openSidePanelWindowIds']);
     const stored = Array.isArray(data.openSidePanelWindowIds)
@@ -2221,57 +2366,9 @@ async function getStoredOpenWindowIds(): Promise<number[]> {
           (id) => typeof id === 'number' && (closingGuardUntilByWindow.get(id) || 0) <= now
         )
       : [];
-
-    // Combine active connected ports with session state
     const portWinIds = Array.from(sidePanelPorts.values()).filter(
       (id) => typeof id === 'number' && (closingGuardUntilByWindow.get(id) || 0) <= now
     );
-    // Protect stored IDs that were just opened via OPEN_SIDE_PANEL_FROM_EDGE while sidepanel.html boots
-    const recentlyOpenedStoredIds = stored.filter((id) => {
-      const until = openingGuardUntilByWindow.get(id) || 0;
-      if (until <= now) {
-        openingGuardUntilByWindow.delete(id);
-        return false;
-      }
-      return true;
-    });
-
-    // Query authoritative Chromium SIDE_PANEL contexts whenever available:
-    // - Hydrates open window IDs immediately after extension reload while Side Panel is already open
-    // - Clears stale session state if SW terminated and Side Panel closed while inactive
-    const rt = chrome.runtime as typeof chrome.runtime & {
-      getContexts?: (filter: { contextTypes: string[] }) => Promise<Array<{ windowId?: number }>>;
-    };
-    if (typeof rt?.getContexts === 'function') {
-      try {
-        const contexts = await rt.getContexts({ contextTypes: ['SIDE_PANEL'] });
-        if (Array.isArray(contexts)) {
-          if (
-            contexts.length === 0 &&
-            portWinIds.length === 0 &&
-            recentlyOpenedStoredIds.length === 0
-          ) {
-            if (stored.length > 0) {
-              await chrome.storage.session.set({ openSidePanelWindowIds: [] });
-            }
-            return [];
-          }
-          const contextWinIds = contexts
-            .map((c) => c.windowId)
-            .filter(
-              (id): id is number =>
-                typeof id === 'number' && id > 0 && (closingGuardUntilByWindow.get(id) || 0) <= now
-            );
-          const merged = Array.from(new Set([...stored, ...portWinIds, ...contextWinIds]));
-          if (merged.length !== stored.length || merged.some((id) => !stored.includes(id))) {
-            await chrome.storage.session.set({ openSidePanelWindowIds: merged });
-          }
-          return merged;
-        }
-      } catch {
-        // ignore
-      }
-    }
 
     if (portWinIds.length > 0) {
       return Array.from(new Set([...stored, ...portWinIds]));
@@ -2356,19 +2453,22 @@ async function broadcastWindowVisibility(
 export async function markSidePanelWindowState(
   windowId: number,
   isOpen: boolean,
-  justCollapsed = false
+  justCollapsed = false,
+  options?: { skipBroadcast?: boolean }
 ): Promise<number[]> {
   return withVisibilityLock(async () => {
     if (!chrome.storage?.session?.get || !chrome.storage?.session?.set) return [];
+    const now = Date.now();
     const data = await chrome.storage.session.get(['openSidePanelWindowIds']);
     const current = new Set<number>(
       Array.isArray(data.openSidePanelWindowIds)
         ? (data.openSidePanelWindowIds as number[]).filter((id) => typeof id === 'number')
         : []
     );
+    const wasOpenInSession = current.has(windowId);
 
     if (isOpen) {
-      if ((closingGuardUntilByWindow.get(windowId) || 0) > Date.now()) {
+      if ((closingGuardUntilByWindow.get(windowId) || 0) > now) {
         return Array.from(current);
       }
       recentlyCollapsedAtByWindow.delete(windowId);
@@ -2376,19 +2476,28 @@ export async function markSidePanelWindowState(
     } else {
       // Only mark closed if no other live port is still bound to this windowId
       const hasOtherPortForWin = Array.from(sidePanelPorts.values()).some((id) => id === windowId);
-      if (!hasOtherPortForWin) {
-        current.delete(windowId);
-        if (justCollapsed) {
-          recentlyCollapsedAtByWindow.set(windowId, Date.now());
-        }
+      if (hasOtherPortForWin) {
+        return Array.from(current);
+      }
+      const duplicateRecentClose =
+        !wasOpenInSession && (recentlyCollapsedAtByWindow.get(windowId) || 0) > now - 400;
+      current.delete(windowId);
+      if (justCollapsed) {
+        recentlyCollapsedAtByWindow.set(windowId, now);
+      }
+      if (duplicateRecentClose || (!wasOpenInSession && options?.skipBroadcast)) {
+        return Array.from(current);
       }
     }
 
     const updated = Array.from(current);
-    await Promise.all([
-      chrome.storage.session.set({ openSidePanelWindowIds: updated }),
-      broadcastWindowVisibility(windowId, isOpen, updated, justCollapsed)
-    ]);
+    const tasks: Promise<unknown>[] = [
+      chrome.storage.session.set({ openSidePanelWindowIds: updated })
+    ];
+    if (!options?.skipBroadcast) {
+      tasks.push(broadcastWindowVisibility(windowId, isOpen, updated, justCollapsed));
+    }
+    await Promise.all(tasks);
     return updated;
   });
 }
@@ -2952,6 +3061,19 @@ export function handleRuntimeMessage(
     return false;
   }
 
+  if (message.type === 'SIDEPANEL_OPENING_IN_WINDOW' && typeof message.windowId === 'number') {
+    closingGuardUntilByWindow.delete(message.windowId);
+    openingGuardUntilByWindow.set(message.windowId, Date.now() + 2500);
+    void markSidePanelWindowState(message.windowId, true)
+      .then((openWindowIds) => {
+        sendResponse({ ok: true, openWindowIds });
+      })
+      .catch(() => {
+        sendResponse({ ok: false, openWindowIds: [] });
+      });
+    return true;
+  }
+
   if (message.type === 'ACTIVATE_QUICK_ACCESS_FROM_EDGE' && typeof message.bookmarkId === 'string') {
     const windowId =
       typeof sender?.tab?.windowId === 'number'
@@ -2963,9 +3085,13 @@ export function handleRuntimeMessage(
       message.bookmarkId,
       windowId,
       Boolean(message.forceReset)
-    ).then((ok) => {
-      sendResponse({ ok });
-    });
+    )
+      .then((ok) => {
+        sendResponse({ ok });
+      })
+      .catch(() => {
+        sendResponse({ ok: false });
+      });
     return true;
   }
 
@@ -2980,9 +3106,13 @@ export function handleRuntimeMessage(
       message.tabId,
       windowId,
       Boolean(message.forceReload)
-    ).then((ok) => {
-      sendResponse({ ok });
-    });
+    )
+      .then((ok) => {
+        sendResponse({ ok });
+      })
+      .catch(() => {
+        sendResponse({ ok: false });
+      });
     return true;
   }
 
@@ -2993,9 +3123,13 @@ export function handleRuntimeMessage(
         : typeof message.windowId === 'number'
         ? message.windowId
         : undefined;
-    void closeTodayTabFromEdge(message.tabId, windowId).then((ok) => {
-      sendResponse({ ok });
-    });
+    void closeTodayTabFromEdge(message.tabId, windowId)
+      .then((ok) => {
+        sendResponse({ ok });
+      })
+      .catch(() => {
+        sendResponse({ ok: false });
+      });
     return true;
   }
 
@@ -3042,11 +3176,17 @@ export function handleRuntimeMessage(
         const isOpenInWin = typeof windowId === 'number' && openWindowIds.includes(windowId);
         // Optimization: skip resolving bookmark trees & favicons when full sidebar is open or edge trigger is off
         const shouldLoadItems = Boolean(local.edgeTriggerEnabled) && !isOpenInWin;
-        const railData = shouldLoadItems
-          ? await getEdgeRailDataForWindow(windowId)
-          : { quickAccessItems: [], spaceItems: [], todayTabItems: [], spaceName: 'Home' };
-
-        const detectedSide = await syncSidePanelLayoutSide();
+        const [railData, detectedSide] = await Promise.all([
+          shouldLoadItems
+            ? getEdgeRailDataForWindow(windowId)
+            : Promise.resolve({
+                quickAccessItems: [],
+                spaceItems: [],
+                todayTabItems: [],
+                spaceName: 'Home'
+              }),
+          syncSidePanelLayoutSide(local.sidebarDockSide)
+        ]);
         const side =
           detectedSide ||
           (local.sidebarDockSide === 'left' || local.sidebarDockSide === 'right'
@@ -3088,16 +3228,24 @@ export function handleRuntimeMessage(
   }
 
   if (message.type === 'RECONCILE_DUE_REMINDERS') {
-    void reconcileReminders().then(() => {
-      sendResponse({ ok: true });
-    });
+    void reconcileReminders()
+      .then(() => {
+        sendResponse({ ok: true });
+      })
+      .catch(() => {
+        sendResponse({ ok: false });
+      });
     return true;
   }
 
   if (message.type === 'SYNC_EDGE_TRIGGER') {
-    void syncEdgeTriggerContentScript(Boolean(message.injectIntoOpenTabs)).then((active) => {
-      sendResponse({ ok: true, active });
-    });
+    void syncEdgeTriggerContentScript(Boolean(message.injectIntoOpenTabs))
+      .then((active) => {
+        sendResponse({ ok: true, active });
+      })
+      .catch(() => {
+        sendResponse({ ok: false, active: false });
+      });
     return true;
   }
 
@@ -3113,31 +3261,34 @@ export function handleRuntimeMessage(
       }
     }
     void (async () => {
-      let winId = initialWinId;
-      if (typeof winId !== 'number' && chrome.windows?.getCurrent) {
-        try {
-          const currentWin = await chrome.windows.getCurrent();
-          if (typeof currentWin?.id === 'number') {
-            winId = currentWin.id;
-            openingGuardUntilByWindow.delete(winId);
-            closingGuardUntilByWindow.set(winId, Date.now() + 1200);
-            for (const [port, pWinId] of sidePanelPorts.entries()) {
-              if (pWinId === winId) {
-                sidePanelPorts.delete(port);
+      try {
+        let winId = initialWinId;
+        if (typeof winId !== 'number' && chrome.windows?.getCurrent) {
+          try {
+            const currentWin = await chrome.windows.getCurrent();
+            if (typeof currentWin?.id === 'number') {
+              winId = currentWin.id;
+              openingGuardUntilByWindow.delete(winId);
+              closingGuardUntilByWindow.set(winId, Date.now() + 1200);
+              for (const [port, pWinId] of sidePanelPorts.entries()) {
+                if (pWinId === winId) {
+                  sidePanelPorts.delete(port);
+                }
               }
             }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
         }
+        // Ensure content script is registered/injected first so the subsequent visibility broadcast is received cleanly
+        const active = await syncEdgeTriggerContentScript(Boolean(message.injectIntoOpenTabs), true);
+        if (typeof winId === 'number') {
+          await markSidePanelWindowState(winId, false, true);
+        }
+        sendResponse({ ok: true, active });
+      } catch {
+        sendResponse({ ok: false, active: false });
       }
-      const [active] = await Promise.all([
-        syncEdgeTriggerContentScript(Boolean(message.injectIntoOpenTabs), true),
-        typeof winId === 'number'
-          ? markSidePanelWindowState(winId, false, true)
-          : Promise.resolve([])
-      ]);
-      sendResponse({ ok: true, active });
     })();
     return true;
   }
@@ -3150,9 +3301,13 @@ export function handleRuntimeMessage(
         sidePanelPorts.delete(port);
       }
     }
-    void markSidePanelWindowState(message.windowId, false, true).then((openWindowIds) => {
-      sendResponse({ ok: true, openWindowIds });
-    });
+    void markSidePanelWindowState(message.windowId, false, true)
+      .then((openWindowIds) => {
+        sendResponse({ ok: true, openWindowIds });
+      })
+      .catch(() => {
+        sendResponse({ ok: false, openWindowIds: [] });
+      });
     return true;
   }
 
@@ -3165,16 +3320,17 @@ if (chrome.runtime && chrome.runtime.onMessage) {
 
 if (chrome.tabs && chrome.tabs.onAttached) {
   chrome.tabs.onAttached.addListener((tabId, attachInfo) => {
-    scheduleEdgeItemsBroadcast(attachInfo.newWindowId);
-    void getStoredOpenWindowIds().then((openWindowIds) => {
-      chrome.tabs
+    void (async () => {
+      const openWindowIds = await getStoredOpenWindowIds();
+      await chrome.tabs
         .sendMessage(tabId, {
           type: 'EDGE_WINDOW_CHANGED',
           windowId: attachInfo.newWindowId,
           openWindowIds
         })
         .catch(() => {});
-    });
+      scheduleEdgeItemsBroadcast(attachInfo.newWindowId);
+    })();
   });
 }
 
@@ -3200,7 +3356,7 @@ if (chrome.windows && chrome.windows.onRemoved) {
         sidePanelPorts.delete(port);
       }
     }
-    void markSidePanelWindowState(windowId, false);
+    void markSidePanelWindowState(windowId, false, false, { skipBroadcast: true });
   });
 }
 
@@ -3221,6 +3377,7 @@ if (chrome.permissions && 'onAdded' in chrome.permissions) {
       onAdded?: { addListener: (cb: () => void) => void };
     }
   ).onAdded?.addListener(() => {
+    void syncEdgeTriggerContentScript(true, true);
     void syncHighlightPillContentScript(true);
   });
 }

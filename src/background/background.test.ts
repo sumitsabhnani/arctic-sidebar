@@ -1750,6 +1750,261 @@ describe('Background service worker reminder lifecycle', () => {
       );
     });
 
+    it('prunes closed Side Panel window IDs via chrome.runtime.getContexts in multi-window sessions while preserving booting windows', async () => {
+      const rt = chrome.runtime as unknown as {
+        getContexts?: (filter: { contextTypes: string[] }) => Promise<Array<{ windowId?: number }>>;
+      };
+      const origGetContexts = rt.getContexts;
+
+      mockChrome.__setLocalStorage({
+        edgeTriggerEnabled: true,
+        sidebarDockSide: 'left',
+        activeSpaceId: 'home',
+        tabSpaceByTabId: { 910: 'home' }
+      });
+      // Window 10 closed its Side Panel while SW was inactive, while Window 20 still has Side Panel open
+      mockChrome.__setSessionStorage({ openSidePanelWindowIds: [10, 20] });
+      mockChrome.__setHostPermissionsGranted(true);
+      mockChrome.__setTabs([
+        {
+          id: 910,
+          windowId: 10,
+          url: 'https://linear.app',
+          title: 'Linear',
+          active: true,
+          discarded: false
+        } as chrome.tabs.Tab
+      ]);
+
+      rt.getContexts = vi.fn().mockResolvedValue([{ contextType: 'SIDE_PANEL', windowId: 20 }]);
+      try {
+        // Mark Window 33 as currently booting via SIDEPANEL_OPENING_IN_WINDOW
+        const openingResp = vi.fn();
+        handleRuntimeMessage(
+          { type: 'SIDEPANEL_OPENING_IN_WINDOW', windowId: 33 },
+          {} as chrome.runtime.MessageSender,
+          openingResp
+        );
+        await new Promise((r) => setTimeout(r, 15));
+        expect(openingResp).toHaveBeenCalledWith(expect.objectContaining({ ok: true }));
+
+        const stateResp = vi.fn();
+        handleRuntimeMessage(
+          { type: 'GET_EDGE_TRIGGER_STATE' },
+          { tab: { id: 910, windowId: 10 } as chrome.tabs.Tab } as chrome.runtime.MessageSender,
+          stateResp
+        );
+        await new Promise((r) => setTimeout(r, 25));
+
+        // Window 10 is pruned, Window 20 (live context) and Window 33 (opening guard) are preserved
+        expect(mockChrome.__getSessionStorage().openSidePanelWindowIds).toEqual([33, 20]);
+        expect(stateResp).toHaveBeenCalledWith(
+          expect.objectContaining({
+            windowId: 10,
+            openWindowIds: [33, 20],
+            todayTabItems: [expect.objectContaining({ tabId: 910, title: 'Linear' })]
+          })
+        );
+
+        // Clean up opening guard for window 33
+        const close33 = vi.fn();
+        handleRuntimeMessage(
+          { type: 'SIDEPANEL_WILL_CLOSE', windowId: 33 },
+          {} as chrome.runtime.MessageSender,
+          close33
+        );
+        await new Promise((r) => setTimeout(r, 15));
+      } finally {
+        if (origGetContexts === undefined) {
+          delete rt.getContexts;
+        } else {
+          rt.getContexts = origGetContexts;
+        }
+      }
+    });
+
+    it('recovers cleanly in activateQuickAccessFromEdge when a bound tab closes mid-flight and returns ok:false on unopenable URLs without unhandled rejections', async () => {
+      mockChrome.__setBookmarksTree([
+        {
+          id: '0',
+          title: 'Root',
+          children: [
+            {
+              id: '2',
+              title: 'Other Bookmarks',
+              children: [
+                { id: 'qa-midclose', title: 'Docs', url: 'https://docs.example.com' }
+              ]
+            }
+          ]
+        }
+      ]);
+      mockChrome.__setTabs([
+        {
+          id: 810,
+          windowId: 10,
+          url: 'https://docs.example.com',
+          title: 'Docs',
+          active: false
+        } as chrome.tabs.Tab
+      ]);
+      mockChrome.__setSessionStorage({
+        bindingsByBookmarkId: {
+          'qa-midclose': {
+            bookmarkId: 'qa-midclose',
+            tabId: 810,
+            windowId: 10,
+            originalUrl: 'https://docs.example.com',
+            currentUrl: 'https://docs.example.com',
+            currentTitle: 'Docs',
+            isNavigatedAway: false
+          }
+        },
+        bookmarkIdByTabId: { 810: 'qa-midclose' }
+      });
+
+      // Simulate tab 810 closing right after tabs.query before tabs.update runs
+      vi.mocked(chrome.tabs.update).mockRejectedValueOnce(new Error('No tab with id: 810'));
+
+      const resp = vi.fn();
+      handleRuntimeMessage(
+        { type: 'ACTIVATE_QUICK_ACCESS_FROM_EDGE', bookmarkId: 'qa-midclose' },
+        { tab: { id: 800, windowId: 10 } as chrome.tabs.Tab } as chrome.runtime.MessageSender,
+        resp
+      );
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(resp).toHaveBeenCalledWith({ ok: true });
+      expect(chrome.tabs.create).toHaveBeenCalledWith({
+        url: 'https://docs.example.com',
+        active: true,
+        windowId: 10
+      });
+      const sessionAfterRecovery = mockChrome.__getSessionStorage();
+      expect((sessionAfterRecovery.bookmarkIdByTabId as Record<number, string>)[810]).toBeUndefined();
+      expect(
+        (sessionAfterRecovery.bindingsByBookmarkId as Record<string, { tabId: number }>)[
+          'qa-midclose'
+        ]?.tabId
+      ).not.toBe(810);
+
+      // If bound tab disappeared and tabs.create also rejects (e.g. unopenable URL), dead binding is cleaned and sendResponse({ ok: false }) resolves cleanly
+      const boundTabId = (
+        sessionAfterRecovery.bindingsByBookmarkId as Record<string, { tabId: number }>
+      )['qa-midclose'].tabId;
+      mockChrome.__setTabs([]);
+      vi.mocked(chrome.tabs.create)
+        .mockRejectedValueOnce(new Error('Window closed'))
+        .mockRejectedValueOnce(new Error('Invalid URL'));
+
+      const failResp = vi.fn();
+      handleRuntimeMessage(
+        { type: 'ACTIVATE_QUICK_ACCESS_FROM_EDGE', bookmarkId: 'qa-midclose' },
+        { tab: { id: 800, windowId: 10 } as chrome.tabs.Tab } as chrome.runtime.MessageSender,
+        failResp
+      );
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(failResp).toHaveBeenCalledWith({ ok: false });
+      const cleanedSession = mockChrome.__getSessionStorage();
+      expect(
+        (cleanedSession.bookmarkIdByTabId as Record<number, string>)[boundTabId]
+      ).toBeUndefined();
+    });
+
+    it('suppresses bogus close broadcasts on port reconnect, skips redundant sidebarDockSide writes, and syncs edge script on startup/permissions.onAdded without double injection', async () => {
+      mockChrome.runtime.onConnect.addListener(handleSidePanelPortConnect);
+      mockChrome.__setTabs([
+        { id: 930, windowId: 55, url: 'https://example.com', active: true, discarded: false } as chrome.tabs.Tab
+      ]);
+
+      // 1. Connect port1 and replacement port2 for window 55; disconnecting port1 must NOT broadcast isSidePanelOpen: false
+      const port1 = chrome.runtime.connect({ name: 'arctic-sidepanel' });
+      port1.postMessage({ type: 'SIDEPANEL_INIT', windowId: 55 });
+      const port2 = chrome.runtime.connect({ name: 'arctic-sidepanel' });
+      port2.postMessage({ type: 'SIDEPANEL_INIT', windowId: 55 });
+      await new Promise((r) => setTimeout(r, 15));
+
+      vi.mocked(chrome.tabs.sendMessage).mockClear();
+      port1.disconnect();
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(mockChrome.__getSessionStorage().openSidePanelWindowIds).toEqual([55]);
+      expect(chrome.tabs.sendMessage).not.toHaveBeenCalledWith(
+        930,
+        expect.objectContaining({ type: 'ARCTIC_SIDEPANEL_VISIBILITY', isSidePanelOpen: false })
+      );
+
+      // Disconnecting the last remaining port2 followed immediately by SIDEPANEL_WILL_CLOSE broadcasts close only once
+      port2.disconnect();
+      const closeResp = vi.fn();
+      handleRuntimeMessage(
+        { type: 'SIDEPANEL_WILL_CLOSE', windowId: 55 },
+        {} as chrome.runtime.MessageSender,
+        closeResp
+      );
+      await new Promise((r) => setTimeout(r, 20));
+
+      const closeBroadcasts = vi
+        .mocked(chrome.tabs.sendMessage)
+        .mock.calls.filter(
+          (c) =>
+            c[0] === 930 &&
+            (c[1] as { type?: string; isSidePanelOpen?: boolean })?.type ===
+              'ARCTIC_SIDEPANEL_VISIBILITY' &&
+            (c[1] as { isSidePanelOpen?: boolean })?.isSidePanelOpen === false
+        );
+      expect(closeBroadcasts).toHaveLength(1);
+
+      // 2. syncSidePanelLayoutSide skips storage.local.set when sidebarDockSide already matches getLayout()
+      const sp = chrome.sidePanel as typeof chrome.sidePanel & {
+        getLayout?: () => Promise<{ side?: 'left' | 'right' }>;
+      };
+      sp.getLayout = vi.fn().mockResolvedValue({ side: 'right' });
+      try {
+        mockChrome.__setLocalStorage({ edgeTriggerEnabled: false, sidebarDockSide: 'right' });
+        vi.mocked(chrome.storage.local.set).mockClear();
+
+        const layoutResp = vi.fn();
+        handleRuntimeMessage(
+          { type: 'GET_EDGE_TRIGGER_STATE' },
+          { tab: { id: 930, windowId: 55 } as chrome.tabs.Tab } as chrome.runtime.MessageSender,
+          layoutResp
+        );
+        await new Promise((r) => setTimeout(r, 20));
+
+        expect(chrome.storage.local.set).not.toHaveBeenCalledWith({ sidebarDockSide: 'right' });
+      } finally {
+        delete sp.getLayout;
+      }
+
+      // 3. handleStartup skips executeScript re-injection when arctic-edge-trigger is already registered,
+      // and permissions.onAdded registers arctic-edge-trigger when edgeTriggerEnabled is true
+      mockChrome.__setLocalStorage({ edgeTriggerEnabled: true });
+      mockChrome.__setHostPermissionsGranted(true);
+      await syncEdgeTriggerContentScript(false); // registers arctic-edge-trigger
+      vi.mocked(chrome.scripting.executeScript).mockClear();
+
+      await handleStartup();
+      const startupEdgeInjections = vi
+        .mocked(chrome.scripting.executeScript)
+        .mock.calls.filter((c) =>
+          (c[0] as { files?: string[] })?.files?.includes('edgeTrigger.js')
+        );
+      expect(startupEdgeInjections).toHaveLength(0);
+
+      // Revoking permissions unregisters; re-granting via permissions.request triggers onAdded and re-registers edgeTrigger.js
+      await chrome.permissions.remove({ origins: EDGE_TRIGGER_ORIGINS });
+      await new Promise((r) => setTimeout(r, 15));
+      await chrome.permissions.request({ origins: EDGE_TRIGGER_ORIGINS });
+      await new Promise((r) => setTimeout(r, 25));
+
+      const registered = await chrome.scripting.getRegisteredContentScripts({
+        ids: [EDGE_TRIGGER_SCRIPT_ID]
+      });
+      expect(registered).toHaveLength(1);
+    });
+
     it('handles SAVE_HIGHLIGHT_BOOKMARK by creating a #:~:text= bookmark in the active Space folder, storing highlight metadata, and binding the tab', async () => {
       mockChrome.__setBookmarksTree([
         {
