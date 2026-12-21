@@ -1,11 +1,14 @@
 import {
   doesTabUrlMatchBookmark,
   getEffectiveTabUrl,
+  isAutoRenameableDocumentUrl,
   isFileUrl,
   isScratchpadUrl,
+  isUntitledOrPlaceholderDocumentTitle,
   isUrlNavigatedAway,
   normalizeUrl,
-  resolveDotNewRedirect
+  resolveDotNewRedirect,
+  resolveUntitledDocumentTitleUpdate
 } from '../sidepanel/utils/url';
 import {
   collectBookmarkLeaves,
@@ -587,6 +590,8 @@ export async function handleTabReplaced(
 
 chrome.tabs.onReplaced.addListener(handleTabReplaced);
 
+const checkedUntitledDocBookmarkKeys = new Set<string>();
+
 /**
  * Handle tab navigation & status update
  */
@@ -680,6 +685,7 @@ export async function handleTabUpdated(
         binding.currentUrl = effectiveUrl;
         binding.isNavigatedAway = false;
         hasChanged = true;
+        checkedUntitledDocBookmarkKeys.delete(`${bookmarkId}:${dotNewRedirect.nextOriginalUrl}`);
 
         const openWinIds = await getStoredOpenWindowIds();
         if (openWinIds.length === 0 && chrome.bookmarks?.update) {
@@ -692,10 +698,41 @@ export async function handleTabUpdated(
             })
             .catch(() => {});
         }
-      } else if (effectiveUrl !== binding.currentUrl) {
-        binding.currentUrl = effectiveUrl;
-        binding.isNavigatedAway = isUrlNavigatedAway(effectiveUrl, binding.originalUrl);
-        hasChanged = true;
+      } else {
+        if (effectiveUrl !== binding.currentUrl) {
+          binding.currentUrl = effectiveUrl;
+          binding.isNavigatedAway = isUrlNavigatedAway(effectiveUrl, binding.originalUrl);
+          hasChanged = true;
+        }
+
+        const untitledKey = `${bookmarkId}:${binding.originalUrl}`;
+        if (
+          nextTitle &&
+          !checkedUntitledDocBookmarkKeys.has(untitledKey) &&
+          isAutoRenameableDocumentUrl(binding.originalUrl) &&
+          doesTabUrlMatchBookmark(effectiveUrl, binding.originalUrl) &&
+          !isUntitledOrPlaceholderDocumentTitle(nextTitle)
+        ) {
+          const openWinIds = await getStoredOpenWindowIds();
+          if (openWinIds.length === 0 && chrome.bookmarks?.get && chrome.bookmarks?.update) {
+            checkedUntitledDocBookmarkKeys.add(untitledKey);
+            try {
+              const nodes = await chrome.bookmarks.get(bookmarkId);
+              const bm = Array.isArray(nodes) ? nodes[0] : undefined;
+              const titleUpdate = resolveUntitledDocumentTitleUpdate(
+                bm?.title,
+                binding.originalUrl,
+                effectiveUrl,
+                nextTitle
+              );
+              if (titleUpdate) {
+                await chrome.bookmarks.update(bookmarkId, { title: titleUpdate });
+              }
+            } catch {
+              // ignore if bookmark no longer exists
+            }
+          }
+        }
       }
     }
 

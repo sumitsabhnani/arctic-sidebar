@@ -15,7 +15,8 @@ import {
   PenLine,
   Volume2,
   VolumeX,
-  Bell
+  Bell,
+  PinOff
 } from 'lucide-react';
 import type { SpaceItem, TabBinding, TabReminder, TabWithFaviconMeta } from '../../types';
 import { useResolvedFavicon } from '../utils/faviconCache';
@@ -24,6 +25,7 @@ import { useFlipAnimation } from '../hooks/useFlipAnimation';
 import {
   endDragSession,
   getActiveDrag,
+  getPreferredDropEffect,
   parseDragPayload,
   startDragSession,
   useIsRecentlyMoved,
@@ -46,6 +48,7 @@ interface QuickAccessGridProps {
   onToggleMuteTab?: (tabOrId: chrome.tabs.Tab | number) => void;
   onMoveToWorkspace?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onMoveToSpace?: (nodeId: string, targetSpaceFolderId: string) => void;
+  onUnpinBookmark?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onReplaceUrl?: (bookmarkId: string) => void;
   onEditUrl?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onRenameBookmark?: (id: string, title: string) => void;
@@ -106,6 +109,7 @@ export const QuickAccessGrid: React.FC<QuickAccessGridProps> = React.memo(({
   onToggleMuteTab,
   onMoveToWorkspace,
   onMoveToSpace,
+  onUnpinBookmark,
   onReplaceUrl,
   onEditUrl,
   onRenameBookmark,
@@ -130,19 +134,86 @@ export const QuickAccessGrid: React.FC<QuickAccessGridProps> = React.memo(({
   const flipResetKey = `${activeSpaceId ?? ''}:${items[0]?.parentId ?? ''}:${densityMode}`;
   useFlipAnimation(gridRef, gridOrderSignature, flipResetKey);
 
+  const [isContainerDragOver, setIsContainerDragOver] = useState(false);
+  useResetOnDragEnd(isContainerDragOver, () => {
+    setIsContainerDragOver(false);
+  });
+
+  const handleContainerDragOver = (e: React.DragEvent) => {
+    const activeDrag = getActiveDrag();
+    if (activeDrag?.type === 'folder') {
+      if (isContainerDragOver) setIsContainerDragOver(false);
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = getPreferredDropEffect(e, Boolean(activeDrag));
+    if (!isContainerDragOver) setIsContainerDragOver(true);
+  };
+
+  const handleContainerDragLeave = (e: React.DragEvent) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+    setIsContainerDragOver(false);
+  };
+
+  const handleContainerDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsContainerDragOver(false);
+
+    const data = parseDragPayload(e);
+    endDragSession();
+    if (!data || data.type === 'folder') return;
+
+    if (data.type === 'quickAccess' && typeof data.id === 'string' && onReorderQuickAccess) {
+      onReorderQuickAccess(data.id, items.length);
+    } else if (
+      (data.type === 'openTab' ||
+        data.type === 'bookmark' ||
+        data.type === 'quickAccess' ||
+        data.type === 'externalLink') &&
+      onDropItemToQuickAccess
+    ) {
+      onDropItemToQuickAccess(data as { type: string; [key: string]: unknown });
+    }
+  };
+
   if (items.length === 0) {
     return (
-      <div className="px-3 py-3 rounded-xl border border-dashed border-zinc-300 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.02] text-center">
-        <p className="text-xs text-zinc-500 dark:text-zinc-400">No Quick Access favorites yet.</p>
-        <p className="text-[11px] text-zinc-400 dark:text-zinc-600 mt-0.5">
-          Right-click any tab to pin it here.
+      <div
+        data-testid="quick-access-empty-dropzone"
+        onDragOver={handleContainerDragOver}
+        onDragLeave={handleContainerDragLeave}
+        onDrop={handleContainerDrop}
+        className={`px-3 py-2.5 rounded-xl border border-dashed text-center transition-colors ${
+          isContainerDragOver
+            ? 'border-[var(--theme-accent)] bg-[var(--theme-accent)]/10 text-zinc-800 dark:text-zinc-100'
+            : 'border-zinc-300 dark:border-white/15 bg-black/[0.02] dark:bg-white/[0.02]'
+        }`}
+      >
+        <p className="text-xs text-zinc-500 dark:text-zinc-400">
+          {isContainerDragOver ? 'Drop to pin to Quick Access' : 'No Quick Access favorites yet.'}
         </p>
+        {!isContainerDragOver && (
+          <p className="text-[11px] text-zinc-400 dark:text-zinc-600 mt-0.5">
+            Drag a link or tab here, or right-click any tab to pin it.
+          </p>
+        )}
       </div>
     );
   }
 
   return (
-    <div ref={gridRef} className="grid grid-cols-4 gap-1.5 w-full">
+    <div
+      ref={gridRef}
+      data-testid="quick-access-grid-dropzone"
+      onDragOver={handleContainerDragOver}
+      onDragLeave={handleContainerDragLeave}
+      onDrop={handleContainerDrop}
+      className={`grid grid-cols-4 gap-1.5 w-full rounded-xl transition-colors ${
+        isContainerDragOver ? 'theme-drag-over-inside' : ''
+      }`}
+    >
       {items.map((bookmark, idx) => {
         const binding = bindingsByBookmarkId[bookmark.id];
         const boundTab = binding ? tabsByTabId[binding.tabId] : undefined;
@@ -164,6 +235,7 @@ export const QuickAccessGrid: React.FC<QuickAccessGridProps> = React.memo(({
             onToggleMuteTab={onToggleMuteTab}
             onMoveToWorkspace={onMoveToWorkspace}
             onMoveToSpace={onMoveToSpace}
+            onUnpinBookmark={onUnpinBookmark}
             onReplaceUrl={onReplaceUrl}
             onEditUrl={onEditUrl}
             onRenameBookmark={onRenameBookmark}
@@ -198,6 +270,7 @@ interface QuickAccessTileProps {
   onToggleMuteTab?: (tabOrId: chrome.tabs.Tab | number) => void;
   onMoveToWorkspace?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onMoveToSpace?: (nodeId: string, targetSpaceFolderId: string) => void;
+  onUnpinBookmark?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onReplaceUrl?: (bookmarkId: string) => void;
   onEditUrl?: (bookmark: chrome.bookmarks.BookmarkTreeNode) => void;
   onRenameBookmark?: (id: string, title: string) => void;
@@ -233,6 +306,7 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
   onToggleMuteTab,
   onMoveToWorkspace,
   onMoveToSpace,
+  onUnpinBookmark,
   onReplaceUrl,
   onEditUrl,
   onRenameBookmark,
@@ -286,7 +360,16 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
     const anchorRect = e.currentTarget.getBoundingClientRect();
     const otherSpaces = spaces.filter((s) => s.id !== activeSpaceId);
 
-    const editSubmenu: ContextMenuItem[] = [
+    const editItems: ContextMenuItem[] = [
+      ...(onReplaceUrl
+        ? [
+            {
+              label: 'Replace with Current URL',
+              icon: <RefreshCw className="w-3.5 h-3.5" />,
+              action: () => onReplaceUrl(bookmark.id)
+            }
+          ]
+        : []),
       ...(onRenameBookmark
         ? [
             {
@@ -309,30 +392,10 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
               action: () => onEditUrl(bookmark)
             }
           ]
-        : []),
-      ...(onReplaceUrl
-        ? [
-            {
-              label: 'Replace with Current URL',
-              icon: <RefreshCw className="w-3.5 h-3.5" />,
-              action: () => onReplaceUrl(bookmark.id)
-            }
-          ]
         : [])
     ];
 
-    const pinMoveSubmenu = buildMenuSections([
-      [
-        ...(onMoveToWorkspace
-          ? [
-              {
-                label: 'Move to Active Space',
-                icon: <FolderPlus className="w-3.5 h-3.5" />,
-                action: () => onMoveToWorkspace(bookmark)
-              }
-            ]
-          : [])
-      ],
+    const moveMoreSubmenu = buildMenuSections([
       ...(onMoveToSpace && otherSpaces.length > 0
         ? [
             otherSpaces.map((sp) => ({
@@ -341,8 +404,39 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
               action: () => onMoveToSpace(bookmark.id, sp.folderId)
             }))
           ]
+        : []),
+      ...(onUnpinBookmark
+        ? [
+            [
+              {
+                label: 'Unpin Tab',
+                icon: <PinOff className="w-3.5 h-3.5" />,
+                action: () => onUnpinBookmark(bookmark)
+              }
+            ]
+          ]
         : [])
     ]);
+
+    const pinMoveItems: ContextMenuItem[] = onMoveToWorkspace
+      ? [
+          {
+            label: 'Move to Active Space',
+            icon: <FolderPlus className="w-3.5 h-3.5" />,
+            action: () => onMoveToWorkspace(bookmark),
+            submenu: moveMoreSubmenu.length > 0 ? moveMoreSubmenu : undefined,
+            submenuToggleLabel: 'More move options'
+          }
+        ]
+      : moveMoreSubmenu.length > 0
+      ? [
+          {
+            label: 'Move',
+            icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
+            submenu: moveMoreSubmenu
+          }
+        ]
+      : [];
 
     const items = buildMenuSections([
       [
@@ -378,26 +472,8 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
           }
         }
       ],
-      [
-        ...(editSubmenu.length > 0
-          ? [
-              {
-                label: 'Edit',
-                icon: <Edit2 className="w-3.5 h-3.5" />,
-                submenu: editSubmenu
-              }
-            ]
-          : []),
-        ...(pinMoveSubmenu.length > 0
-          ? [
-              {
-                label: 'Pin / Move',
-                icon: <ArrowRightLeft className="w-3.5 h-3.5" />,
-                submenu: pinMoveSubmenu
-              }
-            ]
-          : [])
-      ],
+      editItems,
+      pinMoveItems,
       [
         ...(onOpenReminderPopover && bookmark.url
           ? [
@@ -503,7 +579,7 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
     }
     e.preventDefault();
     e.stopPropagation();
-    e.dataTransfer.dropEffect = 'move';
+    e.dataTransfer.dropEffect = getPreferredDropEffect(e, Boolean(activeDrag));
     if (lastDragOverXRef.current === e.clientX && dropPosition !== null) {
       return;
     }
@@ -545,7 +621,10 @@ const QuickAccessTile: React.FC<QuickAccessTileProps> = React.memo(({
     if (data.type === 'quickAccess' && typeof data.id === 'string' && onReorderQuickAccess) {
       onReorderQuickAccess(data.id, targetIndex);
     } else if (
-      (data.type === 'openTab' || data.type === 'bookmark' || data.type === 'quickAccess') &&
+      (data.type === 'openTab' ||
+        data.type === 'bookmark' ||
+        data.type === 'quickAccess' ||
+        data.type === 'externalLink') &&
       onDropItemToQuickAccess
     ) {
       onDropItemToQuickAccess(

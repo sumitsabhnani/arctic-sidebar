@@ -23,6 +23,7 @@ import {
   endDragSession,
   getActiveDrag,
   getFolderDropZone,
+  getPreferredDropEffect,
   isFolderSelfOrDescendant,
   parseDragPayload,
   startDragSession,
@@ -280,7 +281,7 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
 
     e.preventDefault();
     e.stopPropagation();
-    e.dataTransfer.dropEffect = 'move';
+    e.dataTransfer.dropEffect = getPreferredDropEffect(e, Boolean(activeDrag));
 
     if (lastDragOverYRef.current === e.clientY && dropState !== null) {
       return;
@@ -703,7 +704,7 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
                 }
                 e.preventDefault();
                 e.stopPropagation();
-                e.dataTransfer.dropEffect = 'move';
+                e.dataTransfer.dropEffect = getPreferredDropEffect(e, Boolean(activeDrag));
                 setDropState((prev) => (prev === 'inside' ? prev : 'inside'));
               }}
               onDragLeave={handleDragLeave}

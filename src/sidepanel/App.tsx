@@ -9,6 +9,7 @@ import { OpenTabsSection } from './components/OpenTabsSection';
 import { SpacesSwitcher } from './components/SpacesSwitcher';
 import { ScratchpadPanel } from './components/ScratchpadDrawer';
 import { ReminderPopover } from './components/ReminderPopover';
+import { ReminderBanner } from './components/ReminderBanner';
 import { UrlEditorModal } from './components/UrlEditorModal';
 import { useReminders } from './hooks/useReminders';
 import { useUrlEditorBridge } from './hooks/useUrlEditorBridge';
@@ -59,8 +60,14 @@ import {
 } from './utils/highlight';
 import { upsertPersistedBindings } from './utils/reconcileBindings';
 import { useFlipAnimation } from './hooks/useFlipAnimation';
-import { endDragSession, parseDragPayload, useActiveDrag } from './utils/dnd';
-import { Loader2, FolderPlus, Folder, Check, X, Bell, PanelLeft, PanelLeftClose, Keyboard, FileWarning, ChevronDown } from 'lucide-react';
+import {
+  endDragSession,
+  getPreferredDropEffect,
+  hasExternalLinkDrag,
+  parseDragPayload,
+  useActiveDrag
+} from './utils/dnd';
+import { Loader2, FolderPlus, Folder, Check, X, PanelLeft, PanelLeftClose, Keyboard, FileWarning, ChevronDown } from 'lucide-react';
 
 const EDGE_TRIGGER_ORIGINS = ['http://*/*', 'https://*/*'];
 
@@ -2803,6 +2810,24 @@ export const App: React.FC = () => {
         }
         setSelectedBookmarkIds((prev) => (prev.size === 0 ? prev : new Set()));
         lastSelectedBookmarkIdRef.current = null;
+      } else if (data.type === 'externalLink') {
+        const rawUrl = typeof data.url === 'string' ? data.url.trim() : '';
+        if (!rawUrl) return;
+        const rawTitle =
+          typeof data.title === 'string' && data.title.trim() ? data.title.trim() : rawUrl;
+        try {
+          const created = await chrome.bookmarks.create({
+            parentId: targetFolderId,
+            title: rawTitle,
+            url: rawUrl,
+            ...(typeof targetIndex === 'number' ? { index: targetIndex } : {})
+          });
+          if (created) {
+            insertOptimisticBookmarks([created], targetFolderId, targetIndex);
+          }
+        } catch (err) {
+          console.warn('[Arctic] Could not pin dropped link:', err);
+        }
       }
     },
     [pinMultipleTabs, insertOptimisticBookmarks, moveBookmarks]
@@ -3183,10 +3208,51 @@ export const App: React.FC = () => {
     [dismissLeftSideTip]
   );
 
+  const [isExternalLinkDragging, setIsExternalLinkDragging] = useState(false);
+  const externalDragDepthRef = React.useRef(0);
+
+  useEffect(() => {
+    const clearExternalDrag = () => {
+      externalDragDepthRef.current = 0;
+      setIsExternalLinkDragging(false);
+    };
+    window.addEventListener('drop', clearExternalDrag, true);
+    window.addEventListener('dragend', clearExternalDrag, true);
+    window.addEventListener('blur', clearExternalDrag);
+    return () => {
+      window.removeEventListener('drop', clearExternalDrag, true);
+      window.removeEventListener('dragend', clearExternalDrag, true);
+      window.removeEventListener('blur', clearExternalDrag);
+    };
+  }, []);
+
+  const showQuickAccessSection =
+    quickAccessBookmarks.length > 0 ||
+    isExternalLinkDragging ||
+    Boolean(activeDrag && activeDrag.type !== 'folder');
+
   return (
     <div
       style={{ background: 'var(--theme-bg-gradient)' }}
       onPointerDown={handleRootPointerDown}
+      onDragEnter={(e) => {
+        if (hasExternalLinkDrag(e)) {
+          externalDragDepthRef.current += 1;
+          setIsExternalLinkDragging(true);
+        }
+      }}
+      onDragLeave={() => {
+        if (externalDragDepthRef.current > 0) {
+          externalDragDepthRef.current -= 1;
+          if (externalDragDepthRef.current === 0) {
+            setIsExternalLinkDragging(false);
+          }
+        }
+      }}
+      onDrop={() => {
+        externalDragDepthRef.current = 0;
+        setIsExternalLinkDragging(false);
+      }}
       className="flex flex-col h-screen w-full text-zinc-800 dark:text-zinc-100 select-none overflow-hidden font-sans transition-colors duration-200"
     >
       {/* Header with Address Bar */}
@@ -3321,67 +3387,35 @@ export const App: React.FC = () => {
         )}
 
       {/* Top Overdue Tab Reminders Banner */}
-      {firedReminders.length > 0 && (
-        <div className="mx-2.5 mt-2 flex flex-col space-y-2">
-          {firedReminders.map((reminder) => (
-            <div
-              key={reminder.id}
-              className="p-2.5 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-rose-600 dark:text-rose-300 flex flex-col space-y-1.5 text-xs shadow-sm animate-in fade-in slide-in-from-top-1"
-            >
-              {/* Header: Status, Title, Actions */}
-              <div className="flex items-center justify-between gap-1.5">
-                <div className="flex items-center space-x-1.5 min-w-0 flex-1">
-                  <Bell className="w-3.5 h-3.5 stroke-[2.5] text-rose-500 animate-pulse flex-shrink-0" />
-                  <span className="font-semibold text-xs text-rose-600 dark:text-rose-400 whitespace-nowrap">
-                    Reminder Due
-                  </span>
-                  <span
-                    className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate"
-                    title={reminder.title || reminder.url}
-                  >
-                    • {reminder.title || reminder.url}
-                  </span>
-                </div>
-
-                <div className="flex items-center space-x-1 flex-shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => openAndDismissReminder(reminder)}
-                    className="px-2.5 py-1 rounded-xl font-semibold bg-rose-500 hover:bg-rose-600 text-white transition-colors text-[11px] whitespace-nowrap shadow-sm active:scale-95"
-                  >
-                    Open Tab
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => dismissReminder(reminder.id)}
-                    className="px-2 py-1 rounded-xl font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 transition-colors text-[11px] whitespace-nowrap"
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              </div>
-
-              {/* Multi-line Message with Hover Tooltip & Click-to-Alert */}
-              {reminder.note && (
-                <div
-                  title={`Full Message:\n${reminder.note}\n\n(Click to open in browser alert window)`}
-                  onClick={() => {
-                    window.alert(`🔔 Reminder for "${reminder.title}":\n\n${reminder.note}\n\nURL: ${reminder.url}`);
-                  }}
-                  className="text-xs text-zinc-800 dark:text-zinc-200 bg-white/60 dark:bg-black/30 rounded-xl p-2 break-words select-text font-normal leading-relaxed cursor-pointer hover:bg-white/80 dark:hover:bg-black/40 transition-colors border border-rose-500/10 shadow-xs"
-                >
-                  {reminder.note}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+      <ReminderBanner
+        reminders={firedReminders}
+        onOpenAndDismiss={openAndDismissReminder}
+        onDismiss={dismissReminder}
+      />
 
       {/* Fixed Quick Access Links (Pinned Favorites Grid) */}
-      {quickAccessBookmarks.length > 0 && (
+      {showQuickAccessSection && (
         <div
           ref={quickAccessScrollRef}
+          onDragOver={(e) => {
+            if (activeDrag?.type === 'folder') return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = getPreferredDropEffect(e, Boolean(activeDrag));
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            const data = parseDragPayload(e);
+            endDragSession();
+            if (!data || data.type === 'folder') return;
+            if (
+              data.type === 'openTab' ||
+              data.type === 'bookmark' ||
+              data.type === 'quickAccess' ||
+              data.type === 'externalLink'
+            ) {
+              handleDropItemToQuickAccess(data as { type: string; [key: string]: unknown });
+            }
+          }}
           className="px-2.5 pt-2 pb-2 flex-shrink-0 border-b border-black/[0.06] dark:border-white/[0.06] max-h-[35vh] overflow-y-auto no-scrollbar"
         >
           <QuickAccessGrid
@@ -3399,6 +3433,7 @@ export const App: React.FC = () => {
             onToggleMuteTab={toggleMuteTab}
             onMoveToWorkspace={handleMoveBookmarkToWorkspace}
             onMoveToSpace={moveNodeToSpace}
+            onUnpinBookmark={handleUnpinBookmarkToTodayTabs}
             onReplaceUrl={handleReplaceBookmarkUrl}
             onEditUrl={handleEditBookmarkUrl}
             onRenameBookmark={renameBookmarkOrFolder}
@@ -3445,7 +3480,7 @@ export const App: React.FC = () => {
             onDragOver={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              e.dataTransfer.dropEffect = 'move';
+              e.dataTransfer.dropEffect = getPreferredDropEffect(e, Boolean(activeDrag));
               if (!isWorkspaceHeaderDragOver) setIsWorkspaceHeaderDragOver(true);
             }}
             onDragLeave={(e) => {
@@ -3627,7 +3662,7 @@ export const App: React.FC = () => {
                 onDragOver={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  e.dataTransfer.dropEffect = 'move';
+                  e.dataTransfer.dropEffect = getPreferredDropEffect(e, Boolean(activeDrag));
                   if (!isEmptyWorkspaceDragOver) setIsEmptyWorkspaceDragOver(true);
                 }}
                 onDragLeave={(e) => {
@@ -3801,7 +3836,7 @@ export const App: React.FC = () => {
                 }
                 e.preventDefault();
                 e.stopPropagation();
-                e.dataTransfer.dropEffect = 'move';
+                e.dataTransfer.dropEffect = getPreferredDropEffect(e, Boolean(activeDrag));
                 if (!isWorkspaceTailDragOver) setIsWorkspaceTailDragOver(true);
               }}
               onDragLeave={(e) => {

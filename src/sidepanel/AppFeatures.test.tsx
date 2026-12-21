@@ -796,7 +796,7 @@ describe('AppFeatures: Left-Side Positioning, Notes, Multi-Select', () => {
     );
   });
 
-  it('moves an open pinned tab to Today’s Tabs when unpinned via context menu without losing the tab', async () => {
+  it('moves an open pinned tab to Today’s Tabs when unpinned via row hover button without losing the tab', async () => {
     mockChrome.__setBookmarksTree([
       {
         id: '0',
@@ -883,18 +883,12 @@ describe('AppFeatures: Left-Side Positioning, Notes, Multi-Select', () => {
     expect(pinnedRowText).toBeInTheDocument();
     expect(screen.getByText('No unpinned tabs open.')).toBeInTheDocument();
 
-    // Right-click the pinned bookmark row -> expand Pin / Move submenu -> click "Unpin Tab"
+    // Click the direct "Unpin tab" hover button on the bookmark row
     const pinnedRow = pinnedRowText.closest('[role="button"]')!;
-    fireEvent.contextMenu(pinnedRow);
-
-    const pinMoveTrigger = await screen.findByText('Pin / Move');
+    const unpinBtn = pinnedRow.querySelector('button[data-tooltip="Unpin tab"]') as HTMLElement;
+    expect(unpinBtn).toBeInTheDocument();
     await act(async () => {
-      fireEvent.click(pinMoveTrigger);
-    });
-
-    const unpinMenuItem = await screen.findByText('Unpin Tab');
-    await act(async () => {
-      fireEvent.click(unpinMenuItem);
+      fireEvent.click(unpinBtn);
     });
 
     // The bookmark is removed and the open browser tab immediately appears in Today's Tabs

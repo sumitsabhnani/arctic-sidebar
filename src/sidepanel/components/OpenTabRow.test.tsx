@@ -185,8 +185,11 @@ describe('OpenTabRow Component', () => {
       singleMenuItems.some((item: { label: string }) => item.label === 'Hibernate Tab')
     ).toBe(true);
     expect(
-      singleMenuItems.some((item: { label: string }) => item.label === 'Pin to')
+      singleMenuItems.some((item: { label: string }) => item.label === 'Pin to Quick Access')
     ).toBe(true);
+    expect(
+      singleMenuItems.some((item: { label: string }) => item.label === 'Pin to Active Space')
+    ).toBe(false);
     expect(
       singleMenuItems.some((item: { label: string }) => item.label === 'Reload Tab')
     ).toBe(false);
@@ -487,9 +490,8 @@ describe('OpenTabRow Component', () => {
 
     fireEvent.contextMenu(screen.getByText('Staging Dashboard').closest('[role="button"]')!);
     const menuItems = onOpenContextMenu.mock.calls[0][1];
-    const editGroup = menuItems.find((item: { label: string }) => item.label === 'Edit');
-    expect(editGroup).toBeDefined();
-    const editUrlItem = editGroup.submenu.find((item: { label: string }) => item.label === 'Edit URL');
+    expect(menuItems.some((item: { label: string }) => item.label === 'Edit')).toBe(false);
+    const editUrlItem = menuItems.find((item: { label: string }) => item.label === 'Edit URL');
     expect(editUrlItem).toBeDefined();
     expect(editUrlItem.disabled).toBeFalsy();
     editUrlItem.action();

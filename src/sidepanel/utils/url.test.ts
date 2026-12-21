@@ -16,6 +16,7 @@ import {
   isDirectNavigationUrl,
   normalizeNavigationInput,
   resolveDotNewRedirect,
+  resolveUntitledDocumentTitleUpdate,
   ARCTIC_SCRATCHPAD_PREFIX,
   ARCTIC_GLOBAL_SCRATCHPAD_URL
 } from './url';
@@ -391,6 +392,82 @@ describe('url utilities', () => {
           'https://notion.new',
           'https://www.notion.so/login',
           'Login'
+        )
+      ).toBeNull();
+    });
+
+    it('auto-renames untitled Google Docs/Sheets/Slides/Notion bookmarks once and never overwrites custom titles or navigated-away tabs', () => {
+      const docUrl = 'https://docs.google.com/document/d/abc123/edit';
+      const docUrlTab0 = 'https://docs.google.com/document/d/abc123/edit?tab=t.0';
+
+      // Untitled Google Doc -> user names it "Q4 Roadmap"
+      expect(
+        resolveUntitledDocumentTitleUpdate(
+          'Untitled document',
+          docUrl,
+          docUrlTab0,
+          'Q4 Roadmap - Google Docs'
+        )
+      ).toBe('Q4 Roadmap');
+
+      // Google Sheet & Slides & Notion
+      expect(
+        resolveUntitledDocumentTitleUpdate(
+          'Untitled spreadsheet - Google Sheets',
+          'https://docs.google.com/spreadsheets/d/s1/edit',
+          'https://docs.google.com/spreadsheets/d/s1/edit#gid=0',
+          'Hiring Plan - Google Sheets'
+        )
+      ).toBe('Hiring Plan');
+
+      expect(
+        resolveUntitledDocumentTitleUpdate(
+          'New Google Slides',
+          'https://docs.google.com/presentation/d/p1/edit',
+          'https://docs.google.com/presentation/d/p1/edit',
+          'Launch Deck - Google Slides'
+        )
+      ).toBe('Launch Deck');
+
+      expect(
+        resolveUntitledDocumentTitleUpdate(
+          'Untitled',
+          'https://www.notion.so/Untitled-1234567890abcdef1234567890abcdef',
+          'https://www.notion.so/Sprint-Notes-1234567890abcdef1234567890abcdef',
+          'Sprint Notes - Notion'
+        )
+      ).toBe('Sprint Notes');
+
+      // Already named bookmark -> must NOT auto-rename again
+      expect(
+        resolveUntitledDocumentTitleUpdate(
+          'Q4 Roadmap',
+          docUrl,
+          docUrl,
+          'Q4 Roadmap v2 - Google Docs'
+        )
+      ).toBeNull();
+
+      // Incoming title is still untitled or transient placeholder -> wait
+      expect(
+        resolveUntitledDocumentTitleUpdate(
+          'Untitled document',
+          docUrl,
+          docUrl,
+          'Untitled document - Google Docs'
+        )
+      ).toBeNull();
+      expect(
+        resolveUntitledDocumentTitleUpdate('New Google Doc', docUrl, docUrl, 'Google Docs')
+      ).toBeNull();
+
+      // Navigated away to a different doc -> must NOT rename original bookmark
+      expect(
+        resolveUntitledDocumentTitleUpdate(
+          'Untitled document',
+          docUrl,
+          'https://docs.google.com/document/d/otherDoc/edit',
+          'Other Doc - Google Docs'
         )
       ).toBeNull();
     });

@@ -480,25 +480,40 @@ describe('BookmarkRow component', () => {
     expect(onOpenInNewTab).toHaveBeenCalledWith('https://docs.google.com');
   });
 
-  it('exposes Edit URL under Edit submenu in right-click menu for normal bookmarks and omits it for scratchpad bookmarks', () => {
+  it('exposes Replace with Current URL, Rename Tab, and Edit URL as direct top-level menu items (omitting Edit URL for scratchpad bookmarks)', () => {
     const onOpenContextMenu = vi.fn();
     const onEditUrl = vi.fn();
+    const onRenameBookmark = vi.fn();
+    const onReplaceUrl = vi.fn();
 
     const { rerender } = render(
       <BookmarkRow
         {...defaultProps}
         onOpenContextMenu={onOpenContextMenu}
         onEditUrl={onEditUrl}
+        onRenameBookmark={onRenameBookmark}
+        onReplaceUrl={onReplaceUrl}
       />
     );
 
     const row = screen.getByText('Google Docs').closest('[role="button"]')!;
     fireEvent.contextMenu(row);
     const items = onOpenContextMenu.mock.calls[0][1];
-    const editGroup = items.find((item: { label: string }) => item.label === 'Edit');
-    expect(editGroup).toBeDefined();
-    const editUrlItem = editGroup.submenu.find((item: { label: string }) => item.label === 'Edit URL');
+    expect(items.some((item: { label: string }) => item.label === 'Edit')).toBe(false);
+    expect(items.some((item: { label: string }) => item.label === 'Unpin Tab')).toBe(false);
+
+    const replaceItem = items.find((item: { label: string }) => item.label === 'Replace with Current URL');
+    const renameItem = items.find((item: { label: string }) => item.label === 'Rename Tab');
+    const editUrlItem = items.find((item: { label: string }) => item.label === 'Edit URL');
+    expect(replaceItem).toBeDefined();
+    expect(renameItem).toBeDefined();
     expect(editUrlItem).toBeDefined();
+    expect(replaceItem.submenu).toBeUndefined();
+    expect(renameItem.submenu).toBeUndefined();
+    expect(editUrlItem.submenu).toBeUndefined();
+
+    replaceItem.action();
+    expect(onReplaceUrl).toHaveBeenCalledWith('b-101');
     editUrlItem.action();
     expect(onEditUrl).toHaveBeenCalledWith(defaultProps.bookmark);
 
@@ -518,10 +533,7 @@ describe('BookmarkRow component', () => {
     );
     fireEvent.contextMenu(screen.getByText('Scratchpad Backup').closest('[role="button"]')!);
     const scratchItems = onOpenContextMenu.mock.calls[0][1];
-    const scratchEditGroup = scratchItems.find((item: { label: string }) => item.label === 'Edit');
-    expect(
-      Boolean(scratchEditGroup?.submenu?.some((item: { label: string }) => item.label === 'Edit URL'))
-    ).toBe(false);
+    expect(scratchItems.some((item: { label: string }) => item.label === 'Edit URL')).toBe(false);
   });
 
   it('duplicates running tab on Cmd/Ctrl+Click of hover Reload icon, closes running tab on Middle-Click, and opens unopened bookmark in background on Middle-Click', () => {

@@ -506,4 +506,71 @@ describe('ContextMenu component', () => {
       Object.defineProperty(window, 'innerHeight', { value: origInnerHeight, configurable: true });
     }
   });
+
+  it('supports split menu rows with direct primary action and separate chevron-down submenu toggle', () => {
+    const primaryAction = vi.fn();
+    const subAction = vi.fn();
+    const onClose = vi.fn();
+
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Move to Quick Access',
+        action: primaryAction,
+        submenuToggleLabel: 'Move to another space',
+        submenu: [{ label: 'Move to Work', action: subAction }]
+      }
+    ];
+
+    render(<ContextMenu x={60} y={60} items={items} onClose={onClose} />);
+
+    // Submenu initially collapsed
+    expect(screen.queryByText('Move to Work')).not.toBeInTheDocument();
+
+    // Clicking the chevron toggle expands submenu without running primaryAction or closing menu
+    const toggleBtn = screen.getByRole('button', { name: 'Move to another space' });
+    fireEvent.click(toggleBtn);
+    expect(primaryAction).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByText('Move to Work')).toBeInTheDocument();
+
+    // Clicking a submenu item runs subAction and closes
+    fireEvent.click(screen.getByText('Move to Work'));
+    expect(subAction).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Clicking the main label button executes primaryAction directly and closes
+    onClose.mockClear();
+    fireEvent.click(screen.getByText('Move to Quick Access'));
+    expect(primaryAction).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows expanding a split row submenu even when the primary action is disabled (submenuDisabled=false)', () => {
+    const primaryAction = vi.fn();
+    const subAction = vi.fn();
+    const onClose = vi.fn();
+
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Pin to Quick Access',
+        action: primaryAction,
+        disabled: true,
+        submenuDisabled: false,
+        submenuToggleLabel: 'More pin and move options',
+        submenu: [{ label: 'Move to Work', action: subAction }]
+      }
+    ];
+
+    render(<ContextMenu x={60} y={60} items={items} onClose={onClose} />);
+
+    expect(screen.getByText('Pin to Quick Access').closest('button')).toBeDisabled();
+    const toggleBtn = screen.getByRole('button', { name: 'More pin and move options' });
+    expect(toggleBtn).not.toBeDisabled();
+
+    fireEvent.click(toggleBtn);
+    expect(screen.getByText('Move to Work')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Move to Work'));
+    expect(subAction).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

@@ -3,8 +3,11 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { render, act } from '@testing-library/react';
 import {
   endDragSession,
+  extractExternalLinkFromDataTransfer,
   getActiveDrag,
   getFolderDropZone,
+  getPreferredDropEffect,
+  hasExternalLinkDrag,
   isFolderSelfOrDescendant,
   markRecentlyMoved,
   optimisticallyInsertIntoTree,
@@ -282,6 +285,64 @@ describe('dnd utilities', () => {
         endDragSession();
       });
       unmount();
+    });
+
+    it('parses external links from text/uri-list, text/html anchor tags, and text/plain in parseDragPayload', () => {
+      const fromAnchor = parseDragPayload({
+        dataTransfer: {
+          getData: (type: string) => {
+            if (type === 'text/uri-list') return '# comment\nhttps://linear.app/features\n';
+            if (type === 'text/html') {
+              return '<a href="https://linear.app/features">Linear &amp; Issues</a>';
+            }
+            return 'https://linear.app/features';
+          }
+        } as unknown as DataTransfer
+      });
+      expect(fromAnchor).toEqual({
+        type: 'externalLink',
+        url: 'https://linear.app/features',
+        title: 'Linear & Issues'
+      });
+
+      const fromPlain = extractExternalLinkFromDataTransfer({
+        getData: (type: string) => (type === 'text/plain' ? 'https://www.github.com/openai' : '')
+      });
+      expect(fromPlain).toEqual({
+        type: 'externalLink',
+        url: 'https://www.github.com/openai',
+        title: 'github.com/openai'
+      });
+
+      expect(
+        extractExternalLinkFromDataTransfer({
+          getData: (type: string) => (type === 'text/plain' ? 'just some selected text' : '')
+        })
+      ).toBeNull();
+
+      expect(
+        hasExternalLinkDrag({
+          dataTransfer: { types: ['text/uri-list', 'text/plain'] } as unknown as DataTransfer
+        })
+      ).toBe(true);
+      expect(
+        getPreferredDropEffect(
+          { dataTransfer: { effectAllowed: 'copyLink' } as unknown as DataTransfer },
+          false
+        )
+      ).toBe('copy');
+      expect(
+        getPreferredDropEffect(
+          { dataTransfer: { effectAllowed: 'link' } as unknown as DataTransfer },
+          false
+        )
+      ).toBe('link');
+      expect(
+        getPreferredDropEffect(
+          { dataTransfer: { effectAllowed: 'copyMove' } as unknown as DataTransfer },
+          true
+        )
+      ).toBe('move');
     });
   });
 });

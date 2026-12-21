@@ -290,13 +290,17 @@ describe('OpenTabsSection component', () => {
 
     expect(defaultProps.onOpenContextMenu).toHaveBeenCalled();
     const menuItems = defaultProps.onOpenContextMenu.mock.calls[0][1];
-    const moveItem = menuItems.find((item: { label: string }) => item.label === 'Move to Space');
-    expect(moveItem).toBeDefined();
-    expect(moveItem.submenu).toHaveLength(1);
-    expect(moveItem.submenu[0].label).toBe('Work');
+    const pinQuickAccessItem = menuItems.find(
+      (item: { label: string }) => item.label === 'Pin to Quick Access'
+    );
+    expect(pinQuickAccessItem).toBeDefined();
+    const moveWorkItem = pinQuickAccessItem.submenu?.find(
+      (item: { label: string }) => item.label === 'Move to Work'
+    );
+    expect(moveWorkItem).toBeDefined();
 
     // Trigger submenu move to Work space
-    moveItem.submenu[0].action();
+    moveWorkItem.action();
     expect(onMoveTabToSpace).toHaveBeenCalledWith(101, 'work');
   });
 

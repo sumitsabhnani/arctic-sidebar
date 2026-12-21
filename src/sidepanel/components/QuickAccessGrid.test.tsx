@@ -446,9 +446,10 @@ describe('QuickAccessGrid component', () => {
     endDragSession();
   });
 
-  it('groups Move to Active Space and Move to other spaces under Pin / Move submenu and omits other spaces when only active space exists', () => {
+  it('exposes Move to Active Space directly with other spaces & Unpin Tab in its split dropdown', () => {
     const onOpenContextMenu = vi.fn();
     const onMoveToSpace = vi.fn();
+    const onUnpinBookmark = vi.fn();
     const spaces = [
       { id: 'home', name: 'Home', folderId: 'folder-home', icon: 'home' },
       { id: 'work', name: 'Work', folderId: 'folder-work', icon: 'briefcase' },
@@ -462,6 +463,7 @@ describe('QuickAccessGrid component', () => {
         activeSpaceId="home"
         onOpenContextMenu={onOpenContextMenu}
         onMoveToSpace={onMoveToSpace}
+        onUnpinBookmark={onUnpinBookmark}
       />
     );
 
@@ -469,20 +471,24 @@ describe('QuickAccessGrid component', () => {
     fireEvent.contextMenu(githubTile);
 
     const menuItems = onOpenContextMenu.mock.calls[0][1];
-    const pinMoveItem = menuItems.find(
-      (item: { label: string }) => item.label === 'Pin / Move'
+    const moveActiveItem = menuItems.find(
+      (item: { label: string }) => item.label === 'Move to Active Space'
     );
-    expect(pinMoveItem).toBeDefined();
-    expect(pinMoveItem.submenu.map((s: { label: string }) => s.label)).toEqual([
-      'Move to Active Space',
+    expect(moveActiveItem).toBeDefined();
+    expect(typeof moveActiveItem.action).toBe('function');
+    expect(moveActiveItem.submenu.map((s: { label: string }) => s.label)).toEqual([
       'Move to Work',
-      'Move to Study'
+      'Move to Study',
+      'Unpin Tab'
     ]);
 
-    pinMoveItem.submenu[1].action();
+    moveActiveItem.submenu[0].action();
     expect(onMoveToSpace).toHaveBeenCalledWith('qa-1', 'folder-work');
 
-    // Only active space exists -> Pin / Move submenu contains only Move to Active Space
+    moveActiveItem.submenu[2].action();
+    expect(onUnpinBookmark).toHaveBeenCalledWith(mockBookmarks[0]);
+
+    // Only active space exists and no onUnpinBookmark -> direct Move to Active Space with no submenu
     onOpenContextMenu.mockClear();
     rerender(
       <QuickAccessGrid
@@ -496,12 +502,11 @@ describe('QuickAccessGrid component', () => {
 
     fireEvent.contextMenu(screen.getByTitle(/GitHub/i));
     const singleSpaceMenu = onOpenContextMenu.mock.calls[0][1];
-    const singlePinMove = singleSpaceMenu.find(
-      (item: { label: string }) => item.label === 'Pin / Move'
+    const singleMoveItem = singleSpaceMenu.find(
+      (item: { label: string }) => item.label === 'Move to Active Space'
     );
-    expect(singlePinMove.submenu.map((s: { label: string }) => s.label)).toEqual([
-      'Move to Active Space'
-    ]);
+    expect(singleMoveItem).toBeDefined();
+    expect(singleMoveItem.submenu).toBeUndefined();
   });
 
   it('calls onOpenInNewTab when clicking Duplicate Tab on an unopened Quick Access tile and omits redundant Open in New Tab', () => {
@@ -535,7 +540,7 @@ describe('QuickAccessGrid component', () => {
     expect(onOpenInNewTab).toHaveBeenCalledWith('https://github.com');
   });
 
-  it('includes Edit URL under Edit submenu in Quick Access tile right-click menu and calls onEditUrl', () => {
+  it('exposes Replace with Current URL, Rename Tab, and Edit URL directly in Quick Access tile right-click menu', () => {
     const onOpenContextMenu = vi.fn();
     const onEditUrl = vi.fn();
 
@@ -549,9 +554,12 @@ describe('QuickAccessGrid component', () => {
 
     fireEvent.contextMenu(screen.getByTitle(/GitHub/i));
     const menuItems = onOpenContextMenu.mock.calls[0][1];
-    const editGroup = menuItems.find((item: { label: string }) => item.label === 'Edit');
-    expect(editGroup).toBeDefined();
-    const editUrlItem = editGroup.submenu.find((item: { label: string }) => item.label === 'Edit URL');
+    expect(menuItems.some((item: { label: string }) => item.label === 'Edit')).toBe(false);
+    expect(
+      menuItems.some((item: { label: string }) => item.label === 'Replace with Current URL')
+    ).toBe(true);
+    expect(menuItems.some((item: { label: string }) => item.label === 'Rename Tab')).toBe(true);
+    const editUrlItem = menuItems.find((item: { label: string }) => item.label === 'Edit URL');
     expect(editUrlItem).toBeDefined();
     editUrlItem.action();
     expect(onEditUrl).toHaveBeenCalledWith(
@@ -632,5 +640,81 @@ describe('QuickAccessGrid component', () => {
     fireEvent.contextMenu(screen.getByTitle(/GitHub/i));
     const mutedItems = onOpenContextMenu.mock.calls[0][1];
     expect(mutedItems.some((item: { label: string }) => item.label === 'Unmute Tab')).toBe(true);
+  });
+
+  it('accepts external webpage links dropped onto a tile, the grid background, or the empty Quick Access dropzone', () => {
+    const onDropItemToQuickAccess = vi.fn();
+
+    const { rerender } = render(
+      <QuickAccessGrid
+        {...defaultProps}
+        onDropItemToQuickAccess={onDropItemToQuickAccess}
+      />
+    );
+
+    // 1. Drop external link onto right half of first tile (GitHub, index 0 -> targetIndex 1)
+    const githubTile = screen.getByTitle(/GitHub/i);
+    vi.spyOn(githubTile, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      right: 80,
+      top: 0,
+      bottom: 58,
+      width: 80,
+      height: 58,
+      x: 0,
+      y: 0,
+      toJSON: () => ({})
+    });
+    const externalDt = {
+      effectAllowed: 'copyLink',
+      dropEffect: 'none',
+      types: ['text/uri-list', 'text/html'],
+      getData: (type: string) => {
+        if (type === 'text/uri-list') return 'https://docs.python.org/3/';
+        if (type === 'text/html') return '<a href="https://docs.python.org/3/">Python Docs</a>';
+        return '';
+      }
+    };
+    fireEvent.dragOver(githubTile, { clientX: 60, dataTransfer: externalDt });
+    expect(externalDt.dropEffect).toBe('copy');
+    fireEvent.drop(githubTile, { clientX: 60, dataTransfer: externalDt });
+
+    expect(onDropItemToQuickAccess).toHaveBeenCalledWith(
+      {
+        type: 'externalLink',
+        url: 'https://docs.python.org/3/',
+        title: 'Python Docs'
+      },
+      1
+    );
+
+    // 2. Drop external link onto the grid container background -> appends (no targetIndex)
+    onDropItemToQuickAccess.mockClear();
+    const grid = screen.getByTestId('quick-access-grid-dropzone');
+    fireEvent.dragOver(grid, { dataTransfer: externalDt });
+    fireEvent.drop(grid, { dataTransfer: externalDt });
+    expect(onDropItemToQuickAccess).toHaveBeenCalledWith({
+      type: 'externalLink',
+      url: 'https://docs.python.org/3/',
+      title: 'Python Docs'
+    });
+
+    // 3. Empty Quick Access panel also accepts dropped links
+    onDropItemToQuickAccess.mockClear();
+    rerender(
+      <QuickAccessGrid
+        {...defaultProps}
+        bookmarks={[]}
+        onDropItemToQuickAccess={onDropItemToQuickAccess}
+      />
+    );
+    const emptyZone = screen.getByTestId('quick-access-empty-dropzone');
+    fireEvent.dragOver(emptyZone, { dataTransfer: externalDt });
+    fireEvent.drop(emptyZone, { dataTransfer: externalDt });
+    expect(onDropItemToQuickAccess).toHaveBeenCalledWith({
+      type: 'externalLink',
+      url: 'https://docs.python.org/3/',
+      title: 'Python Docs'
+    });
   });
 });

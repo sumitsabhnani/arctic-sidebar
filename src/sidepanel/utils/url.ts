@@ -336,6 +336,90 @@ export function doesTabUrlMatchBookmark(tabUrl: string, bookmarkUrl: string): bo
   return getCanonicalUrlKey(tabUrl) === getCanonicalUrlKey(bookmarkUrl);
 }
 
+export function cleanDocumentTabTitle(rawTitle?: string): string {
+  if (!rawTitle) return '';
+  return rawTitle
+    .replace(/\s*(?:[-–—|]\s*(?:Google\s+(?:Docs|Sheets|Slides)|Notion))$/i, '')
+    .trim();
+}
+
+export function isAutoRenameableDocumentUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'docs.google.com') {
+      return /^(?:\/u\/\d+)?\/(document|spreadsheets|presentation)\/d\/[^/]+/i.test(
+        parsed.pathname
+      );
+    }
+    if (host === 'notion.so' || host.endsWith('.notion.so')) {
+      return !parsed.pathname.toLowerCase().startsWith('/login');
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isUntitledOrPlaceholderDocumentTitle(rawTitle?: string): boolean {
+  const cleaned = cleanDocumentTabTitle(rawTitle);
+  if (!cleaned) return true;
+  const lower = cleaned.toLowerCase();
+  if (
+    lower === 'untitled' ||
+    lower === 'untitled document' ||
+    lower === 'untitled spreadsheet' ||
+    lower === 'untitled presentation' ||
+    lower === 'new google doc' ||
+    lower === 'new google sheet' ||
+    lower === 'new google slides' ||
+    lower === 'new notion page' ||
+    lower === 'new github gist' ||
+    lower === 'google docs' ||
+    lower === 'google sheets' ||
+    lower === 'google slides' ||
+    lower === 'notion' ||
+    lower === 'loading' ||
+    lower === 'loading...'
+  ) {
+    return true;
+  }
+  if (
+    /^https?:\/\//i.test(cleaned) ||
+    /^(?:www\.)?(?:docs\.google\.com|notion\.so)\b/i.test(cleaned) ||
+    lower.includes('.new')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves a one-time automatic bookmark title update when an untitled Google Doc/Sheet/Slides
+ * or Notion bookmark gets named by the user inside the document for the first time.
+ * Returns null if the bookmark already has a custom/non-untitled title, if the tab navigated away,
+ * or if the incoming tab title is still an untitled/transient placeholder.
+ */
+export function resolveUntitledDocumentTitleUpdate(
+  bookmarkTitle: string | undefined,
+  originalUrl: string,
+  currentUrl: string,
+  tabTitle?: string
+): string | null {
+  if (!originalUrl || !currentUrl || !tabTitle) return null;
+  if (!isAutoRenameableDocumentUrl(originalUrl)) return null;
+  if (!doesTabUrlMatchBookmark(currentUrl, originalUrl)) return null;
+  if (!isUntitledOrPlaceholderDocumentTitle(bookmarkTitle)) return null;
+
+  const cleanedTabTitle = cleanDocumentTabTitle(tabTitle);
+  if (isUntitledOrPlaceholderDocumentTitle(cleanedTabTitle)) {
+    return null;
+  }
+  return cleanedTabTitle;
+}
+
 export interface DotNewRedirectResolution {
   nextOriginalUrl: string;
   bookmarkTitleUpdate?: string;
@@ -367,9 +451,7 @@ export function resolveDotNewRedirect(
 
   if (!isDotNewRedirect) return null;
 
-  const cleanedTitle = tabTitle
-    ? tabTitle.replace(/ - Google (Docs|Sheets|Slides)$/i, '').trim()
-    : '';
+  const cleanedTitle = cleanDocumentTabTitle(tabTitle);
   const isDefaultPlaceholderTitle =
     !cleanedTitle ||
     cleanedTitle.includes('.new') ||
