@@ -47,6 +47,22 @@ describe('omniboxSearch utilities', () => {
       expect(awsSignin.isAuthRedirectUrl).toBe(true);
       expect(awsSignin.safeSearchText).not.toContain('amazon.de');
     });
+
+    it('preserves http: scheme on IPv6 localhost, single-label intranet hosts, and custom HTTP ports', () => {
+      expect(parseUrlAnatomy('http://[::1]:3000/dashboard').preferredOriginUrl).toBe(
+        'http://[::1]:3000'
+      );
+      expect(parseUrlAnatomy('http://devbox:8080/metrics').preferredOriginUrl).toBe(
+        'http://devbox:8080'
+      );
+      expect(parseUrlAnatomy('http://staging.corp.example.com:8081/api').preferredOriginUrl).toBe(
+        'http://staging.corp.example.com:8081'
+      );
+      // Standard port-80 public web host still upgrades to https:
+      expect(parseUrlAnatomy('http://www.amazon.de/deals').preferredOriginUrl).toBe(
+        'https://www.amazon.de'
+      );
+    });
   });
 
   describe('getHistoryCollapseKey', () => {
@@ -194,6 +210,23 @@ describe('omniboxSearch utilities', () => {
       );
       expect(scoreActionCommand('Sleep Inactive Background Tabs', 'tab')).toBe(0);
       expect(scoreActionCommand('Close Duplicate Tabs', 'find')).toBe(0);
+    });
+
+    it('supports multi-byte UTF-8 and accented word boundaries in command & omnibox matching', () => {
+      expect(scoreActionCommand('Switch Space: Büro', 'switch büro')).toBeGreaterThan(700);
+      expect(scoreActionCommand('Switch Space: 日本語', 'switch 日本語')).toBeGreaterThan(700);
+
+      const candidates: OmniboxCandidate[] = [
+        {
+          id: 'bm-de',
+          source: 'arctic-bookmark',
+          title: 'Finanzen Übersicht Köln',
+          url: 'https://portal.example.de/reports'
+        }
+      ];
+      const ranked = rankOmniboxCandidates(candidates, 'übersicht');
+      expect(ranked).toHaveLength(1);
+      expect(ranked[0].relevanceScore).toBeGreaterThanOrEqual(300);
     });
   });
 

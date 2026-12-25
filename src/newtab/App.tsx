@@ -70,6 +70,7 @@ import {
   buildSiteSearchUrl,
   doesUrlMatchEngineDomain,
   inferRegionalSiteDomains,
+  sanitizeSiteSearchEngines,
   type RegionalDomainPreferences,
   type DomainSignalInput
 } from './utils/siteSearch';
@@ -164,39 +165,116 @@ export async function fetchGoogleSuggestions(
   }
 }
 
+function getEffectiveFragmentSuffix(rawUrl: string): string {
+  const hashIdx = rawUrl.indexOf('#');
+  if (hashIdx === -1) return '';
+  const rawFrag = rawUrl.slice(hashIdx).trim();
+  if (rawFrag.length <= 1) return '';
+  const lowerFrag = rawFrag.toLowerCase();
+  if (lowerFrag === '#inbox' && /mail\.google\.com/i.test(rawUrl)) {
+    return '';
+  }
+  return lowerFrag;
+}
+
+function getDedupeKeysForUrl(rawUrl: string): string[] {
+  const frag = getEffectiveFragmentSuffix(rawUrl);
+  const lower = rawUrl.trim().toLowerCase();
+  const norm = normalizeUrl(rawUrl).toLowerCase();
+  const canon = getCanonicalUrlKey(rawUrl).toLowerCase();
+  const normKey = frag && !norm.includes('#') ? `${norm}${frag}` : norm;
+  const canonKey = frag && !canon.includes('#') ? `${canon}${frag}` : canon;
+  return [lower, normKey, canonKey];
+}
+
+function filterActionCommands(allCmds: SuggestionItem[], trimmedQuery: string): SuggestionItem[] {
+  const rawCommandFilter = trimmedQuery.startsWith('>')
+    ? trimmedQuery.slice(1).trim()
+    : trimmedQuery;
+  const isThemePrefixQuery = /^(theme|palette):/i.test(rawCommandFilter);
+  const filterTerm = rawCommandFilter.toLowerCase();
+
+  if (isThemePrefixQuery) {
+    const themeSubQuery = filterTerm.replace(/^(theme|palette):\s*/i, '').trim();
+    return allCmds.filter(
+      (c) =>
+        c.commandCategory === 'Theme' &&
+        (!themeSubQuery ||
+          c.title.toLowerCase().includes(themeSubQuery) ||
+          c.description?.toLowerCase().includes(themeSubQuery))
+    );
+  }
+
+  return filterTerm
+    ? allCmds.filter(
+        (c) =>
+          c.title.toLowerCase().includes(filterTerm) ||
+          c.description?.toLowerCase().includes(filterTerm) ||
+          c.commandCategory?.toLowerCase().includes(filterTerm) ||
+          ('palette'.includes(filterTerm) && c.commandCategory === 'Theme')
+      )
+    : allCmds;
+}
+
 // Fetch all bookmarks saved within Arctic (Quick Access and Spaces)
 export async function getArcticBookmarks(): Promise<ArcticBookmarkItem[]> {
   if (!chrome?.bookmarks?.getTree) return [];
   try {
-    const tree = await chrome.bookmarks.getTree();
+    const [tree, stored] = await Promise.all([
+      chrome.bookmarks.getTree(),
+      chrome.storage?.local?.get
+        ? chrome.storage.local
+            .get(['spaces', 'quickAccessFolderId'])
+            .catch(() => ({} as Record<string, unknown>))
+        : Promise.resolve({} as Record<string, unknown>)
+    ]);
+
+    let storedSpaces: SpaceItem[] = [];
+    let quickAccessFolderId: string | null = null;
+    if (Array.isArray(stored.spaces)) {
+      storedSpaces = stored.spaces;
+    }
+    quickAccessFolderId = (stored.quickAccessFolderId as string) || null;
+
+    const folderById = new Map<string, chrome.bookmarks.BookmarkTreeNode>();
+    const indexFolders = (nodes?: chrome.bookmarks.BookmarkTreeNode[]) => {
+      if (!nodes) return;
+      for (const n of nodes) {
+        if (!n.url) {
+          folderById.set(n.id, n);
+          if (n.children) indexFolders(n.children);
+        }
+      }
+    };
+    indexFolders(tree);
+
     const root = tree[0];
     const otherBookmarks =
       root?.children?.find(
         (c) => c.id === '2' || c.title.toLowerCase().includes('other')
       ) || root?.children?.[1];
 
-    const arcticRoot = otherBookmarks?.children?.find(
-      (c) =>
-        !c.url &&
-        (c.title === 'Arctic' ||
-          c.title === 'Arctic Sidebar' ||
-          c.title.includes('Sidebar'))
-    );
-
-    let storedSpaces: SpaceItem[] = [];
-    let quickAccessFolderId: string | null = null;
-    try {
-      const stored = await chrome.storage.local.get([
-        'spaces',
-        'quickAccessFolderId'
-      ]);
-      if (Array.isArray(stored.spaces)) {
-        storedSpaces = stored.spaces;
-      }
-      quickAccessFolderId = (stored.quickAccessFolderId as string) || null;
-    } catch {
-      // ignore
+    const configuredFolderIds = new Set<string>();
+    if (quickAccessFolderId) configuredFolderIds.add(quickAccessFolderId);
+    for (const sp of storedSpaces) {
+      if (sp.folderId) configuredFolderIds.add(sp.folderId);
+      if (sp.quickAccessFolderId) configuredFolderIds.add(sp.quickAccessFolderId);
     }
+
+    const arcticRoot =
+      otherBookmarks?.children?.find(
+        (c) =>
+          !c.url &&
+          (c.title === 'Arctic' ||
+            c.title === 'Arctic Sidebar' ||
+            c.title === 'Arctic Spaces')
+      ) ||
+      otherBookmarks?.children?.find(
+        (c) =>
+          !c.url &&
+          configuredFolderIds.size > 0 &&
+          c.children?.some((child) => configuredFolderIds.has(child.id))
+      );
 
     const results: ArcticBookmarkItem[] = [];
     const visitedFolderIds = new Set<string>();
@@ -240,7 +318,10 @@ export async function getArcticBookmarks(): Promise<ArcticBookmarkItem[]> {
     };
 
     if (arcticRoot?.id) {
-      const [arcticSubtree] = await chrome.bookmarks.getSubTree(arcticRoot.id);
+      const arcticSubtree =
+        arcticRoot.children !== undefined
+          ? arcticRoot
+          : (await chrome.bookmarks.getSubTree(arcticRoot.id))[0];
       visitedFolderIds.add(arcticRoot.id);
 
       if (arcticSubtree?.children) {
@@ -294,10 +375,22 @@ export async function getArcticBookmarks(): Promise<ArcticBookmarkItem[]> {
       }
     }
 
+    const resolveExternalFolder = async (
+      folderId: string
+    ): Promise<chrome.bookmarks.BookmarkTreeNode | undefined> => {
+      const cached = folderById.get(folderId);
+      if (cached && cached.children !== undefined) return cached;
+      if (chrome.bookmarks?.getSubTree) {
+        const [sub] = await chrome.bookmarks.getSubTree(folderId);
+        return sub;
+      }
+      return cached;
+    };
+
     // Also check any configured space or quick access folders that might be outside arcticRoot
     if (quickAccessFolderId && !visitedFolderIds.has(quickAccessFolderId)) {
       try {
-        const [qaNode] = await chrome.bookmarks.getSubTree(quickAccessFolderId);
+        const qaNode = await resolveExternalFolder(quickAccessFolderId);
         if (qaNode) {
           visitedFolderIds.add(quickAccessFolderId);
           walk(qaNode, null, 'Quick Access', true);
@@ -308,10 +401,24 @@ export async function getArcticBookmarks(): Promise<ArcticBookmarkItem[]> {
     for (const sp of storedSpaces) {
       if (sp.folderId && !visitedFolderIds.has(sp.folderId)) {
         try {
-          const [spNode] = await chrome.bookmarks.getSubTree(sp.folderId);
+          const spNode = await resolveExternalFolder(sp.folderId);
           if (spNode) {
             visitedFolderIds.add(sp.folderId);
             walk(spNode, sp.id, sp.name, false);
+          }
+        } catch {}
+      }
+      if (sp.quickAccessFolderId && !visitedFolderIds.has(sp.quickAccessFolderId)) {
+        try {
+          const spQaNode = await resolveExternalFolder(sp.quickAccessFolderId);
+          if (spQaNode) {
+            visitedFolderIds.add(sp.quickAccessFolderId);
+            walk(
+              spQaNode,
+              sp.id,
+              sp.id !== 'home' ? `Quick Access (${sp.name})` : 'Quick Access',
+              true
+            );
           }
         } catch {}
       }
@@ -330,6 +437,10 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
+  const [suggestionsContext, setSuggestionsContext] = useState<{
+    query: string;
+    engineId: string | null;
+  }>({ query: '', engineId: null });
   const [selectedIndex, setSelectedIndex] = useState<number>(-1);
   const [hasArrowNavigated, setHasArrowNavigated] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(() => readThemeBootstrap().theme);
@@ -366,10 +477,12 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
       : null;
 
   const visualMatchedSiteEngine = matchedSiteEngine;
-  const topActiveSuggestion =
-    activeQuery.trim() &&
+  const areSuggestionsFresh =
     activeQuery.trim() === query.trim() &&
-    suggestions.length > 0
+    suggestionsContext.query === query.trim() &&
+    suggestionsContext.engineId === (activeSiteEngine?.id ?? null);
+  const topActiveSuggestion =
+    areSuggestionsFresh && query.trim() && suggestions.length > 0
       ? suggestions[0]
       : undefined;
   const ghostSuffix = activeSiteEngine
@@ -388,7 +501,11 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
   const arcticBookmarksLoadedRef = useRef(false);
   const arcticBookmarksPromiseRef = useRef<Promise<ArcticBookmarkItem[]> | null>(null);
   const regionalSignalsRef = useRef<DomainSignalInput[]>([]);
-  const lastGoogleSuggestionsRef = useRef<SuggestionItem[]>([]);
+  const lastGoogleSuggestionsRef = useRef<{ queryLower: string; items: SuggestionItem[] }>({
+    queryLower: '',
+    items: []
+  });
+  const lastPointerPosRef = useRef<{ x: number; y: number } | null>(null);
   const isNavigatingRef = useRef(false);
   const currentTabRef = useRef<chrome.tabs.Tab | null>(null);
   const currentWindowIdRef = useRef<number | null>(null);
@@ -453,14 +570,19 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
       .catch(() => {});
   }, [mergeRegionalSignals]);
 
-  // Pre-load Arctic bookmarks for fast lookup and URL matching, and invalidate cache on bookmark/space changes
+  // Pre-load Arctic bookmarks for fast lookup and URL matching, and coalesce cache invalidations on burst changes
   useEffect(() => {
     loadArcticBookmarks();
+    let invalidationTimer: ReturnType<typeof setTimeout> | null = null;
 
     const invalidateBookmarksCache = () => {
       arcticBookmarksLoadedRef.current = false;
       arcticBookmarksPromiseRef.current = null;
-      loadArcticBookmarks();
+      if (invalidationTimer) clearTimeout(invalidationTimer);
+      invalidationTimer = setTimeout(() => {
+        invalidationTimer = null;
+        loadArcticBookmarks();
+      }, 40);
     };
 
     const handleStorageChange = (
@@ -479,6 +601,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
     chrome.storage?.onChanged?.addListener(handleStorageChange);
 
     return () => {
+      if (invalidationTimer) clearTimeout(invalidationTimer);
       chrome.bookmarks?.onCreated?.removeListener(invalidateBookmarksCache);
       chrome.bookmarks?.onRemoved?.removeListener(invalidateBookmarksCache);
       chrome.bookmarks?.onChanged?.removeListener(invalidateBookmarksCache);
@@ -489,19 +612,8 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
 
   // Pre-resolve current tab and window for instantaneous navigation & sidePanel dispatch
   useEffect(() => {
-    if (chrome?.tabs?.getCurrent) {
-      Promise.resolve(chrome.tabs.getCurrent())
-        .then((tab) => {
-          if (tab) {
-            currentTabRef.current = tab;
-            if (typeof tab.windowId === 'number') {
-              currentWindowIdRef.current = tab.windowId;
-            }
-          }
-        })
-        .catch(() => {});
-    }
-    if (chrome?.windows?.getCurrent) {
+    const resolveFallbackWindow = () => {
+      if (typeof currentWindowIdRef.current === 'number' || !chrome?.windows?.getCurrent) return;
       Promise.resolve(chrome.windows.getCurrent())
         .then((win) => {
           if (win && typeof win.id === 'number') {
@@ -509,14 +621,34 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
           }
         })
         .catch(() => {});
+    };
+
+    if (chrome?.tabs?.getCurrent) {
+      Promise.resolve(chrome.tabs.getCurrent())
+        .then((tab) => {
+          if (tab) {
+            currentTabRef.current = tab;
+            if (typeof tab.windowId === 'number') {
+              currentWindowIdRef.current = tab.windowId;
+              return;
+            }
+          }
+          resolveFallbackWindow();
+        })
+        .catch(resolveFallbackWindow);
+    } else {
+      resolveFallbackWindow();
     }
   }, []);
 
-  // Safety cleanup for navigation timeout
+  // Safety cleanup for navigation & toast timeouts
   useEffect(() => {
     return () => {
       if (navTimeoutRef.current) {
         clearTimeout(navTimeoutRef.current);
+      }
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
       }
     };
   }, []);
@@ -544,7 +676,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         persistThemeBootstrap({ theme: nextTheme, colorTheme: nextColorTheme });
       }
       if (Array.isArray(res.customSearchEngines)) {
-        setCustomSearchEngines(res.customSearchEngines as SiteSearchEngine[]);
+        setCustomSearchEngines(sanitizeSiteSearchEngines(res.customSearchEngines));
       }
     });
 
@@ -563,9 +695,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         }
         if (changes.customSearchEngines) {
           setCustomSearchEngines(
-            Array.isArray(changes.customSearchEngines.newValue)
-              ? (changes.customSearchEngines.newValue as SiteSearchEngine[])
-              : []
+            sanitizeSiteSearchEngines(changes.customSearchEngines.newValue)
           );
         }
       }
@@ -654,21 +784,10 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
   useEffect(() => {
     if (!chrome?.runtime?.onMessage) return;
 
-    const handleRuntimeMessage = (
+    const dispatchUrlEditorMessage = (
       message: Record<string, unknown>,
-      _sender: chrome.runtime.MessageSender,
       sendResponse: (response?: unknown) => void
-    ): boolean | void => {
-      if (!message || typeof message.type !== 'string') return;
-      const targetTabId = message.targetTabId as number | undefined;
-      if (
-        typeof targetTabId === 'number' &&
-        typeof currentTabRef.current?.id === 'number' &&
-        targetTabId !== currentTabRef.current.id
-      ) {
-        return;
-      }
-
+    ) => {
       if (message.type === 'ARCTIC_OPEN_URL_EDITOR') {
         const req = message.request as UrlEditorRequest | undefined;
         if (!req || !req.sessionId) {
@@ -747,6 +866,39 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         }
         sendResponse({ ok: true });
       }
+    };
+
+    const handleRuntimeMessage = (
+      message: Record<string, unknown>,
+      _sender: chrome.runtime.MessageSender,
+      sendResponse: (response?: unknown) => void
+    ): boolean | void => {
+      if (!message || typeof message.type !== 'string') return;
+      const targetTabId = message.targetTabId as number | undefined;
+      if (typeof targetTabId === 'number') {
+        if (typeof currentTabRef.current?.id === 'number') {
+          if (targetTabId !== currentTabRef.current.id) {
+            return;
+          }
+        } else if (chrome?.tabs?.getCurrent) {
+          Promise.resolve(chrome.tabs.getCurrent())
+            .then((tab) => {
+              if (tab) {
+                currentTabRef.current = tab;
+                if (typeof tab.windowId === 'number') {
+                  currentWindowIdRef.current = tab.windowId;
+                }
+              }
+              if (tab && tab.id === targetTabId) {
+                dispatchUrlEditorMessage(message, sendResponse);
+              }
+            })
+            .catch(() => {});
+          return true;
+        }
+      }
+
+      dispatchUrlEditorMessage(message, sendResponse);
     };
 
     chrome.runtime.onMessage.addListener(handleRuntimeMessage);
@@ -947,7 +1099,12 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
           if (!chrome?.tabs?.query) return;
           const tabs = await chrome.tabs.query({ currentWindow: true });
           const toDiscard = tabs.filter(
-            (t) => !t.active && !t.discarded && typeof t.id === 'number'
+            (t) =>
+              !t.active &&
+              !t.discarded &&
+              !t.audible &&
+              !isArcticCommandTab(t) &&
+              typeof t.id === 'number'
           );
 
           if (toDiscard.length === 0) {
@@ -985,13 +1142,53 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         icon: <Trash2 className="w-4 h-4 text-rose-400" />,
         action: async () => {
           if (!chrome?.tabs?.query) return;
-          const tabs = await chrome.tabs.query({ currentWindow: true });
+          const [tabs, sessionData] = await Promise.all([
+            chrome.tabs.query({ currentWindow: true }),
+            chrome.storage?.session?.get
+              ? chrome.storage.session
+                  .get(['bookmarkIdByTabId'])
+                  .catch(() => ({} as Record<string, unknown>))
+              : Promise.resolve({} as Record<string, unknown>)
+          ]);
+          const byTab =
+            ((sessionData as { bookmarkIdByTabId?: Record<number, string> })
+              ?.bookmarkIdByTabId as Record<number, string>) || {};
+          const launcherTabId = currentTabRef.current?.id;
+
           const seen = new Set<string>();
           const duplicateIds: number[] = [];
+
+          // Pass 1: Protect pinned tabs and bound Space / Quick Access tabs while recording their URLs
           for (const t of tabs) {
+            if (
+              typeof t.id !== 'number' ||
+              t.id === launcherTabId ||
+              isArcticCommandTab(t)
+            ) {
+              continue;
+            }
+            if (t.pinned || Boolean(byTab[t.id])) {
+              const effUrl = getEffectiveTabUrl(t);
+              if (effUrl) {
+                seen.add(normalizeUrl(effUrl).toLowerCase());
+              }
+            }
+          }
+
+          // Pass 2: Close duplicate unbound tabs (preserving distinct hash-routed SPA pages via normalizeUrl)
+          for (const t of tabs) {
+            if (
+              typeof t.id !== 'number' ||
+              t.id === launcherTabId ||
+              t.pinned ||
+              Boolean(byTab[t.id]) ||
+              isArcticCommandTab(t)
+            ) {
+              continue;
+            }
             const effUrl = getEffectiveTabUrl(t);
-            if (effUrl && !t.pinned && typeof t.id === 'number') {
-              const cleanUrl = effUrl.replace(/#.*$/, '').replace(/\/$/, '');
+            if (effUrl) {
+              const cleanUrl = normalizeUrl(effUrl).toLowerCase();
               if (seen.has(cleanUrl)) {
                 duplicateIds.push(t.id);
               } else {
@@ -1024,8 +1221,21 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         icon: <RotateCcw className="w-4 h-4 text-indigo-400" />,
         action: async () => {
           if (chrome?.sessions?.restore) {
-            await chrome.sessions.restore();
-            window.close();
+            try {
+              await chrome.sessions.restore();
+              const launcherId = currentTabRef.current?.id;
+              if (typeof launcherId === 'number' && chrome?.tabs?.remove) {
+                try {
+                  await chrome.tabs.remove(launcherId);
+                  return;
+                } catch {
+                  // fall back to window.close
+                }
+              }
+              window.close();
+            } catch {
+              showToast('No recently closed tabs to restore');
+            }
           } else {
             showToast('Session restore not available');
           }
@@ -1081,18 +1291,154 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         icon: <Layers className="w-4 h-4 text-amber-400" />,
         action: async () => {
           await chrome?.storage?.local?.set({ activeSpaceId: sp.id });
+          const targetWinId =
+            currentWindowIdRef.current ?? currentTabRef.current?.windowId;
           if (chrome?.runtime?.sendMessage) {
             void Promise.resolve(
-              chrome.runtime.sendMessage({ type: 'ACTIVATE_SPACE_MRU_TAB', spaceId: sp.id })
+              chrome.runtime.sendMessage({
+                type: 'ACTIVATE_SPACE_MRU_TAB',
+                spaceId: sp.id,
+                ...(typeof targetWinId === 'number' ? { windowId: targetWinId } : {})
+              })
             ).catch(() => {});
           }
+
+          // When the Side Panel is collapsed into the Edge Trigger Stripe, activate the target
+          // Space's MRU tab directly in this window so Switch Space behaves consistently.
+          try {
+            if (chrome?.tabs?.query && chrome?.tabs?.update) {
+              const [sessionData, localData, winTabs, arcticBm] = await Promise.all([
+                chrome.storage?.session?.get
+                  ? chrome.storage.session
+                      .get([
+                        'openSidePanelWindowIds',
+                        'bindingsByBookmarkId',
+                        'bookmarkIdByTabId',
+                        'tabLastActivatedAt'
+                      ])
+                      .catch(() => ({} as Record<string, unknown>))
+                  : Promise.resolve({} as Record<string, unknown>),
+                chrome.storage?.local?.get
+                  ? chrome.storage.local
+                      .get(['tabSpaceByTabId'])
+                      .catch(() => ({} as Record<string, unknown>))
+                  : Promise.resolve({} as Record<string, unknown>),
+                chrome.tabs
+                  .query(
+                    typeof targetWinId === 'number'
+                      ? { windowId: targetWinId }
+                      : { currentWindow: true }
+                  )
+                  .catch(() => [] as chrome.tabs.Tab[]),
+                (arcticBookmarksLoadedRef.current
+                  ? Promise.resolve(arcticBookmarksRef.current)
+                  : loadArcticBookmarks()
+                ).catch(() => [] as ArcticBookmarkItem[])
+              ]);
+
+              const openWinIds = Array.isArray(sessionData.openSidePanelWindowIds)
+                ? (sessionData.openSidePanelWindowIds as number[])
+                : [];
+              const isSidePanelOpenHere =
+                typeof targetWinId === 'number' && openWinIds.includes(targetWinId);
+
+              if (!isSidePanelOpenHere && winTabs.length > 0) {
+                const bindings =
+                  (sessionData.bindingsByBookmarkId as
+                    | Record<string, TabBinding>
+                    | undefined) || {};
+                const byTab =
+                  (sessionData.bookmarkIdByTabId as
+                    | Record<number, string>
+                    | undefined) || {};
+                const lastActivated =
+                  (sessionData.tabLastActivatedAt as
+                    | Record<number, number>
+                    | undefined) || {};
+                const tabSpaceByTabId =
+                  (localData.tabSpaceByTabId as
+                    | Record<number, string>
+                    | undefined) || {};
+                const launcherTabId = currentTabRef.current?.id;
+
+                const spaceBookmarkTabIds = new Set<number>();
+                for (const bm of arcticBm) {
+                  if (bm.spaceId === sp.id && bindings[bm.id]) {
+                    spaceBookmarkTabIds.add(bindings[bm.id].tabId);
+                  }
+                }
+
+                let bestTab: chrome.tabs.Tab | null = null;
+                let bestStamp = -1;
+                for (const t of winTabs) {
+                  if (
+                    typeof t.id !== 'number' ||
+                    t.id === launcherTabId ||
+                    isArcticCommandTab(t)
+                  ) {
+                    continue;
+                  }
+                  const belongsToSpace =
+                    spaceBookmarkTabIds.has(t.id) ||
+                    (!byTab[t.id] && (tabSpaceByTabId[t.id] || 'home') === sp.id);
+                  if (!belongsToSpace) continue;
+                  const stamp =
+                    lastActivated[t.id] ??
+                    (t as chrome.tabs.Tab & { lastAccessed?: number }).lastAccessed ??
+                    0;
+                  if (bestTab === null || stamp >= bestStamp) {
+                    bestTab = t;
+                    bestStamp = stamp;
+                  }
+                }
+
+                if (bestTab && typeof bestTab.id === 'number') {
+                  await chrome.tabs.update(bestTab.id, { active: true });
+                  if (
+                    typeof launcherTabId === 'number' &&
+                    launcherTabId !== bestTab.id &&
+                    chrome.tabs.remove
+                  ) {
+                    try {
+                      await chrome.tabs.remove(launcherTabId);
+                      return;
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }
+              }
+            }
+          } catch {
+            // ignore fallback errors
+          }
+
           showToast(`Switched active space to "${sp.name}"`);
         }
       });
     }
 
     return cmds;
-  }, [theme, colorTheme, spaces, showToast]);
+  }, [theme, colorTheme, spaces, showToast, loadArcticBookmarks]);
+
+  const getActionCommandsRef = useRef(getActionCommands);
+  getActionCommandsRef.current = getActionCommands;
+
+  // Refresh displayed commands immediately when theme/palette/spaces update while in command mode
+  useEffect(() => {
+    const trimmed = activeQuery.trim();
+    if (
+      !activeSiteEngine &&
+      (trimmed.startsWith('>') || /^(theme|palette):/i.test(trimmed))
+    ) {
+      const matchedCmds = filterActionCommands(getActionCommands(), trimmed);
+      setSuggestions(matchedCmds);
+      setSuggestionsContext({ query: trimmed, engineId: null });
+      setSelectedIndex((prev) =>
+        matchedCmds.length === 0 ? -1 : prev >= 0 && prev < matchedCmds.length ? prev : 0
+      );
+    }
+  }, [getActionCommands, activeQuery, activeSiteEngine]);
 
   // Load suggestions from commands, open tabs, bookmarks, history, and search
   useEffect(() => {
@@ -1106,11 +1452,18 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
 
     // SITE SEARCH MODE (activated via Tab on a matched site engine)
     if (activeSiteEngine) {
-      lastGoogleSuggestionsRef.current = [];
+      lastGoogleSuggestionsRef.current = { queryLower: '', items: [] };
       const fetchSiteResults = async () => {
         const results: SuggestionItem[] = [];
         const seenUrls = new Set<string>();
         const lowerTrimmed = trimmed.toLowerCase();
+        const markSeenUrl = (u: string) => {
+          for (const k of getDedupeKeysForUrl(u)) {
+            seenUrls.add(k);
+          }
+        };
+        const hasSeenUrl = (u: string) =>
+          getDedupeKeysForUrl(u).some((k) => seenUrls.has(k));
 
         // 1. Primary Site Search or Open Site action
         if (trimmed) {
@@ -1122,9 +1475,9 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
             url: siteSearchUrl,
             domain: activeSiteEngine.domain
           });
-          seenUrls.add(siteSearchUrl.toLowerCase());
+          markSeenUrl(siteSearchUrl);
         } else {
-          const siteHomeUrl = `https://${activeSiteEngine.domain}`;
+          const siteHomeUrl = buildSiteSearchUrl(activeSiteEngine, '');
           results.push({
             id: `site-open-${activeSiteEngine.id}`,
             type: 'url',
@@ -1132,9 +1485,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
             url: siteHomeUrl,
             domain: activeSiteEngine.domain
           });
-          seenUrls.add(siteHomeUrl.toLowerCase());
-          seenUrls.add(normalizeUrl(siteHomeUrl).toLowerCase());
-          seenUrls.add(getCanonicalUrlKey(siteHomeUrl).toLowerCase());
+          markSeenUrl(siteHomeUrl);
         }
 
         // 2. Domain-scoped Open Tabs (Today's Tabs & Open Space Tabs)
@@ -1151,6 +1502,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
                 ? chrome.storage.local.get(['tabSpaceByTabId']).catch(() => ({}))
                 : Promise.resolve({})
             ]);
+            if (isCancelled) return;
             const byTab =
               ((sessionData as { bookmarkIdByTabId?: Record<number, string> })
                 ?.bookmarkIdByTabId as Record<number, string>) || {};
@@ -1179,10 +1531,8 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
                   tabTitle.toLowerCase().includes(lowerTrimmed) ||
                   effUrl.toLowerCase().includes(lowerTrimmed))
               ) {
-                const canon = getCanonicalUrlKey(effUrl).toLowerCase();
-                if (!seenUrls.has(effUrl.toLowerCase()) && !seenUrls.has(canon)) {
-                  seenUrls.add(effUrl.toLowerCase());
-                  seenUrls.add(canon);
+                if (!hasSeenUrl(effUrl)) {
+                  markSeenUrl(effUrl);
                   results.push({
                     id: `site-tab-${t.id}`,
                     type: 'tab',
@@ -1203,11 +1553,14 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
           // ignore
         }
 
+        if (isCancelled) return;
+
         // 3. Domain-scoped Arctic Bookmarks
         try {
           const arcticBm = arcticBookmarksLoadedRef.current
             ? arcticBookmarksRef.current
             : await loadArcticBookmarks();
+          if (isCancelled) return;
           const matchingArctic = arcticBm.filter(
             (bm) =>
               doesUrlMatchEngineDomain(bm.url, activeSiteEngine) &&
@@ -1217,16 +1570,8 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
           );
 
           for (const bm of matchingArctic) {
-            const norm = normalizeUrl(bm.url).toLowerCase();
-            const canon = getCanonicalUrlKey(bm.url).toLowerCase();
-            if (
-              !seenUrls.has(bm.url.toLowerCase()) &&
-              !seenUrls.has(norm) &&
-              !seenUrls.has(canon)
-            ) {
-              seenUrls.add(bm.url.toLowerCase());
-              seenUrls.add(norm);
-              seenUrls.add(canon);
+            if (!hasSeenUrl(bm.url)) {
+              markSeenUrl(bm.url);
               results.push({
                 id: `arctic-bm-${bm.id}`,
                 type: 'bookmark',
@@ -1249,6 +1594,8 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
           // ignore
         }
 
+        if (isCancelled) return;
+
         // 4. Domain-scoped History
         try {
           if (chrome?.history?.search) {
@@ -1257,6 +1604,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
               maxResults: 16,
               startTime: 0
             });
+            if (isCancelled) return;
             for (const item of historyItems) {
               if (
                 item.url &&
@@ -1265,15 +1613,9 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
                   (item.title && item.title.toLowerCase().includes(lowerTrimmed)) ||
                   item.url.toLowerCase().includes(lowerTrimmed))
               ) {
-                const norm = normalizeUrl(item.url).toLowerCase();
                 const collapseKey = getHistoryCollapseKey(item.url, item.title);
-                if (
-                  !seenUrls.has(item.url.toLowerCase()) &&
-                  !seenUrls.has(norm) &&
-                  !seenUrls.has(collapseKey)
-                ) {
-                  seenUrls.add(item.url.toLowerCase());
-                  seenUrls.add(norm);
+                if (!hasSeenUrl(item.url) && !seenUrls.has(collapseKey)) {
+                  markSeenUrl(item.url);
                   seenUrls.add(collapseKey);
                   results.push({
                     id: `hist-${item.id}`,
@@ -1293,6 +1635,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
 
         if (!isCancelled) {
           setSuggestions(results);
+          setSuggestionsContext({ query: trimmed, engineId: currentEngineId });
           setSelectedIndex(0);
         }
       };
@@ -1309,33 +1652,11 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
     const isThemePrefixQuery = /^(theme|palette):/i.test(rawCommandFilter);
 
     if (trimmed.startsWith('>') || isThemePrefixQuery) {
-      lastGoogleSuggestionsRef.current = [];
-      const allCmds = getActionCommands();
-      const filterTerm = rawCommandFilter.toLowerCase();
-
-      let matchedCmds: SuggestionItem[];
-      if (isThemePrefixQuery) {
-        const themeSubQuery = filterTerm.replace(/^(theme|palette):\s*/i, '').trim();
-        matchedCmds = allCmds.filter(
-          (c) =>
-            c.commandCategory === 'Theme' &&
-            (!themeSubQuery ||
-              c.title.toLowerCase().includes(themeSubQuery) ||
-              c.description?.toLowerCase().includes(themeSubQuery))
-        );
-      } else {
-        matchedCmds = filterTerm
-          ? allCmds.filter(
-              (c) =>
-                c.title.toLowerCase().includes(filterTerm) ||
-                c.description?.toLowerCase().includes(filterTerm) ||
-                c.commandCategory?.toLowerCase().includes(filterTerm) ||
-                ('palette'.includes(filterTerm) && c.commandCategory === 'Theme')
-            )
-          : allCmds;
-      }
+      lastGoogleSuggestionsRef.current = { queryLower: '', items: [] };
+      const matchedCmds = filterActionCommands(getActionCommandsRef.current(), trimmed);
 
       setSuggestions(matchedCmds);
+      setSuggestionsContext({ query: trimmed, engineId: null });
       setSelectedIndex((prev) => {
         if (matchedCmds.length === 0) return -1;
         if (didQueryContextChange) return 0;
@@ -1346,7 +1667,7 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
 
     // EMPTY QUERY: fetch top 6 most visited / recent history items (and seed regional domains)
     if (!trimmed) {
-      lastGoogleSuggestionsRef.current = [];
+      lastGoogleSuggestionsRef.current = { queryLower: '', items: [] };
       if (chrome?.history?.search) {
         chrome.history.search(
           { text: '', maxResults: 40, startTime: 0 },
@@ -1373,11 +1694,13 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
               domain: getDomainFromUrl(h.url!)
             }));
             setSuggestions(items);
+            setSuggestionsContext({ query: '', engineId: null });
             setSelectedIndex(-1);
           }
         );
       } else {
         setSuggestions([]);
+        setSuggestionsContext({ query: '', engineId: null });
         setSelectedIndex(-1);
       }
       return () => {
@@ -1423,6 +1746,8 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
               .catch(() => [])
           : Promise.resolve([])
       ]);
+
+      if (isCancelled) return;
 
       const bindings =
         ((sessionData as { bindingsByBookmarkId?: Record<string, TabBinding> })
@@ -1510,6 +1835,13 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
       const seenCanonicalUrls = new Set<string>();
       const seenHistoryCollapseKeys = new Set<string>();
       const arcticBookmarkIds = new Set<string>();
+      const markSeenDedupeUrl = (u: string) => {
+        for (const k of getDedupeKeysForUrl(u)) {
+          seenCanonicalUrls.add(k);
+        }
+      };
+      const hasSeenDedupeUrl = (u: string) =>
+        getDedupeKeysForUrl(u).some((k) => seenCanonicalUrls.has(k));
 
       // 1. Arctic Bookmarks (Quick Access & Spaces, enriched with bound/matching open tab state)
       for (const bm of arcticBm) {
@@ -1532,24 +1864,25 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
           secondaryUrl =
             getEffectiveTabUrl(matchedOpenTab) || existingBinding.currentUrl;
         } else {
+          const bmFrag = getEffectiveFragmentSuffix(bm.url);
           // Check if an unbound live tab matches this Arctic bookmark's URL
           for (const [tId, tab] of liveTabsById.entries()) {
             if (consumedTabIds.has(tId) || liveBoundBookmarkIdByTabId[tId]) continue;
             const effUrl = getEffectiveTabUrl(tab);
-            if (effUrl && doesTabUrlMatchBookmark(effUrl, bm.url)) {
-              matchedOpenTab = tab;
-              consumedTabIds.add(tId);
-              secondaryTitle = customTabTitles[tId] || tab.title;
-              secondaryUrl = effUrl;
-              break;
-            }
+            if (!effUrl || !doesTabUrlMatchBookmark(effUrl, bm.url)) continue;
+            const tabFrag = getEffectiveFragmentSuffix(effUrl);
+            if (bmFrag && tabFrag && bmFrag !== tabFrag) continue;
+            matchedOpenTab = tab;
+            consumedTabIds.add(tId);
+            secondaryTitle = customTabTitles[tId] || tab.title;
+            secondaryUrl = effUrl;
+            break;
           }
         }
 
-        seenCanonicalUrls.add(bmCanon);
-        seenCanonicalUrls.add(normalizeUrl(bm.url).toLowerCase());
+        markSeenDedupeUrl(bm.url);
         if (secondaryUrl) {
-          seenCanonicalUrls.add(getCanonicalUrlKey(secondaryUrl).toLowerCase());
+          markSeenDedupeUrl(secondaryUrl);
         }
 
         const isOpen = Boolean(matchedOpenTab);
@@ -1605,10 +1938,9 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         const tabId = tab.id as number;
         const effUrl = getEffectiveTabUrl(tab);
         if (!effUrl) continue;
+        if (hasSeenDedupeUrl(effUrl)) continue;
+        markSeenDedupeUrl(effUrl);
         const canon = getCanonicalUrlKey(effUrl).toLowerCase();
-        if (seenCanonicalUrls.has(canon)) continue;
-        seenCanonicalUrls.add(canon);
-        seenCanonicalUrls.add(normalizeUrl(effUrl).toLowerCase());
 
         const histStats = historyStatsByCanon.get(canon);
         const tabSpace = tabSpaceByTabId[tabId] || 'home';
@@ -1644,18 +1976,11 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         ) {
           continue;
         }
-        const canon = getCanonicalUrlKey(bm.url).toLowerCase();
-        const norm = normalizeUrl(bm.url).toLowerCase();
-        if (
-          seenCanonicalUrls.has(bm.url.toLowerCase()) ||
-          seenCanonicalUrls.has(norm) ||
-          seenCanonicalUrls.has(canon)
-        ) {
+        if (hasSeenDedupeUrl(bm.url)) {
           continue;
         }
-        seenCanonicalUrls.add(bm.url.toLowerCase());
-        seenCanonicalUrls.add(norm);
-        seenCanonicalUrls.add(canon);
+        markSeenDedupeUrl(bm.url);
+        const canon = getCanonicalUrlKey(bm.url).toLowerCase();
 
         const histStats = historyStatsByCanon.get(canon);
         candidates.push({
@@ -1682,20 +2007,11 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         ) {
           continue;
         }
-        const canon = getCanonicalUrlKey(item.url).toLowerCase();
-        const norm = normalizeUrl(item.url).toLowerCase();
         const collapseKey = getHistoryCollapseKey(item.url, item.title);
-        if (
-          seenCanonicalUrls.has(item.url.toLowerCase()) ||
-          seenCanonicalUrls.has(norm) ||
-          seenCanonicalUrls.has(canon) ||
-          seenHistoryCollapseKeys.has(collapseKey)
-        ) {
+        if (hasSeenDedupeUrl(item.url) || seenHistoryCollapseKeys.has(collapseKey)) {
           continue;
         }
-        seenCanonicalUrls.add(item.url.toLowerCase());
-        seenCanonicalUrls.add(norm);
-        seenCanonicalUrls.add(canon);
+        markSeenDedupeUrl(item.url);
         seenHistoryCollapseKeys.add(collapseKey);
 
         candidates.push({
@@ -1742,7 +2058,8 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
           }
         }));
 
-      const scoredCmds = getActionCommands()
+      const scoredCmds = getActionCommandsRef
+        .current()
         .map((cmd) => ({
           score: scoreActionCommand(cmd.title, trimmed),
           item: cmd
@@ -1814,20 +2131,28 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
       const shouldFetchGoogleSuggestions =
         !isLikelyUrl(trimmed) && (!hasLocalDestination || isMultiWordWeakLocal);
 
-      if (!shouldFetchGoogleSuggestions) {
-        lastGoogleSuggestionsRef.current = [];
-      }
+      const lowerTrimmed = trimmed.toLowerCase();
+      const prevGoogle = lastGoogleSuggestionsRef.current;
+      const canReusePrevGoogle =
+        shouldFetchGoogleSuggestions &&
+        prevGoogle.items.length > 0 &&
+        Boolean(prevGoogle.queryLower) &&
+        (lowerTrimmed.startsWith(prevGoogle.queryLower) ||
+          prevGoogle.queryLower.startsWith(lowerTrimmed));
 
       if (!isCancelled) {
-        setSuggestions(
-          shouldFetchGoogleSuggestions && lastGoogleSuggestionsRef.current.length > 0
-            ? [...results, ...lastGoogleSuggestionsRef.current]
-            : [...results]
-        );
+        if (!shouldFetchGoogleSuggestions || !canReusePrevGoogle) {
+          lastGoogleSuggestionsRef.current = { queryLower: '', items: [] };
+        }
+        const initialCombined = canReusePrevGoogle
+          ? [...results, ...prevGoogle.items]
+          : [...results];
+        setSuggestions(initialCombined);
+        setSuggestionsContext({ query: trimmed, engineId: null });
         setSelectedIndex((prev) => {
-          if (results.length === 0) return -1;
+          if (initialCombined.length === 0) return -1;
           if (didQueryContextChange) return 0;
-          return prev >= 0 && prev < results.length ? prev : 0;
+          return prev >= 0 ? Math.min(prev, initialCombined.length - 1) : 0;
         });
       }
 
@@ -1849,8 +2174,17 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
               defaultSearchText: suggestionText,
               url: `https://www.google.com/search?q=${encodeURIComponent(suggestionText)}`
             }));
-          lastGoogleSuggestionsRef.current = suggestionItems;
-          setSuggestions([...results, ...suggestionItems]);
+          lastGoogleSuggestionsRef.current = {
+            queryLower: lowerTrimmed,
+            items: suggestionItems
+          };
+          const combined = [...results, ...suggestionItems];
+          setSuggestions(combined);
+          setSuggestionsContext({ query: trimmed, engineId: null });
+          setSelectedIndex((prev) => {
+            if (combined.length === 0) return -1;
+            return prev >= 0 ? Math.min(prev, combined.length - 1) : 0;
+          });
         }
       }
     };
@@ -1866,7 +2200,6 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
   }, [
     activeQuery,
     activeSiteEngine,
-    getActionCommands,
     loadArcticBookmarks,
     mergeRegionalSignals
   ]);
@@ -1899,14 +2232,22 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
 
       try {
         const targetNormalized = normalizeUrl(targetUrl);
+        const targetExplicitFrag = !hasTextFragment(targetUrl)
+          ? getEffectiveFragmentSuffix(targetUrl)
+          : '';
 
         // If bookmark info wasn't explicitly passed, check if targetUrl matches any known Arctic bookmark
         if (!bookmarkInfo?.id && arcticBookmarksRef.current.length > 0) {
-          const matchedBm = arcticBookmarksRef.current.find((bm) =>
-            hasTextFragment(targetUrl)
-              ? bm.url === targetUrl
-              : normalizeUrl(bm.url) === targetNormalized
-          );
+          const matchedBm = arcticBookmarksRef.current.find((bm) => {
+            if (hasTextFragment(targetUrl)) {
+              return bm.url === targetUrl;
+            }
+            if (normalizeUrl(bm.url) !== targetNormalized) return false;
+            if (targetExplicitFrag) {
+              return getEffectiveFragmentSuffix(bm.url) === targetExplicitFrag;
+            }
+            return true;
+          });
           if (matchedBm) {
             bookmarkInfo = {
               id: matchedBm.id,
@@ -2025,13 +2366,19 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
                 getPersistedBindings()
               ]);
               const prefWinId = currentTab?.windowId;
-              const orderedTabs =
+              const orderedTabs = (
                 typeof prefWinId === 'number'
                   ? [
                       ...allTabs.filter((t) => t.windowId === prefWinId),
                       ...allTabs.filter((t) => t.windowId !== prefWinId)
                     ]
-                  : allTabs;
+                  : allTabs
+              ).filter((t) => {
+                if (!targetExplicitFrag) return true;
+                const effUrl = getEffectiveTabUrl(t);
+                const tabFrag = effUrl ? getEffectiveFragmentSuffix(effUrl) : '';
+                return !tabFrag || tabFrag === targetExplicitFrag;
+              });
 
               otherMatch = findMatchingUnboundTabForBookmark({
                 bookmark: { id: bookmarkId, url: targetUrl },
@@ -2043,9 +2390,21 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
             } else {
               const currentTabs = await chrome.tabs.query({ currentWindow: true });
               otherMatch = currentTabs.find((t) => {
-                if (typeof t.id !== 'number' || t.id === currentTab?.id) return false;
+                if (
+                  typeof t.id !== 'number' ||
+                  t.id === currentTab?.id ||
+                  isArcticCommandTab(t)
+                ) {
+                  return false;
+                }
                 const effUrl = getEffectiveTabUrl(t);
                 if (!effUrl) return false;
+                if (
+                  targetExplicitFrag &&
+                  getEffectiveFragmentSuffix(effUrl) !== targetExplicitFrag
+                ) {
+                  return false;
+                }
                 return (
                   normalizeUrl(effUrl) === targetNormalized ||
                   doesTabUrlMatchBookmark(effUrl, targetUrl)
@@ -2055,8 +2414,12 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
 
             if (otherMatch && typeof otherMatch.id === 'number') {
               const matchedTabId = otherMatch.id;
+              const existingMatchUrl = getEffectiveTabUrl(otherMatch) || targetUrl;
+              const needsHashNavigation =
+                Boolean(targetExplicitFrag) &&
+                getEffectiveFragmentSuffix(existingMatchUrl) !== targetExplicitFrag;
               if (isArctic && bookmarkId && chrome?.storage?.session?.set) {
-                const matchUrl = getEffectiveTabUrl(otherMatch) || targetUrl;
+                const matchUrl = needsHashNavigation ? targetUrl : existingMatchUrl;
                 const newBinding: TabBinding = {
                   bookmarkId,
                   tabId: matchedTabId,
@@ -2079,7 +2442,10 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
                   });
                 }
               }
-              await chrome.tabs.update(matchedTabId, { active: true });
+              await chrome.tabs.update(
+                matchedTabId,
+                needsHashNavigation ? { url: targetUrl, active: true } : { active: true }
+              );
               if (otherMatch.windowId) {
                 try {
                   await chrome.windows.update(otherMatch.windowId, { focused: true });
@@ -2118,7 +2484,12 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
             currentTitle: bookmarkInfo?.title || targetUrl,
             isNavigatedAway: false
           };
-          const nextBindings = { ...bindings, [bookmarkId]: newBinding };
+          const cleanedBindings = { ...bindings };
+          const prevBmForTab = byTab[currentTab.id];
+          if (prevBmForTab && prevBmForTab !== bookmarkId) {
+            delete cleanedBindings[prevBmForTab];
+          }
+          const nextBindings = { ...cleanedBindings, [bookmarkId]: newBinding };
           const nextByTab = { ...byTab, [currentTab.id]: bookmarkId };
           await chrome.storage.session.set({
             bindingsByBookmarkId: nextBindings,
@@ -2400,6 +2771,9 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
       e.preventDefault();
       return;
     }
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      return;
+    }
 
     if (
       e.key === 'ArrowRight' &&
@@ -2433,7 +2807,9 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
     }
 
     const selectedItem =
-      selectedIndex >= 0 && selectedIndex < suggestions.length
+      areSuggestionsFresh &&
+      selectedIndex >= 0 &&
+      selectedIndex < suggestions.length
         ? suggestions[selectedIndex]
         : null;
     const autocompleteTarget =
@@ -2494,16 +2870,23 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         }
         return;
       }
-      const isDebouncePending = activeQuery.trim() !== query.trim();
-      if (!isDebouncePending && selectedIndex >= 0 && selectedIndex < suggestions.length) {
+      if (
+        areSuggestionsFresh &&
+        selectedIndex >= 0 &&
+        selectedIndex < suggestions.length
+      ) {
         handleSelect(suggestions[selectedIndex]);
       } else if (activeSiteEngine) {
         openBookmarkOrUrl(buildSiteSearchUrl(activeSiteEngine, query));
       } else if (
-        query.trim() &&
-        !query.trim().startsWith('>') &&
-        !/^(theme|palette):/i.test(query.trim())
+        query.trim().startsWith('>') ||
+        /^(theme|palette):/i.test(query.trim())
       ) {
+        const matchedCmds = filterActionCommands(getActionCommands(), query.trim());
+        if (matchedCmds.length > 0) {
+          handleSelect(matchedCmds[0]);
+        }
+      } else if (query.trim()) {
         if (isLikelyUrl(query.trim())) {
           openBookmarkOrUrl(formatNavigationUrl(query));
         } else {
@@ -2743,7 +3126,25 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
                     role="button"
                     tabIndex={0}
                     onClick={() => handleSelect(item)}
-                    onMouseEnter={() => setSelectedIndex(index)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleSelect(item);
+                      }
+                    }}
+                    onMouseMove={(e) => {
+                      const prev = lastPointerPosRef.current;
+                      if (
+                        !prev ||
+                        prev.x !== e.clientX ||
+                        prev.y !== e.clientY
+                      ) {
+                        lastPointerPosRef.current = { x: e.clientX, y: e.clientY };
+                        if (selectedIndex !== index) {
+                          setSelectedIndex(index);
+                        }
+                      }
+                    }}
                     className={`flex items-center justify-between px-3 py-2.5 rounded-xl cursor-pointer transition-colors duration-75 outline-none ${
                       isSelected
                         ? 'theme-active-card text-zinc-950 dark:text-white'

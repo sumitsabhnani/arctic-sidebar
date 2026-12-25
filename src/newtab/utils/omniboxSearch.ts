@@ -179,8 +179,13 @@ export function parseUrlAnatomy(rawUrl: string): UrlAnatomy {
 
   const isIpOrLocal =
     cleanHost === 'localhost' ||
+    cleanHost.startsWith('[') ||
+    !cleanHost.includes('.') ||
     /^\d{1,3}(\.\d{1,3}){3}$/.test(cleanHost) ||
-    cleanHost.endsWith('.local');
+    cleanHost.endsWith('.local') ||
+    cleanHost.endsWith('.lan') ||
+    cleanHost.endsWith('.internal') ||
+    cleanHost.endsWith('.test');
 
   let registrableDomain = cleanHost;
   let registrableLabel = cleanHost;
@@ -268,8 +273,10 @@ export function parseUrlAnatomy(rawUrl: string): UrlAnatomy {
     !hasNonTrivialHash;
 
   const port = parsed.port ? `:${parsed.port}` : '';
-  const proto =
-    parsed.protocol === 'http:' && isIpOrLocal ? 'http:' : 'https:';
+  const preserveHttp =
+    parsed.protocol === 'http:' &&
+    (isIpOrLocal || Boolean(parsed.port && parsed.port !== '443'));
+  const proto = preserveHttp ? 'http:' : 'https:';
   const preferredOriginUrl = `${proto}//${hostname}${port}`;
 
   return {
@@ -345,7 +352,7 @@ export interface RankOmniboxOptions {
 function splitWords(text: string): string[] {
   return text
     .toLowerCase()
-    .split(/[^a-z0-9]+/)
+    .split(/[^\p{L}\p{N}]+/u)
     .filter(Boolean);
 }
 

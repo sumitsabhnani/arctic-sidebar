@@ -29,6 +29,7 @@ import {
   findMatchingUnboundTabForBookmark,
   getPersistedBindings,
   isArcticCommandTab,
+  isArcticNewTabStubUrl,
   reconcileTabsAndBookmarksState,
   removePersistedBindings,
   upsertPersistedBindings
@@ -78,13 +79,8 @@ export async function closeInactiveArcticCommandTabs(
     // Check if the currently active (or activated) tab is the transient newtab.html redirect stub (focus.js),
     // which spawns command.html with a higher tab ID
     const isRedirectStubTab = (tab?: chrome.tabs.Tab) => {
-      const rawUrl = (tab?.url || tab?.pendingUrl || '').trim().toLowerCase();
-      return (
-        rawUrl.startsWith('chrome://newtab') ||
-        rawUrl.startsWith('edge://newtab') ||
-        rawUrl === 'about:newtab' ||
-        rawUrl.includes('/newtab.html')
-      );
+      const rawUrl = (tab?.url || tab?.pendingUrl || '').trim();
+      return isArcticNewTabStubUrl(rawUrl);
     };
     const redirectAnchorTabId = isRedirectStubTab(currentActiveTab)
       ? (currentActiveTab?.id ?? activeTabId)

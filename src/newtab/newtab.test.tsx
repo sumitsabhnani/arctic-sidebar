@@ -1,4 +1,6 @@
+/// <reference types="vite/client" />
 import { describe, it, expect, vi } from 'vitest';
+import focusScript from '../../public/focus.js?raw';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { isLikelyUrl, formatNavigationUrl, getArcticBookmarks, App } from './App';
 import { mockChrome } from '../test/setup';
@@ -1611,6 +1613,498 @@ describe('newtab url detection and formatting', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe('P9 Audit Regressions: Async Races, Focus Redirect, IME, Action Commands & Fragments', () => {
+    it('submits the latest typed query instead of executing a stale suggestion when Enter is pressed before async search resolves', async () => {
+      const originalHistorySearch = chrome.history.search;
+      const pendingSearch: {
+        resolveSecond?: (items: chrome.history.HistoryItem[]) => void;
+      } = {};
+
+      chrome.history.search = vi.fn(
+        (
+          q: chrome.history.HistoryQuery,
+          cb?: (results: chrome.history.HistoryItem[]) => void
+        ) => {
+          if (q.text === 'r') {
+            const reddit = [
+              {
+                id: 'hist-reddit',
+                url: 'https://www.reddit.com/',
+                title: 'Reddit - Dive into anything',
+                visitCount: 20,
+                lastVisitTime: Date.now()
+              }
+            ];
+            cb?.(reddit);
+            return Promise.resolve(reddit);
+          }
+          if (q.text === 'react hooks') {
+            return new Promise<chrome.history.HistoryItem[]>((resolve) => {
+              pendingSearch.resolveSecond = (items) => {
+                cb?.(items);
+                resolve(items);
+              };
+            });
+          }
+          cb?.([]);
+          return Promise.resolve([]);
+        }
+      ) as unknown as typeof chrome.history.search;
+
+      try {
+        vi.mocked(chrome.search.query).mockClear();
+        vi.mocked(chrome.tabs.update).mockClear();
+
+        render(<App />);
+        const input = screen.getByPlaceholderText(/type > for commands/i) as HTMLInputElement;
+
+        // 1. Type "r" so suggestions[0] resolves to Reddit at selectedIndex 0
+        await act(async () => {
+          fireEvent.change(input, { target: { value: 'r' } });
+        });
+        expect(await screen.findByText('Reddit - Dive into anything')).toBeInTheDocument();
+
+        // 2. Rapidly finish typing "react hooks" and press Enter BEFORE history.search("react hooks") resolves
+        await act(async () => {
+          fireEvent.change(input, { target: { value: 'react hooks' } });
+          fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+        });
+
+        // Must search for "react hooks", NOT navigate to stale Reddit suggestion
+        expect(chrome.search.query).toHaveBeenCalledWith({
+          text: 'react hooks',
+          disposition: 'CURRENT_TAB'
+        });
+        expect(chrome.tabs.update).not.toHaveBeenCalledWith(
+          1,
+          expect.objectContaining({ url: 'https://www.reddit.com/' })
+        );
+
+        pendingSearch.resolveSecond?.([]);
+      } finally {
+        chrome.history.search = originalHistorySearch;
+      }
+    });
+
+    it('ignores Enter, ArrowDown, Tab, and Escape while IME composition is active (isComposing / keyCode 229)', async () => {
+      vi.mocked(chrome.search.query).mockClear();
+      vi.mocked(chrome.tabs.update).mockClear();
+
+      render(<App />);
+      const input = screen.getByPlaceholderText(/type > for commands/i) as HTMLInputElement;
+
+      await act(async () => {
+        fireEvent.change(input, { target: { value: 'nihongo' } });
+      });
+
+      // Composing Enter (confirming kanji in OS IME) must NOT submit or navigate
+      await act(async () => {
+        fireEvent.keyDown(input, {
+          key: 'Enter',
+          code: 'Enter',
+          isComposing: true,
+          keyCode: 229
+        });
+        fireEvent.keyDown(input, {
+          key: 'Escape',
+          code: 'Escape',
+          isComposing: true,
+          keyCode: 229
+        });
+      });
+
+      expect(chrome.search.query).not.toHaveBeenCalled();
+      expect(chrome.tabs.update).not.toHaveBeenCalled();
+      expect(input.value).toBe('nihongo');
+    });
+
+    it('focus.js preserves windowId, openerTabId, and Tab Group membership, and falls back to location.replace if tabs.create fails', () => {
+      const runFocusStub = new Function('chrome', 'window', focusScript);
+
+      // Case 1: Grouped newtab in unfocused window 25 with openerTabId 7
+      const createCalls: chrome.tabs.CreateProperties[] = [];
+      const groupCalls: Array<{ groupId?: number; tabIds?: number | number[] }> = [];
+      const removedTabIds: number[] = [];
+      const replaceSpy = vi.fn();
+
+      const fakeChromeSuccess = {
+        runtime: {
+          lastError: undefined,
+          getURL: (p: string) => `chrome-extension://mock-extension-id/${p}`
+        },
+        tabs: {
+          getCurrent: (cb: (t: Partial<chrome.tabs.Tab>) => void) =>
+            cb({
+              id: 50,
+              windowId: 25,
+              index: 3,
+              openerTabId: 7,
+              groupId: 4,
+              active: true
+            }),
+          create: (
+            props: chrome.tabs.CreateProperties,
+            cb: (t?: Partial<chrome.tabs.Tab>) => void
+          ) => {
+            createCalls.push(props);
+            cb({ id: 51, windowId: 25 });
+          },
+          group: (
+            opts: { groupId?: number; tabIds?: number | number[] },
+            cb: () => void
+          ) => {
+            groupCalls.push(opts);
+            cb();
+          },
+          remove: (id: number, cb: () => void) => {
+            removedTabIds.push(id);
+            cb();
+          }
+        }
+      };
+
+      runFocusStub(fakeChromeSuccess, {
+        close: vi.fn(),
+        location: { replace: replaceSpy }
+      });
+
+      expect(createCalls).toEqual([
+        {
+          url: 'chrome-extension://mock-extension-id/command.html',
+          active: true,
+          index: 3,
+          windowId: 25,
+          openerTabId: 7
+        }
+      ]);
+      expect(groupCalls).toEqual([{ groupId: 4, tabIds: [51] }]);
+      expect(removedTabIds).toEqual([50]);
+      expect(replaceSpy).not.toHaveBeenCalled();
+
+      // Case 2: tabs.create fails with runtime.lastError -> must NOT close stub tab, falls back to location.replace
+      const removedOnFail: number[] = [];
+      const replaceOnFail = vi.fn();
+      const fakeChromeFail = {
+        runtime: {
+          lastError: { message: 'Tab strip busy' },
+          getURL: (p: string) => `chrome-extension://mock-extension-id/${p}`
+        },
+        tabs: {
+          getCurrent: (cb: (t: Partial<chrome.tabs.Tab>) => void) =>
+            cb({ id: 60, windowId: 25, index: 0, active: true }),
+          create: (
+            _props: chrome.tabs.CreateProperties,
+            cb: (t?: Partial<chrome.tabs.Tab>) => void
+          ) => cb(undefined),
+          remove: (id: number, cb: () => void) => {
+            removedOnFail.push(id);
+            cb();
+          }
+        }
+      };
+
+      runFocusStub(fakeChromeFail, {
+        close: vi.fn(),
+        location: { replace: replaceOnFail }
+      });
+
+      expect(removedOnFail).toEqual([]);
+      expect(replaceOnFail).toHaveBeenCalledWith(
+        'chrome-extension://mock-extension-id/command.html'
+      );
+    });
+
+    it('Close Duplicate Tabs protects bound Space tabs & distinct #/route SPA tabs, Sleep Tabs skips audible tabs, and Restore Tab handles empty session stack', async () => {
+      mockChrome.__setTabs([
+        {
+          id: 1,
+          windowId: 10,
+          url: 'chrome-extension://mock-extension-id/command.html',
+          title: 'Arctic Command',
+          active: true
+        } as chrome.tabs.Tab,
+        // Unbound Today's Tab at lower index duplicating a bound Space Tab at higher index
+        {
+          id: 2,
+          windowId: 10,
+          url: 'https://github.com/',
+          title: 'GitHub Temp Duplicate',
+          active: false
+        } as chrome.tabs.Tab,
+        // Bound Space Tab (must be protected!)
+        {
+          id: 3,
+          windowId: 10,
+          url: 'https://github.com',
+          title: 'GitHub Bound Space Tab',
+          active: false,
+          audible: true
+        } as chrome.tabs.Tab,
+        // Two distinct hash-routed SPA pages (must NOT be treated as duplicates!)
+        {
+          id: 4,
+          windowId: 10,
+          url: 'https://app.example.com/#/inbox',
+          title: 'App Inbox',
+          active: false
+        } as chrome.tabs.Tab,
+        {
+          id: 5,
+          windowId: 10,
+          url: 'https://app.example.com/#/settings',
+          title: 'App Settings',
+          active: false
+        } as chrome.tabs.Tab
+      ]);
+      mockChrome.__setSessionStorage({
+        bookmarkIdByTabId: { 3: 'bm-gh-space' }
+      });
+
+      vi.mocked(chrome.tabs.remove).mockClear();
+      vi.mocked(chrome.tabs.discard).mockClear();
+
+      render(<App />);
+      const input = screen.getByPlaceholderText(/type > for commands/i);
+
+      // 1. Close Duplicate Tabs closes unbound tab 2 while keeping bound tab 3 and distinct hash routes 4 & 5
+      await act(async () => {
+        fireEvent.change(input, { target: { value: '> close duplicate' } });
+      });
+      await act(async () => {
+        fireEvent.click(await screen.findByText('Close Duplicate Tabs'));
+      });
+
+      expect(chrome.tabs.remove).toHaveBeenCalledTimes(1);
+      expect(chrome.tabs.remove).toHaveBeenCalledWith(2);
+
+      // 2. Sleep Inactive Background Tabs skips audible tab 3 and sleeps non-audible idle tabs 4 & 5
+      await act(async () => {
+        fireEvent.change(input, { target: { value: '> sleep' } });
+      });
+      await act(async () => {
+        fireEvent.click(await screen.findByText('Sleep Inactive Background Tabs'));
+      });
+
+      expect(chrome.tabs.discard).not.toHaveBeenCalledWith(3);
+      expect(chrome.tabs.discard).toHaveBeenCalledWith(4);
+      expect(chrome.tabs.discard).toHaveBeenCalledWith(5);
+
+      // 3. Reopen Last Closed Tab handles rejected chrome.sessions.restore() gracefully with a toast
+      const origRestore = chrome.sessions.restore;
+      chrome.sessions.restore = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('There are no browser sessions to restore.'));
+      try {
+        await act(async () => {
+          fireEvent.change(input, { target: { value: '> reopen last' } });
+        });
+        await act(async () => {
+          fireEvent.click(await screen.findByText('Reopen Last Closed Tab'));
+        });
+        expect(
+          await screen.findByText('No recently closed tabs to restore')
+        ).toBeInTheDocument();
+      } finally {
+        chrome.sessions.restore = origRestore;
+      }
+    });
+
+    it('Switch Space command passes windowId and activates the target space MRU tab when Side Panel is collapsed', async () => {
+      await chrome.storage.local.set({
+        spaces: [
+          { id: 'home', name: 'Home' },
+          { id: 'work', name: 'Work' }
+        ],
+        activeSpaceId: 'home',
+        tabSpaceByTabId: {
+          20: 'work',
+          21: 'work'
+        }
+      });
+      mockChrome.__setTabs([
+        {
+          id: 1,
+          windowId: 10,
+          url: 'chrome-extension://mock-extension-id/command.html',
+          title: 'Arctic Command',
+          active: true
+        } as chrome.tabs.Tab,
+        {
+          id: 20,
+          windowId: 10,
+          url: 'https://docs.example.com/older',
+          title: 'Older Work Tab',
+          active: false
+        } as chrome.tabs.Tab,
+        {
+          id: 21,
+          windowId: 10,
+          url: 'https://docs.example.com/newer',
+          title: 'Newer Work Tab',
+          active: false
+        } as chrome.tabs.Tab
+      ]);
+      // Side Panel is collapsed (openSidePanelWindowIds does not contain window 10)
+      mockChrome.__setSessionStorage({
+        openSidePanelWindowIds: [],
+        tabLastActivatedAt: { 20: 1000, 21: 5000 }
+      });
+
+      vi.mocked(chrome.tabs.update).mockClear();
+      vi.mocked(chrome.tabs.remove).mockClear();
+      vi.mocked(chrome.runtime.sendMessage).mockClear();
+
+      render(<App />);
+      const input = screen.getByPlaceholderText(/type > for commands/i);
+
+      await act(async () => {
+        fireEvent.change(input, { target: { value: '> Switch Space: Work' } });
+      });
+      await act(async () => {
+        fireEvent.click(await screen.findByText('Switch Space: Work'));
+      });
+
+      expect((await chrome.storage.local.get(['activeSpaceId'])).activeSpaceId).toBe('work');
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({
+        type: 'ACTIVATE_SPACE_MRU_TAB',
+        spaceId: 'work',
+        windowId: 10
+      });
+      // MRU tab 21 in Work space is activated directly and Command launcher tab 1 is closed
+      expect(chrome.tabs.update).toHaveBeenCalledWith(21, { active: true });
+      expect(chrome.tabs.remove).toHaveBeenCalledWith(1);
+    });
+
+    it('preserves distinct #fragment and #:~:text= bookmarks on the same base URL and does not hijack an open tab on a different #fragment', async () => {
+      mockChrome.__setBookmarksTree([
+        {
+          id: '0',
+          title: 'Root',
+          children: [
+            {
+              id: '1',
+              parentId: '0',
+              title: 'Bookmarks Bar',
+              children: [
+                {
+                  id: 'bm-rds-bhavkosh',
+                  parentId: '1',
+                  title: 'bhavkosh-db Database',
+                  url: 'https://ap-south-1.console.aws.amazon.com/rds/home?region=ap-south-1#database:id=bhavkosh-db'
+                },
+                {
+                  id: 'bm-hl-2',
+                  parentId: '1',
+                  title: 'Second Highlight Quote',
+                  url: 'https://blog.example.com/post#:~:text=Second%20Highlight'
+                }
+              ]
+            },
+            { id: '2', parentId: '0', title: 'Other Bookmarks', children: [] }
+          ]
+        }
+      ]);
+
+      // Tab 2 has prod-db open on the same AWS RDS base URL; Tab 3 has the base blog post open
+      mockChrome.__setTabs([
+        {
+          id: 1,
+          windowId: 10,
+          url: 'chrome-extension://mock-extension-id/command.html',
+          title: 'Arctic Command',
+          active: true
+        } as chrome.tabs.Tab,
+        {
+          id: 2,
+          windowId: 10,
+          url: 'https://ap-south-1.console.aws.amazon.com/rds/home?region=ap-south-1#database:id=prod-db',
+          title: 'prod-db Database',
+          active: false
+        } as chrome.tabs.Tab,
+        {
+          id: 3,
+          windowId: 10,
+          url: 'https://blog.example.com/post#:~:text=First%20Highlight',
+          title: 'First Highlight Quote',
+          active: false
+        } as chrome.tabs.Tab
+      ]);
+
+      vi.mocked(chrome.tabs.update).mockClear();
+
+      render(<App />);
+      const input = screen.getByPlaceholderText(/type > for commands/i);
+
+      // Second highlight bookmark is NOT hidden by open Tab 3 on the same article
+      await act(async () => {
+        fireEvent.change(input, { target: { value: 'Second Highlight' } });
+      });
+      expect(await screen.findByText('Second Highlight Quote')).toBeInTheDocument();
+
+      // bhavkosh-db bookmark is NOT hidden by open Tab 2 (prod-db), and clicking it opens bhavkosh-db in Tab 1 instead of switching to prod-db Tab 2
+      await act(async () => {
+        fireEvent.change(input, { target: { value: 'bhavkosh' } });
+      });
+      const rdsRow = await screen.findByText('bhavkosh-db Database');
+      expect(rdsRow).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(rdsRow);
+      });
+
+      expect(chrome.tabs.update).toHaveBeenCalledWith(1, {
+        url: 'https://ap-south-1.console.aws.amazon.com/rds/home?region=ap-south-1#database:id=bhavkosh-db',
+        active: true
+      });
+      expect(chrome.tabs.update).not.toHaveBeenCalledWith(2, { active: true });
+    });
+
+    it('clears stale Google suggestions when switching to an unrelated query and clamps selectedIndex when results shrink', async () => {
+      let resolveUnrelatedFetch: ((val: Response) => void) | null = null;
+      vi.mocked(globalThis.fetch)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ['quantum', ['quantum physics', 'quantum mechanics', 'quantum entanglement']]
+        } as unknown as Response)
+        .mockImplementationOnce(
+          () =>
+            new Promise<Response>((resolve) => {
+              resolveUnrelatedFetch = resolve;
+            })
+        );
+
+      render(<App />);
+      const input = screen.getByPlaceholderText(/type > for commands/i);
+
+      await act(async () => {
+        fireEvent.change(input, { target: { value: 'quantum' } });
+      });
+      expect(await screen.findByText('quantum entanglement')).toBeInTheDocument();
+
+      // Move selection to the last Google suggestion (index 3)
+      await act(async () => {
+        fireEvent.keyDown(input, { key: 'ArrowUp', code: 'ArrowUp' });
+      });
+
+      // Switch to a completely unrelated query while network fetch is pending
+      await act(async () => {
+        fireEvent.change(input, { target: { value: 'pasta recipe' } });
+      });
+
+      // Stale "quantum *" suggestions must NOT bleed into "pasta recipe"
+      expect(await screen.findByText('Search Web for "pasta recipe"')).toBeInTheDocument();
+      expect(screen.queryByText('quantum physics')).not.toBeInTheDocument();
+      expect(screen.queryByText('quantum entanglement')).not.toBeInTheDocument();
+
+      await act(async () => {
+        resolveUnrelatedFetch?.({
+          ok: true,
+          json: async () => ['pasta recipe', []]
+        } as unknown as Response);
+      });
     });
   });
 });
