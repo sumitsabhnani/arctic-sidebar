@@ -5,7 +5,8 @@ import {
   getGhostAutocomplete,
   buildSiteSearchUrl,
   doesUrlMatchEngineDomain,
-  inferRegionalSiteDomains
+  inferRegionalSiteDomains,
+  sanitizeSiteSearchEngines
 } from './siteSearch';
 import type { SiteSearchEngine } from '../../types';
 
@@ -49,8 +50,67 @@ describe('siteSearch utilities', () => {
 
       const mdn = DEFAULT_SITE_SEARCH_ENGINES.find((e) => e.id === 'mdn')!;
       expect(getGhostAutocomplete('dev', mdn)).toBe('eloper.mozilla.org');
+      expect(getGhostAutocomplete('mdn', mdn)).toBe('');
       expect(getGhostAutocomplete('yt', yt)).toBe('');
       expect(getGhostAutocomplete('you ', yt)).toBe('');
+
+      // Multi-word display names (Stack Overflow, Hacker News) complete to single-token shortcuts
+      // so accepting ghost text with ArrowRight keeps findMatchingSiteEngine matched
+      const stack = DEFAULT_SITE_SEARCH_ENGINES.find((e) => e.id === 'stackoverflow')!;
+      const stackSuffix = getGhostAutocomplete('stack', stack);
+      expect(stackSuffix).toBe('overflow');
+      expect(findMatchingSiteEngine(`stack${stackSuffix}`)?.id).toBe('stackoverflow');
+
+      const hn = DEFAULT_SITE_SEARCH_ENGINES.find((e) => e.id === 'hackernews')!;
+      const hnSuffix = getGhostAutocomplete('hacker', hn);
+      expect(hnSuffix).toBe('news');
+      expect(findMatchingSiteEngine(`hacker${hnSuffix}`)?.id).toBe('hackernews');
+    });
+  });
+
+  describe('sanitizeSiteSearchEngines', () => {
+    it('filters malformed runtime storage payloads and blocks javascript:/data: templates', () => {
+      const raw = [
+        null,
+        { id: 'broken-missing-fields', name: 'Broken' },
+        {
+          id: 'xss',
+          name: 'XSS',
+          domain: 'evil.example.com',
+          shortcut: 'xss',
+          searchUrlTemplate: 'javascript:alert(%s)'
+        },
+        {
+          id: 'jira',
+          name: 'Jira Cloud',
+          domain: 'https://www.acme.atlassian.net/jira',
+          shortcut: 'jira',
+          aliases: ['jc', '', 42],
+          searchUrlTemplate: 'https://acme.atlassian.net/secure/QuickSearch.jspa?searchString=%s'
+        }
+      ];
+
+      const clean = sanitizeSiteSearchEngines(raw);
+      expect(clean).toHaveLength(1);
+      expect(clean[0]).toEqual({
+        id: 'jira',
+        name: 'Jira Cloud',
+        domain: 'acme.atlassian.net',
+        shortcut: 'jira',
+        aliases: ['jc'],
+        searchUrlTemplate: 'https://acme.atlassian.net/secure/QuickSearch.jspa?searchString=%s'
+      });
+
+      // Passing unvalidated entries directly into findMatchingSiteEngine never throws
+      expect(() =>
+        findMatchingSiteEngine('jira', raw as unknown as SiteSearchEngine[])
+      ).not.toThrow();
+      expect(
+        findMatchingSiteEngine('jira', raw as unknown as SiteSearchEngine[])?.id
+      ).toBe('jira');
+      expect(
+        findMatchingSiteEngine('xss', raw as unknown as SiteSearchEngine[])
+      ).toBeNull();
     });
   });
 

@@ -12,27 +12,62 @@ export const PERSISTED_BINDINGS_STORAGE_KEY = 'persistedBindingsByBookmarkId';
 export const PERSISTED_BINDING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 export const PERSISTED_BINDINGS_MAX_ENTRIES = 500;
 
+function getOwnExtensionOriginPrefix(): string {
+  const extId =
+    typeof chrome !== 'undefined' && typeof chrome.runtime?.id === 'string'
+      ? chrome.runtime.id.trim().toLowerCase()
+      : '';
+  return extId ? `chrome-extension://${extId}/` : 'chrome-extension://';
+}
+
+function isOwnExtensionEntryUrl(rawUrl: string, entryNames: readonly string[]): boolean {
+  const u = rawUrl.trim().toLowerCase();
+  if (!u.startsWith('chrome-extension://')) return false;
+  const prefix = getOwnExtensionOriginPrefix();
+  if (!u.startsWith(prefix)) return false;
+
+  const withoutScheme = u.slice('chrome-extension://'.length);
+  const slashIdx = withoutScheme.indexOf('/');
+  if (slashIdx === -1) return false;
+  const pathWithQuery = withoutScheme.slice(slashIdx + 1);
+  const cleanPath = pathWithQuery.split(/[?#]/)[0].replace(/^\/+/, '');
+  return entryNames.includes(cleanPath);
+}
+
+export function isArcticNewTabStubUrl(rawUrl: string): boolean {
+  const u = rawUrl.trim().toLowerCase();
+  if (!u) return false;
+  return (
+    u.startsWith('chrome://newtab') ||
+    u.startsWith('chrome://new-tab-page') ||
+    u.startsWith('edge://newtab') ||
+    u === 'about:newtab' ||
+    isOwnExtensionEntryUrl(u, ['newtab.html'])
+  );
+}
+
 export function isArcticCommandTab(tab: chrome.tabs.Tab): boolean {
   const actualUrl = (tab.url || '').trim().toLowerCase();
   const pendingUrl = (tab.pendingUrl || '').trim().toLowerCase();
   const rawUrl = actualUrl || pendingUrl;
   const rawTitle = (tab.title || '').trim();
+  const ownOriginPrefix = getOwnExtensionOriginPrefix();
+  const ownOriginNoSlash = ownOriginPrefix.slice(0, -1);
 
   const isCommandOrNewTabUrl = (u: string) =>
-    u.startsWith('chrome://newtab') ||
-    u.startsWith('edge://newtab') ||
-    u === 'about:newtab' ||
-    u.includes('/newtab.html') ||
-    u.includes('/command.html');
+    isArcticNewTabStubUrl(u) || isOwnExtensionEntryUrl(u, ['command.html']);
 
   // If the tab is already navigating to a real non-newtab URL, it is no longer an empty Arctic Command tab
   if (pendingUrl && pendingUrl !== 'about:blank' && !isCommandOrNewTabUrl(pendingUrl)) {
     return false;
   }
 
-  // Once a tab has navigated to a real non-newtab URL, it is no longer an Arctic Command tab
+  // Once a tab has navigated to a real non-newtab URL (including other extension pages like settings.html), it is not an Arctic Command tab
   if (actualUrl && actualUrl !== 'about:blank' && !isCommandOrNewTabUrl(actualUrl)) {
-    if (rawTitle === 'Arctic Command' && actualUrl.startsWith('chrome-extension://')) {
+    if (
+      rawTitle === 'Arctic Command' &&
+      (actualUrl === ownOriginPrefix || actualUrl === ownOriginNoSlash)
+    ) {
       return true;
     }
     return false;
@@ -44,7 +79,10 @@ export function isArcticCommandTab(tab: chrome.tabs.Tab): boolean {
 
   if (
     rawTitle === 'Arctic Command' &&
-    (!rawUrl || rawUrl === 'about:blank' || rawUrl.startsWith('chrome-extension://'))
+    (!rawUrl ||
+      rawUrl === 'about:blank' ||
+      rawUrl === ownOriginPrefix ||
+      rawUrl === ownOriginNoSlash)
   ) {
     return true;
   }

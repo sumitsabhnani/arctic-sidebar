@@ -330,6 +330,50 @@ function buildEffectiveDefaultEngines(
   });
 }
 
+const DANGEROUS_SCHEME_RE = /^(javascript|data|vbscript|blob):/i;
+
+export function sanitizeSiteSearchEngines(raw: unknown): SiteSearchEngine[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: SiteSearchEngine[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as Record<string, unknown>;
+    const id = typeof candidate.id === 'string' ? candidate.id.trim() : '';
+    const name = typeof candidate.name === 'string' ? candidate.name.trim() : '';
+    const rawDomain = typeof candidate.domain === 'string' ? candidate.domain.trim() : '';
+    const shortcut = typeof candidate.shortcut === 'string' ? candidate.shortcut.trim() : '';
+    const searchUrlTemplate =
+      typeof candidate.searchUrlTemplate === 'string' ? candidate.searchUrlTemplate.trim() : '';
+    if (!id || !name || !rawDomain || !shortcut || !searchUrlTemplate) continue;
+    if (
+      DANGEROUS_SCHEME_RE.test(rawDomain) ||
+      DANGEROUS_SCHEME_RE.test(searchUrlTemplate) ||
+      !/^https?:\/\//i.test(searchUrlTemplate)
+    ) {
+      continue;
+    }
+    const cleanDomain = rawDomain
+      .replace(/^https?:\/\/(www\.)?/i, '')
+      .replace(/\/.*$/, '')
+      .trim();
+    if (!cleanDomain) continue;
+    const aliases = Array.isArray(candidate.aliases)
+      ? candidate.aliases
+          .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+          .map((a) => a.trim())
+      : undefined;
+    valid.push({
+      id,
+      name,
+      domain: cleanDomain,
+      shortcut,
+      ...(aliases && aliases.length > 0 ? { aliases } : {}),
+      searchUrlTemplate
+    });
+  }
+  return valid;
+}
+
 /**
  * Finds the best matching site search engine when the user types a single token
  * in the command bar (e.g. "you" -> YouTube, "gh" -> GitHub, "amazon" -> Amazon.de).
@@ -350,11 +394,15 @@ export function findMatchingSiteEngine(
     return null;
   }
 
+  const safeCustomEngines = sanitizeSiteSearchEngines(customEngines);
   const defaultEngines = buildEffectiveDefaultEngines(regionalPrefs);
-  const allEngines = [...customEngines, ...defaultEngines];
+  const allEngines = [...safeCustomEngines, ...defaultEngines];
 
   // 0. Explicit regional domain typed by user (e.g. "amazon.com" or "amazon.co.uk")
-  if (AMAZON_REGIONAL_DOMAINS.has(clean) && !customEngines.some((e) => e.domain.toLowerCase() === clean)) {
+  if (
+    AMAZON_REGIONAL_DOMAINS.has(clean) &&
+    !safeCustomEngines.some((e) => e.domain.toLowerCase() === clean)
+  ) {
     return {
       id: 'amazon',
       name: formatRegionalBrandName('Amazon', clean, 'amazon.com'),
@@ -364,7 +412,10 @@ export function findMatchingSiteEngine(
       searchUrlTemplate: `https://www.${clean}/s?k=%s`
     };
   }
-  if (GOOGLE_REGIONAL_DOMAINS.has(clean) && !customEngines.some((e) => e.domain.toLowerCase() === clean)) {
+  if (
+    GOOGLE_REGIONAL_DOMAINS.has(clean) &&
+    !safeCustomEngines.some((e) => e.domain.toLowerCase() === clean)
+  ) {
     return {
       id: 'google',
       name: formatRegionalBrandName('Google', clean, 'google.com'),
@@ -426,24 +477,36 @@ export function getGhostAutocomplete(
   }
 
   const lowerInput = input.toLowerCase();
-  const lowerName = engine.name.toLowerCase();
-  const lowerShortcut = engine.shortcut.toLowerCase();
-  const lowerDomain = engine.domain.toLowerCase();
+  const lowerName = (engine.name || '').toLowerCase();
+  const lowerShortcut = (engine.shortcut || '').toLowerCase();
+  const lowerDomain = (engine.domain || '').toLowerCase();
 
-  if (lowerName.startsWith(lowerInput) && lowerName.length > lowerInput.length) {
+  // Only autocomplete from engine.name when it is a single token without spaces;
+  // otherwise accepting a multi-word suffix (e.g. "Stack Overflow" -> " overflow")
+  // introduces whitespace that immediately invalidates single-token site matching.
+  if (
+    !/\s/.test(engine.name) &&
+    lowerName.startsWith(lowerInput) &&
+    lowerName.length > lowerInput.length
+  ) {
     const suffix = engine.name.slice(input.length);
     return input[0] === input[0].toLowerCase() ? suffix.toLowerCase() : suffix;
   }
 
   if (
+    !/\s/.test(engine.shortcut) &&
     lowerShortcut.startsWith(lowerInput) &&
     lowerShortcut.length > lowerInput.length
   ) {
-    return lowerShortcut.slice(input.length);
+    return engine.shortcut.slice(input.length);
   }
 
-  if (lowerDomain.startsWith(lowerInput) && lowerDomain.length > lowerInput.length) {
-    return lowerDomain.slice(input.length);
+  if (
+    !/\s/.test(engine.domain) &&
+    lowerDomain.startsWith(lowerInput) &&
+    lowerDomain.length > lowerInput.length
+  ) {
+    return engine.domain.slice(input.length);
   }
 
   return '';
@@ -457,14 +520,22 @@ export function buildSiteSearchUrl(
   searchTerm: string
 ): string {
   const trimmed = searchTerm.trim();
+  const rawDomain = (engine.domain || '').trim();
   if (!trimmed) {
-    return `https://${engine.domain}`;
+    if (/^https?:\/\//i.test(rawDomain)) {
+      return rawDomain;
+    }
+    return `https://${rawDomain.replace(/^\/+/, '')}`;
   }
   const encoded = encodeURIComponent(trimmed);
-  if (engine.searchUrlTemplate.includes('%s')) {
-    return engine.searchUrlTemplate.replace(/%s/g, encoded);
+  const template = (engine.searchUrlTemplate || '').trim();
+  if (!template || DANGEROUS_SCHEME_RE.test(template)) {
+    return `https://www.google.com/search?q=${encoded}`;
   }
-  return `${engine.searchUrlTemplate}${encoded}`;
+  if (template.includes('%s')) {
+    return template.replace(/%s/g, encoded);
+  }
+  return `${template}${encoded}`;
 }
 
 /**

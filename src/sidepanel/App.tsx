@@ -448,6 +448,7 @@ export const App: React.FC = () => {
     const handleRuntimeMessage = (message: {
       type?: string;
       spaceId?: string;
+      windowId?: number;
       revealTabId?: number;
       revealBookmarkId?: string;
     }) => {
@@ -456,6 +457,13 @@ export const App: React.FC = () => {
         message.type === 'ACTIVATE_SPACE_MRU_TAB' &&
         typeof message.spaceId === 'string'
       ) {
+        if (
+          typeof message.windowId === 'number' &&
+          typeof sidePanelWindowIdRef.current === 'number' &&
+          message.windowId !== sidePanelWindowIdRef.current
+        ) {
+          return;
+        }
         void activateSpaceMruTabRef.current?.(message.spaceId);
       }
       if (

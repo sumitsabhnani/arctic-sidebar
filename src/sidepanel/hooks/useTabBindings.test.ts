@@ -2612,4 +2612,55 @@ describe('useTabBindings hook', () => {
       (mockChrome.__getSessionStorage().bookmarkIdByTabId as Record<number, string>)[88]
     ).toBeUndefined();
   });
+
+  it('never closes legitimate external web tabs ending in /command.html or /newtab.html or other extensions pages', async () => {
+    mockChrome.__setTabs([
+      {
+        id: 10,
+        windowId: 10,
+        url: 'https://github.com',
+        title: 'GitHub',
+        active: true
+      } as chrome.tabs.Tab,
+      {
+        id: 11,
+        windowId: 10,
+        url: 'https://docs.python.org/3/library/command.html',
+        title: 'command — Python Docs',
+        active: false
+      } as chrome.tabs.Tab,
+      {
+        id: 12,
+        windowId: 10,
+        url: 'https://example.com/blog/newtab.html',
+        title: 'Custom New Tab Tutorial',
+        active: false
+      } as chrome.tabs.Tab,
+      {
+        id: 13,
+        windowId: 10,
+        url: 'chrome-extension://other-ext-id/command.html',
+        title: 'Other Extension',
+        active: false
+      } as chrome.tabs.Tab,
+      {
+        id: 14,
+        windowId: 10,
+        url: 'chrome-extension://mock-extension-id/settings.html',
+        title: 'Arctic Command',
+        active: false
+      } as chrome.tabs.Tab,
+      {
+        id: 15,
+        windowId: 10,
+        url: 'chrome-extension://mock-extension-id/command.html',
+        title: 'Arctic Command',
+        active: false
+      } as chrome.tabs.Tab
+    ]);
+
+    const closed = await closeInactiveArcticCommandTabs(10, 10, {});
+    expect(closed).toEqual([15]);
+    expect(mockChrome.__getTabs().map((t) => t.id)).toEqual([10, 11, 12, 13, 14]);
+  });
 });

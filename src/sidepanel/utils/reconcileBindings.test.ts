@@ -58,6 +58,34 @@ describe('reconcileBindings utilities', () => {
           title: 'Linear'
         } as chrome.tabs.Tab)
       ).toBe(false);
+
+      // Legitimate external web pages containing /command.html or /newtab.html must NEVER be treated as Arctic Command tabs
+      expect(
+        isArcticCommandTab({
+          url: 'https://docs.python.org/3/library/command.html',
+          title: 'command — Python documentation'
+        } as chrome.tabs.Tab)
+      ).toBe(false);
+      expect(
+        isArcticCommandTab({
+          url: 'https://example.com/guide/newtab.html?from=/command.html',
+          title: 'Arctic Command'
+        } as chrome.tabs.Tab)
+      ).toBe(false);
+
+      // Other extensions' newtab/command pages and Arctic's own settings.html must NEVER be treated as empty Command tabs
+      expect(
+        isArcticCommandTab({
+          url: 'chrome-extension://other-extension-id/command.html',
+          title: 'Command'
+        } as chrome.tabs.Tab)
+      ).toBe(false);
+      expect(
+        isArcticCommandTab({
+          url: 'chrome-extension://mock-extension-id/settings.html#shortcuts',
+          title: 'Arctic Command'
+        } as chrome.tabs.Tab)
+      ).toBe(false);
     });
   });
 
