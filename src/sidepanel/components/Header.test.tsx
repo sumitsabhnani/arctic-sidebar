@@ -340,4 +340,19 @@ describe('Header component', () => {
     fireEvent(backBtn, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
     expect(onGoBackInNewTab).toHaveBeenCalledTimes(2);
   });
+
+  it('displays and copies valid external web URLs ending in /command.html or /newtab.html without misclassifying them as internal New Tab pages', () => {
+    const githubCommandUrl = 'https://github.com/org/arctic-sidebar/blob/main/command.html';
+    const { container } = render(<Header {...defaultProps} activeTabUrl={githubCommandUrl} />);
+
+    expect(
+      screen.getByText('github.com/org/arctic-sidebar/blob/main/command.html')
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Search or enter URL...')).not.toBeInTheDocument();
+
+    const copyBtn = container.querySelector('[data-tooltip="Copy URL"]') as HTMLButtonElement;
+    expect(copyBtn.disabled).toBe(false);
+    fireEvent.click(copyBtn);
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(githubCommandUrl);
+  });
 });

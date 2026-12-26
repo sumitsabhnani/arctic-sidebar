@@ -14,6 +14,9 @@ import {
 import { getCachedFaviconEntryByKey, getFaviconCacheKey } from '../utils/faviconStore';
 import { getEffectiveTabUrl, isFileUrl } from '../utils/url';
 import {
+  isSafeFaviconDataUrl,
+  resolveUrlEditorSubmission,
+  sanitizeUrlEditorDraft,
   sanitizeUrlEditorInput,
   type UrlEditorEventMessage,
   type UrlEditorMode,
@@ -39,6 +42,7 @@ export interface OpenUrlEditorDescriptor {
 interface RemoteOverlaySession {
   sessionId: string;
   tabId: number;
+  windowId?: number;
   isCommandTab: boolean;
   request: UrlEditorRequest;
   proxyActive: boolean;
@@ -75,6 +79,13 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
   sidebarRequestRef.current = sidebarRequest;
   const proxyTextareaRef = useRef<HTMLTextAreaElement>(null);
   const seqRef = useRef(1);
+  const openAttemptSeqRef = useRef(0);
+  const lastSyncedPayloadRef = useRef<{
+    sessionId: string;
+    value: string;
+    selectionStart: number;
+    selectionEnd: number;
+  } | null>(null);
 
   const isUrlEditorOpen = Boolean(sidebarRequest || remoteSession);
 
@@ -102,10 +113,9 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
       const cleanInitial = sanitizeUrlEditorInput(desc.initialUrl);
       const favKey = cleanInitial ? getFaviconCacheKey(cleanInitial) : '';
       const cachedFav = favKey ? getCachedFaviconEntryByKey(favKey) : undefined;
-      const faviconDataUrl =
-        cachedFav?.dataUrl && cachedFav.dataUrl.startsWith('data:image/')
-          ? cachedFav.dataUrl
-          : undefined;
+      const faviconDataUrl = isSafeFaviconDataUrl(cachedFav?.dataUrl)
+        ? cachedFav!.dataUrl.trim()
+        : undefined;
 
       return {
         sessionId: `url-edit-${Date.now()}-${seqRef.current++}`,
@@ -186,6 +196,9 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
     (session: RemoteOverlaySession | null) => {
       if (!session) return;
       submitHandlerBySessionRef.current.delete(session.sessionId);
+      if (lastSyncedPayloadRef.current?.sessionId === session.sessionId) {
+        lastSyncedPayloadRef.current = null;
+      }
       setRemoteSession((prev) => (prev?.sessionId === session.sessionId ? null : prev));
       void sendMessageToRemoteTarget(session.tabId, session.isCommandTab, {
         type: 'ARCTIC_CLOSE_URL_EDITOR',
@@ -199,15 +212,55 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
     async (
       tab: chrome.tabs.Tab,
       request: UrlEditorRequest,
-      initialDraft?: { value: string; selectionStart: number; selectionEnd: number }
+      initialDraft?: { value: string; selectionStart: number; selectionEnd: number },
+      isStaleAttempt?: () => boolean
     ): Promise<boolean> => {
       if (typeof tab.id !== 'number' || tab.discarded) return false;
       const tabId = tab.id;
+      const windowId = typeof tab.windowId === 'number' ? tab.windowId : undefined;
       const effectiveUrl = getEffectiveTabUrl(tab) || tab.url || '';
 
-      const effectiveReq: UrlEditorRequest = initialDraft
-        ? { ...request, initialUrl: sanitizeUrlEditorInput(initialDraft.value) }
+      const cleanDraft = initialDraft
+        ? sanitizeUrlEditorDraft(
+            initialDraft.value,
+            initialDraft.selectionStart,
+            initialDraft.selectionEnd
+          )
+        : null;
+
+      const effectiveReq: UrlEditorRequest = cleanDraft
+        ? { ...request, initialUrl: cleanDraft.value }
         : request;
+
+      const commitOpenedSession = (isCommandTab: boolean, tabHasFocus: boolean): boolean => {
+        if (isStaleAttempt?.()) {
+          void sendMessageToRemoteTarget(tabId, isCommandTab, {
+            type: 'ARCTIC_CLOSE_URL_EDITOR',
+            sessionId: effectiveReq.sessionId
+          });
+          return false;
+        }
+        const val = effectiveReq.initialUrl;
+        const start = cleanDraft
+          ? cleanDraft.selectionStart
+          : effectiveReq.selectAllOnOpen
+          ? 0
+          : val.length;
+        const end = cleanDraft ? cleanDraft.selectionEnd : val.length;
+        lastSyncedPayloadRef.current = null;
+        setRemoteSession({
+          sessionId: effectiveReq.sessionId,
+          tabId,
+          windowId,
+          isCommandTab,
+          request: effectiveReq,
+          proxyActive: !tabHasFocus,
+          value: val,
+          selectionStart: start,
+          selectionEnd: end
+        });
+        return true;
+      };
 
       // Case 1: Active tab is Arctic's own command.html page
       if (isArcticCommandTab(tab)) {
@@ -217,32 +270,17 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
           { type: 'ARCTIC_OPEN_URL_EDITOR', request: effectiveReq }
         );
         if (res?.ok) {
-          const val = effectiveReq.initialUrl;
-          const start = initialDraft
-            ? initialDraft.selectionStart
-            : effectiveReq.selectAllOnOpen
-            ? 0
-            : val.length;
-          const end = initialDraft ? initialDraft.selectionEnd : val.length;
-          setRemoteSession({
-            sessionId: effectiveReq.sessionId,
-            tabId,
-            isCommandTab: true,
-            request: effectiveReq,
-            proxyActive: !res.tabHasFocus,
-            value: val,
-            selectionStart: start,
-            selectionEnd: end
-          });
-          return true;
+          return commitOpenedSession(true, Boolean(res.tabHasFocus));
         }
         return false;
       }
 
       // Case 2: Active tab is an injectable web or local file page with granted host permissions
       const canInjectWeb = isInjectableWebUrl(effectiveUrl) && (await hasPageScriptingPermission());
+      if (isStaleAttempt?.()) return false;
       const canInjectFile =
         !canInjectWeb && isFileUrl(effectiveUrl) && (await hasFileScriptingPermission());
+      if (isStaleAttempt?.()) return false;
 
       if (!canInjectWeb && !canInjectFile) {
         return false;
@@ -261,6 +299,8 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
         return false;
       }
 
+      if (isStaleAttempt?.()) return false;
+
       const res = await sendMessageToRemoteTarget<{ ok?: boolean; tabHasFocus?: boolean }>(
         tabId,
         false,
@@ -270,31 +310,16 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
         return false;
       }
 
-      const val = effectiveReq.initialUrl;
-      const start = initialDraft
-        ? initialDraft.selectionStart
-        : effectiveReq.selectAllOnOpen
-        ? 0
-        : val.length;
-      const end = initialDraft ? initialDraft.selectionEnd : val.length;
-
-      setRemoteSession({
-        sessionId: effectiveReq.sessionId,
-        tabId,
-        isCommandTab: false,
-        request: effectiveReq,
-        proxyActive: !res.tabHasFocus,
-        value: val,
-        selectionStart: start,
-        selectionEnd: end
-      });
-      return true;
+      return commitOpenedSession(false, Boolean(res.tabHasFocus));
     },
     [sendMessageToRemoteTarget]
   );
 
   const openUrlEditor = useCallback(
     async (desc: OpenUrlEditorDescriptor) => {
+      const attemptId = ++openAttemptSeqRef.current;
+      const isStale = () => openAttemptSeqRef.current !== attemptId;
+
       // Clean up any existing session before opening a new one
       if (remoteSessionRef.current) {
         closeRemoteOverlay(remoteSessionRef.current);
@@ -317,8 +342,17 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
         }
       }
 
+      if (isStale()) {
+        submitHandlerBySessionRef.current.delete(request.sessionId);
+        return;
+      }
+
       if (activeTab) {
-        const openedCenter = await tryOpenInCenterTab(activeTab, request);
+        const openedCenter = await tryOpenInCenterTab(activeTab, request, undefined, isStale);
+        if (isStale()) {
+          submitHandlerBySessionRef.current.delete(request.sessionId);
+          return;
+        }
         if (openedCenter) {
           setCanPromoteToCenterScreen(false);
           return;
@@ -347,16 +381,21 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
     (draft: { value: string; selectionStart: number; selectionEnd: number }) => {
       const currentReq = sidebarRequestRef.current;
       if (!currentReq || typeof chrome === 'undefined' || !chrome.permissions?.request) return;
+      const expectedAttemptId = openAttemptSeqRef.current;
+      const isStale = () =>
+        openAttemptSeqRef.current !== expectedAttemptId ||
+        sidebarRequestRef.current?.sessionId !== currentReq.sessionId;
 
       // IMPORTANT: chrome.permissions.request must be called synchronously on user click with no prior await
       Promise.resolve(chrome.permissions.request({ origins: PAGE_SCRIPTING_ORIGINS }))
         .then(async (granted) => {
-          if (!granted) return;
+          if (!granted || isStale()) return;
           const tabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+          if (isStale()) return;
           const activeTab = tabs[0];
           if (!activeTab) return;
-          const opened = await tryOpenInCenterTab(activeTab, currentReq, draft);
-          if (opened) {
+          const opened = await tryOpenInCenterTab(activeTab, currentReq, draft, isStale);
+          if (opened && !isStale()) {
             setSidebarRequest(null);
             setCanPromoteToCenterScreen(false);
           }
@@ -377,6 +416,12 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
     } catch {
       // ignore
     }
+    lastSyncedPayloadRef.current = {
+      sessionId: remoteSession.sessionId,
+      value: remoteSession.value,
+      selectionStart: remoteSession.selectionStart,
+      selectionEnd: remoteSession.selectionEnd
+    };
     const payload: UrlEditorSyncPayload = {
       sessionId: remoteSession.sessionId,
       value: remoteSession.value,
@@ -389,6 +434,21 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
       payload
     });
   }, [remoteSession?.sessionId, remoteSession?.proxyActive, sendMessageToRemoteTarget]);
+
+  // Close any open remote center overlay if the Side Panel unmounts so no orphaned dialog remains on the page
+  useEffect(() => {
+    return () => {
+      openAttemptSeqRef.current += 1;
+      const activeRemote = remoteSessionRef.current;
+      if (activeRemote) {
+        void sendMessageToRemoteTarget(activeRemote.tabId, activeRemote.isCommandTab, {
+          type: 'ARCTIC_CLOSE_URL_EDITOR',
+          sessionId: activeRemote.sessionId
+        });
+      }
+      submitHandlerBySessionRef.current.clear();
+    };
+  }, [sendMessageToRemoteTarget]);
 
   // Listen for runtime events from urlEditorOverlay.ts or command.html
   useEffect(() => {
@@ -438,32 +498,66 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
     };
   }, []);
 
-  // Tear down remote session if the user switches to a different tab or closes the tab
+  // Tear down remote session if the user switches tabs in the SAME window, closes the tab, or reloads/discards the tab
   useEffect(() => {
     if (!remoteSession || typeof chrome === 'undefined') return;
 
+    const clearDeadSession = () => {
+      submitHandlerBySessionRef.current.delete(remoteSession.sessionId);
+      if (lastSyncedPayloadRef.current?.sessionId === remoteSession.sessionId) {
+        lastSyncedPayloadRef.current = null;
+      }
+      setRemoteSession((prev) => (prev?.sessionId === remoteSession.sessionId ? null : prev));
+    };
+
     const handleActivated = (activeInfo: chrome.tabs.TabActiveInfo) => {
+      if (
+        typeof remoteSession.windowId === 'number' &&
+        activeInfo.windowId !== remoteSession.windowId
+      ) {
+        return;
+      }
       if (activeInfo.tabId !== remoteSession.tabId) {
         closeRemoteOverlay(remoteSession);
       }
     };
     const handleRemoved = (tabId: number) => {
       if (tabId === remoteSession.tabId) {
-        submitHandlerBySessionRef.current.delete(remoteSession.sessionId);
-        setRemoteSession((prev) => (prev?.sessionId === remoteSession.sessionId ? null : prev));
+        clearDeadSession();
+      }
+    };
+    const handleUpdated = (
+      tabId: number,
+      changeInfo: chrome.tabs.TabChangeInfo
+    ) => {
+      if (
+        tabId === remoteSession.tabId &&
+        (changeInfo.status === 'loading' || changeInfo.discarded === true)
+      ) {
+        clearDeadSession();
+      }
+    };
+    const handleReplaced = (_addedTabId: number, removedTabId: number) => {
+      if (removedTabId === remoteSession.tabId) {
+        clearDeadSession();
       }
     };
 
     chrome.tabs?.onActivated?.addListener(handleActivated);
     chrome.tabs?.onRemoved?.addListener(handleRemoved);
+    chrome.tabs?.onUpdated?.addListener(handleUpdated);
+    chrome.tabs?.onReplaced?.addListener(handleReplaced);
     return () => {
       chrome.tabs?.onActivated?.removeListener(handleActivated);
       chrome.tabs?.onRemoved?.removeListener(handleRemoved);
+      chrome.tabs?.onUpdated?.removeListener(handleUpdated);
+      chrome.tabs?.onReplaced?.removeListener(handleReplaced);
     };
   }, [remoteSession, closeRemoteOverlay]);
 
   const handleSidebarSubmit = useCallback(
     (action: UrlEditorSubmitAction, resolvedValue: string) => {
+      openAttemptSeqRef.current += 1;
       const current = sidebarRequestRef.current;
       if (!current) return;
       const handler = submitHandlerBySessionRef.current.get(current.sessionId);
@@ -477,6 +571,7 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
   );
 
   const handleSidebarCancel = useCallback(() => {
+    openAttemptSeqRef.current += 1;
     const current = sidebarRequestRef.current;
     if (current) {
       submitHandlerBySessionRef.current.delete(current.sessionId);
@@ -488,28 +583,91 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
     (nextValue: string, selStart: number, selEnd: number) => {
       const current = remoteSessionRef.current;
       if (!current || !current.proxyActive) return;
-      const clean = sanitizeUrlEditorInput(nextValue);
+      const draft = sanitizeUrlEditorDraft(nextValue, selStart, selEnd);
+      const last = lastSyncedPayloadRef.current;
+      if (
+        last &&
+        last.sessionId === current.sessionId &&
+        last.value === draft.value &&
+        last.selectionStart === draft.selectionStart &&
+        last.selectionEnd === draft.selectionEnd
+      ) {
+        return;
+      }
+      lastSyncedPayloadRef.current = {
+        sessionId: current.sessionId,
+        value: draft.value,
+        selectionStart: draft.selectionStart,
+        selectionEnd: draft.selectionEnd
+      };
       setRemoteSession((prev) =>
         prev && prev.sessionId === current.sessionId
           ? {
               ...prev,
-              value: clean,
-              selectionStart: selStart,
-              selectionEnd: selEnd
+              value: draft.value,
+              selectionStart: draft.selectionStart,
+              selectionEnd: draft.selectionEnd
             }
           : prev
       );
       const payload: UrlEditorSyncPayload = {
         sessionId: current.sessionId,
-        value: clean,
-        selectionStart: selStart,
-        selectionEnd: selEnd,
+        value: draft.value,
+        selectionStart: draft.selectionStart,
+        selectionEnd: draft.selectionEnd,
         proxyActive: true
       };
       void sendMessageToRemoteTarget(current.tabId, current.isCommandTab, {
         type: 'ARCTIC_SYNC_URL_EDITOR',
         payload
       });
+    },
+    [sendMessageToRemoteTarget]
+  );
+
+  const submitFromProxy = useCallback(
+    async (session: RemoteOverlaySession, action: UrlEditorSubmitAction) => {
+      const res = await sendMessageToRemoteTarget<{
+        ok?: boolean;
+        submitted?: boolean;
+      }>(session.tabId, session.isCommandTab, {
+        type: 'ARCTIC_SUBMIT_URL_EDITOR_FROM_PROXY',
+        sessionId: session.sessionId,
+        action,
+        value: session.value
+      });
+
+      if (res?.ok) {
+        return;
+      }
+
+      // Remote overlay became unreachable (e.g. tab navigated/unloaded); handle locally so user isn't trapped
+      if (remoteSessionRef.current?.sessionId !== session.sessionId) {
+        return;
+      }
+      const resolved = resolveUrlEditorSubmission(session.value, session.request.allowSearchQuery);
+      if (resolved.ok) {
+        const handler = submitHandlerBySessionRef.current.get(session.sessionId);
+        submitHandlerBySessionRef.current.delete(session.sessionId);
+        if (lastSyncedPayloadRef.current?.sessionId === session.sessionId) {
+          lastSyncedPayloadRef.current = null;
+        }
+        setRemoteSession((prev) => (prev?.sessionId === session.sessionId ? null : prev));
+        if (handler) {
+          void Promise.resolve(handler(action, resolved.value)).catch(() => {});
+        }
+      } else {
+        if (lastSyncedPayloadRef.current?.sessionId === session.sessionId) {
+          lastSyncedPayloadRef.current = null;
+        }
+        setRemoteSession((prev) => (prev?.sessionId === session.sessionId ? null : prev));
+        setCanPromoteToCenterScreen(false);
+        setSidebarRequest({
+          ...session.request,
+          initialUrl: session.value,
+          selectAllOnOpen: false
+        });
+      }
     },
     [sendMessageToRemoteTarget]
   );
@@ -558,12 +716,7 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
           ) {
             e.preventDefault();
             e.stopPropagation();
-            void sendMessageToRemoteTarget(current.tabId, current.isCommandTab, {
-              type: 'ARCTIC_SUBMIT_URL_EDITOR_FROM_PROXY',
-              sessionId: current.sessionId,
-              action: 'secondary',
-              value: current.value
-            });
+            void submitFromProxy(current, 'secondary');
             return;
           }
 
@@ -573,12 +726,7 @@ export function useUrlEditorBridge({ theme, colorTheme }: UseUrlEditorBridgeOpti
             if (e.nativeEvent.isComposing || e.keyCode === 229) {
               return;
             }
-            void sendMessageToRemoteTarget(current.tabId, current.isCommandTab, {
-              type: 'ARCTIC_SUBMIT_URL_EDITOR_FROM_PROXY',
-              sessionId: current.sessionId,
-              action: 'primary',
-              value: current.value
-            });
+            void submitFromProxy(current, 'primary');
           }
         }}
         className="sr-only"

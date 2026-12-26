@@ -13,6 +13,7 @@ import { ReminderBanner } from './components/ReminderBanner';
 import { UrlEditorModal } from './components/UrlEditorModal';
 import { useReminders } from './hooks/useReminders';
 import { useUrlEditorBridge } from './hooks/useUrlEditorBridge';
+import { isBlankOrInternalNewTabUrl } from './utils/urlEditor';
 import { ContextMenu, type ContextMenuItem } from './components/ContextMenu';
 import type {
   TabBinding,
@@ -815,13 +816,7 @@ export const App: React.FC = () => {
 
   const triggerCopyActiveTabUrlShortcut = useCallback(() => {
     const rawUrl = activeTabUrlRef.current || '';
-    if (
-      !rawUrl ||
-      rawUrl === 'about:blank' ||
-      rawUrl.startsWith('chrome://newtab') ||
-      rawUrl.includes('/newtab.html') ||
-      rawUrl.includes('/command.html')
-    ) {
+    if (isBlankOrInternalNewTabUrl(rawUrl)) {
       return;
     }
     if (navigator.clipboard?.writeText) {
@@ -2218,12 +2213,7 @@ export const App: React.FC = () => {
 
   const handleOpenHeaderUrlEditor = useCallback(() => {
     const rawActiveUrl = activeTabUrlRef.current || '';
-    const isBlankOrInternalNewTab =
-      !rawActiveUrl ||
-      rawActiveUrl === 'about:blank' ||
-      rawActiveUrl.startsWith('chrome://newtab') ||
-      rawActiveUrl.includes('/newtab.html') ||
-      rawActiveUrl.includes('/command.html');
+    const isBlankOrInternalNewTab = isBlankOrInternalNewTabUrl(rawActiveUrl);
 
     void openUrlEditor({
       mode: 'addressBar',
@@ -2253,7 +2243,9 @@ export const App: React.FC = () => {
       if (!bookmark.url) return;
       const existingBinding = bindingsByBookmarkIdRef.current[bookmark.id];
       const liveTabUrl =
-        existingBinding?.isNavigatedAway && existingBinding.currentUrl
+        existingBinding?.currentUrl &&
+        existingBinding.currentUrl !== bookmark.url &&
+        !isBlankOrInternalNewTabUrl(existingBinding.currentUrl)
           ? existingBinding.currentUrl
           : undefined;
 

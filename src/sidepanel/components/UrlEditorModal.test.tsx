@@ -88,10 +88,12 @@ describe('UrlEditorModal', () => {
       />
     );
 
-    // Click "Use Current URL"
+    // Click "Use Current URL" -> updates draft and hides the now-redundant banner
+    expect(screen.getByText(/Current tab:/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Use Current URL' }));
     const textarea = screen.getByLabelText('URL') as HTMLTextAreaElement;
     expect(textarea.value).toBe('https://docs.example.com/v2/guide');
+    expect(screen.queryByText(/Current tab:/i)).not.toBeInTheDocument();
 
     // Copy URL button copies current draft
     fireEvent.click(screen.getByRole('button', { name: /Copy/i }));
@@ -110,5 +112,57 @@ describe('UrlEditorModal', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(onSubmit).not.toHaveBeenCalled();
     expect(screen.getByText(/Enter a valid URL/i)).toBeInTheDocument();
+  });
+
+  it('guards IME composition and supports Cmd+Enter inside query parameter inputs, and hands off center proxy focus on non-textarea controls', () => {
+    const onSubmit = vi.fn();
+    const onCancel = vi.fn();
+    const onOverlayTookFocus = vi.fn();
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+
+    const { container } = render(
+      <UrlEditorModal
+        request={makeRequest({
+          faviconDataUrl: 'https://unsafe.invalid/favicon.ico'
+        })}
+        variant="center"
+        proxySync={{
+          sessionId: 'sess-1',
+          value: 'https://console.cloud.google.com/logs?project=arctic-dev&env=staging#top',
+          selectionStart: 0,
+          selectionEnd: 10,
+          proxyActive: true
+        }}
+        onOverlayTookFocus={onOverlayTookFocus}
+        onSubmit={onSubmit}
+        onCancel={onCancel}
+      />
+    );
+
+    // Unsafe non-data:image/ favicon URL is never rendered
+    expect(container.querySelector('img')).toBeNull();
+
+    // Focusing/clicking Params button in center mode triggers focus handoff
+    const paramsBtn = screen.getByRole('button', { name: /Params \(2\)/i });
+    fireEvent.focus(paramsBtn);
+    expect(onOverlayTookFocus).toHaveBeenCalledWith(
+      expect.objectContaining({
+        value: 'https://console.cloud.google.com/logs?project=arctic-dev&env=staging#top'
+      })
+    );
+
+    fireEvent.click(paramsBtn);
+    const param1Val = screen.getByLabelText('Parameter 1 value') as HTMLInputElement;
+
+    // IME Enter inside query param input does not submit form
+    fireEvent.keyDown(param1Val, { key: 'Enter', isComposing: true, keyCode: 229 });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Cmd+Enter inside query param input submits secondary action
+    fireEvent.keyDown(param1Val, { key: 'Enter', metaKey: true });
+    expect(onSubmit).toHaveBeenCalledWith(
+      'secondary',
+      'https://console.cloud.google.com/logs?project=arctic-dev&env=staging#top'
+    );
   });
 });
