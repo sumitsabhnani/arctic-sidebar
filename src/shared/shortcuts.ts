@@ -35,10 +35,20 @@ export interface ShortcutGroup {
   items: readonly ShortcutItem[];
 }
 
-export function detectIsMacPlatform(nav?: Pick<Navigator, 'platform' | 'userAgent'>): boolean {
-  const source = nav ?? (typeof navigator !== 'undefined' ? navigator : undefined);
+export function detectIsMacPlatform(
+  nav?: Pick<Navigator, 'platform' | 'userAgent'> & {
+    userAgentData?: { platform?: string };
+  }
+): boolean {
+  const source =
+    nav ??
+    (typeof navigator !== 'undefined'
+      ? (navigator as Navigator & { userAgentData?: { platform?: string } })
+      : undefined);
   if (!source) return false;
-  return /mac/i.test(source.platform || source.userAgent || '');
+  return /mac/i.test(
+    source.userAgentData?.platform || source.platform || source.userAgent || ''
+  );
 }
 
 export function formatShortcutToken(token: ShortcutKeyToken, isMac: boolean): string {

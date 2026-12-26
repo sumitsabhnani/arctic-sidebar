@@ -4,12 +4,13 @@ import type { CachedFaviconEntry, TabWithFaviconMeta } from '../../types';
 import { getEffectiveTabUrl, getFaviconUrl } from './url';
 import {
   DEFAULT_FAVICON_CAPTURE_SIZE,
+  ensureFaviconCacheHydrated,
   getCachedFaviconEntryByKey,
   getFaviconCacheKey,
-  hydrateFaviconCache,
   isChromeInternalFaviconEndpointUrl,
   isLoadableTabFaviconUrl,
   isSameSiteForFavicon,
+  normalizeFaviconPageUrl,
   recordVerifiedImgFavicon,
   subscribeToFaviconKeys
 } from './faviconStore';
@@ -64,21 +65,19 @@ export function useResolvedFavicon({
         ? [tabKey]
         : [];
       const unsubscribe = subscribeToFaviconKeys(keys, onStoreChange);
-      void hydrateFaviconCache();
+      ensureFaviconCacheHydrated();
       return unsubscribe;
     },
     [pageKey, tabKey]
   );
 
   const getSnapshot = useCallback((): CachedFaviconEntry | undefined => {
-    if (pageKey) {
-      const byPage = getCachedFaviconEntryByKey(pageKey);
-      if (byPage) return byPage;
-    }
-    if (tabKey) {
-      return getCachedFaviconEntryByKey(tabKey);
-    }
-    return undefined;
+    const byPage = pageKey ? getCachedFaviconEntryByKey(pageKey) : undefined;
+    const byTab =
+      tabKey && tabKey !== pageKey ? getCachedFaviconEntryByKey(tabKey) : undefined;
+    if (byPage?.dataUrl) return byPage;
+    if (byTab?.dataUrl) return byTab;
+    return byPage ?? byTab;
   }, [pageKey, tabKey]);
 
   const cachedEntry = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
@@ -105,19 +104,20 @@ export function useResolvedFavicon({
       pushUnique(cachedEntry.iconUrl);
     }
 
+    const normalizedPageUrl = pageUrl ? normalizeFaviconPageUrl(pageUrl) : '';
     const sameSiteLiveOrCachedUrl =
       tabEffectiveUrl && (!pageUrl || isSameSiteForFavicon(tabEffectiveUrl, pageUrl))
-        ? tabEffectiveUrl
+        ? normalizeFaviconPageUrl(tabEffectiveUrl)
         : cachedEntry?.pageUrl && (!pageUrl || isSameSiteForFavicon(cachedEntry.pageUrl, pageUrl))
-        ? cachedEntry.pageUrl
+        ? normalizeFaviconPageUrl(cachedEntry.pageUrl)
         : '';
 
-    if (sameSiteLiveOrCachedUrl && sameSiteLiveOrCachedUrl !== pageUrl) {
+    if (sameSiteLiveOrCachedUrl && sameSiteLiveOrCachedUrl !== normalizedPageUrl) {
       pushUnique(getFaviconUrl(sameSiteLiveOrCachedUrl, size));
     }
 
-    if (pageUrl) {
-      pushUnique(getFaviconUrl(pageUrl, size));
+    if (normalizedPageUrl) {
+      pushUnique(getFaviconUrl(normalizedPageUrl, size));
     }
 
     return list;

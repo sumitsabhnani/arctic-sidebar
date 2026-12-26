@@ -41,10 +41,18 @@ function formatDisplayUrl(rawUrl?: string): { display: string; isSecure: boolean
   if (
     lower.startsWith('chrome://') ||
     lower.startsWith('chrome-extension://') ||
+    lower.startsWith('chrome-untrusted://') ||
+    lower.startsWith('chrome-search://') ||
+    lower.startsWith('devtools://') ||
     lower.startsWith('edge://') ||
+    lower.startsWith('brave://') ||
+    lower.startsWith('vivaldi://') ||
     lower.startsWith('about:')
   ) {
     return { display: url, isSecure: false, isInternal: true };
+  }
+  if (lower.startsWith('view-source:')) {
+    return { display: url, isSecure: false, isInternal: false };
   }
   try {
     const parsed = new URL(url);
@@ -57,8 +65,11 @@ function formatDisplayUrl(rawUrl?: string): { display: string; isSecure: boolean
       }
       return { display, isSecure: false, isInternal: false };
     }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { display: url, isSecure: false, isInternal: false };
+    }
     const isSecure = parsed.protocol === 'https:';
-    let host = parsed.hostname;
+    let host = parsed.host;
     if (host.startsWith('www.')) host = host.slice(4);
     const path = parsed.pathname === '/' ? '' : parsed.pathname;
     const search = parsed.search || '';
@@ -232,9 +243,12 @@ export const Header: React.FC<HeaderProps> = ({
     }, 1500);
   }, [copyFeedbackSignal]);
 
+  const { display: displayUrl, isSecure, isInternal } = formatDisplayUrl(activeTabUrl);
+  const canCopyUrl = Boolean(activeTabUrl && !isBlankOrInternalNewTabUrl(activeTabUrl));
+
   const handleCopyCurrentUrl = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!activeTabUrl) return;
+    if (!canCopyUrl) return;
     if (navigator.clipboard?.writeText) {
       Promise.resolve(navigator.clipboard.writeText(activeTabUrl)).catch(() => {});
     }
@@ -272,9 +286,6 @@ export const Header: React.FC<HeaderProps> = ({
     setIsEditingUrl(false);
   };
 
-  const { display: displayUrl, isSecure, isInternal } = formatDisplayUrl(activeTabUrl);
-  const canCopyUrl = Boolean(activeTabUrl && !isBlankOrInternalNewTabUrl(activeTabUrl));
-
   return (
     <div
       style={{
@@ -302,6 +313,7 @@ export const Header: React.FC<HeaderProps> = ({
           {/* Backward Button */}
           <button
             type="button"
+            aria-label="Back"
             data-tooltip="Back"
             data-tooltip-pos="bottom-left"
             onMouseDown={(e) => {
@@ -392,6 +404,13 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               type="button"
               disabled={!canCopyUrl}
+              aria-label={
+                isCopied
+                  ? copiedHighlight
+                    ? 'Copied Highlight Link'
+                    : 'Copied URL'
+                  : 'Copy URL'
+              }
               data-tooltip={
                 isCopied
                   ? copiedHighlight
@@ -438,6 +457,7 @@ export const Header: React.FC<HeaderProps> = ({
                   data-tooltip="Reload (Cmd+R)"
                   data-tooltip-pos="bottom-right"
                   aria-label="Reload"
+                  aria-haspopup="menu"
                   aria-expanded={isReloadMenuOpen}
                   onMouseDown={(e) => {
                     if (e.button === 1) e.preventDefault();
@@ -476,11 +496,13 @@ export const Header: React.FC<HeaderProps> = ({
                 createPortal(
                   <div
                     ref={dropdownMenuRef}
+                    role="menu"
                     data-placement-y="below"
                     style={{
                       position: 'fixed',
                       top: `${menuCoords.top}px`,
                       right: `${menuCoords.right}px`,
+                      maxWidth: 'calc(100vw - 16px)',
                       transformOrigin: 'top right',
                       zIndex: 99999
                     }}
@@ -488,6 +510,7 @@ export const Header: React.FC<HeaderProps> = ({
                   >
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         onReloadActiveTab(false);
                         setIsReloadMenuOpen(false);
@@ -507,6 +530,7 @@ export const Header: React.FC<HeaderProps> = ({
 
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         onReloadActiveTab(true);
                         setIsReloadMenuOpen(false);

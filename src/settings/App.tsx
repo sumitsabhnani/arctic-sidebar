@@ -205,6 +205,17 @@ function getExtensionVersion(): string {
   return '2.8.0';
 }
 
+function sendRuntimeMessageSafely(message: Record<string, unknown>): void {
+  try {
+    const maybePromise = chrome?.runtime?.sendMessage?.(message);
+    if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+      void (maybePromise as Promise<unknown>).catch(() => {});
+    }
+  } catch {
+    // ignore synchronous runtime errors
+  }
+}
+
 function matchesSearchQuery(haystack: string, normalizedQuery: string): boolean {
   if (!normalizedQuery) return true;
   const lower = haystack.toLowerCase();
@@ -333,6 +344,7 @@ export const SettingsApp: React.FC = () => {
   const [folderResetNotice, setFolderResetNotice] = useState<string | null>(null);
 
   const isMountedRef = useRef<boolean>(true);
+  const dirtySettingsKeysRef = useRef<Set<keyof LocalSettings>>(new Set());
   const hibernateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const folderResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -398,17 +410,22 @@ export const SettingsApp: React.FC = () => {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
-  // Press "/" anywhere outside inputs to jump straight to search
+  // Press "/" anywhere outside editable controls to jump straight to search
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
+      const isTextInput =
+        target?.tagName === 'INPUT' &&
+        (target as HTMLInputElement).type !== 'checkbox' &&
+        (target as HTMLInputElement).type !== 'radio' &&
+        (target as HTMLInputElement).type !== 'button';
       const isEditable =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
+        Boolean(target) &&
+        (isTextInput ||
+          target!.tagName === 'TEXTAREA' ||
+          target!.tagName === 'SELECT' ||
+          target!.isContentEditable);
       if (e.key === '/' && !isEditable) {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -422,17 +439,22 @@ export const SettingsApp: React.FC = () => {
   useEffect(() => {
     applyThemeToDocument(theme, colorTheme);
     if (theme === 'system' && typeof window.matchMedia === 'function') {
-      const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
-      const handleMediaChange = () => {
-        applyThemeToDocument('system', colorTheme);
-      };
-      if (typeof mediaQuery.addEventListener === 'function') {
-        mediaQuery.addEventListener('change', handleMediaChange);
-        return () => mediaQuery.removeEventListener('change', handleMediaChange);
-      }
-      if (typeof mediaQuery.addListener === 'function') {
-        mediaQuery.addListener(handleMediaChange);
-        return () => mediaQuery.removeListener(handleMediaChange);
+      try {
+        const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+        if (!mediaQuery) return;
+        const handleMediaChange = () => {
+          applyThemeToDocument('system', colorTheme);
+        };
+        if (typeof mediaQuery.addEventListener === 'function') {
+          mediaQuery.addEventListener('change', handleMediaChange);
+          return () => mediaQuery.removeEventListener('change', handleMediaChange);
+        }
+        if (typeof mediaQuery.addListener === 'function') {
+          mediaQuery.addListener(handleMediaChange);
+          return () => mediaQuery.removeListener(handleMediaChange);
+        }
+      } catch {
+        // ignore matchMedia errors in restricted environments
       }
     }
   }, [theme, colorTheme]);
@@ -487,46 +509,68 @@ export const SettingsApp: React.FC = () => {
         ])) as LocalSettings;
 
         if (cancelled || !isMountedRef.current) return;
+        const dirty = dirtySettingsKeysRef.current;
 
-        if (isValidThemeMode(res.theme)) {
+        if (!dirty.has('theme') && isValidThemeMode(res.theme)) {
           setTheme(res.theme);
           persistThemeBootstrap({ theme: res.theme });
         }
-        if (isValidColorTheme(res.colorTheme)) {
+        if (!dirty.has('colorTheme') && isValidColorTheme(res.colorTheme)) {
           setColorTheme(res.colorTheme);
           persistThemeBootstrap({ colorTheme: res.colorTheme });
         }
-        if (res.quickAccessDensity === 'relaxed' || res.quickAccessDensity === 'compact') {
-          setQuickAccessDensity(res.quickAccessDensity);
-        } else if (res.densityMode === 'relaxed' || res.densityMode === 'compact') {
-          setQuickAccessDensity(res.densityMode);
+        if (!dirty.has('quickAccessDensity')) {
+          if (res.quickAccessDensity === 'relaxed' || res.quickAccessDensity === 'compact') {
+            setQuickAccessDensity(res.quickAccessDensity);
+          } else if (res.densityMode === 'relaxed' || res.densityMode === 'compact') {
+            setQuickAccessDensity(res.densityMode);
+          }
         }
-        if (res.tabsDensity === 'relaxed' || res.tabsDensity === 'compact') {
+        if (
+          !dirty.has('tabsDensity') &&
+          (res.tabsDensity === 'relaxed' || res.tabsDensity === 'compact')
+        ) {
           setTabsDensity(res.tabsDensity);
         }
-        if (typeof res.showMemorySaverBar === 'boolean') {
+        if (
+          !dirty.has('showMemorySaverBar') &&
+          typeof res.showMemorySaverBar === 'boolean'
+        ) {
           setShowMemorySaverBar(res.showMemorySaverBar);
         }
-        if (typeof res.edgeTriggerEnabled === 'boolean') {
+        if (
+          !dirty.has('edgeTriggerEnabled') &&
+          typeof res.edgeTriggerEnabled === 'boolean'
+        ) {
           setEdgeTriggerEnabled(res.edgeTriggerEnabled);
         }
-        if (res.edgeTriggerMode === 'push' || res.edgeTriggerMode === 'hover') {
+        if (
+          !dirty.has('edgeTriggerMode') &&
+          (res.edgeTriggerMode === 'push' || res.edgeTriggerMode === 'hover')
+        ) {
           setEdgeTriggerMode(res.edgeTriggerMode);
         }
-        if (typeof res.tabPageFocusEnabled === 'boolean') {
+        if (
+          !dirty.has('tabPageFocusEnabled') &&
+          typeof res.tabPageFocusEnabled === 'boolean'
+        ) {
           setTabPageFocusEnabled(res.tabPageFocusEnabled);
         }
-        if (typeof res.highlightPillEnabled === 'boolean') {
+        if (
+          !dirty.has('highlightPillEnabled') &&
+          typeof res.highlightPillEnabled === 'boolean'
+        ) {
           setHighlightPillEnabled(res.highlightPillEnabled);
         }
-        if (res.highlightPillActions !== undefined) {
+        if (!dirty.has('highlightPillActions') && res.highlightPillActions !== undefined) {
           setHighlightPillActions(normalizeHighlightPillActions(res.highlightPillActions));
         }
         if (
-          res.autoArchiveInterval === 'never' ||
-          res.autoArchiveInterval === '12h' ||
-          res.autoArchiveInterval === '24h' ||
-          res.autoArchiveInterval === '7d'
+          !dirty.has('autoArchiveInterval') &&
+          (res.autoArchiveInterval === 'never' ||
+            res.autoArchiveInterval === '12h' ||
+            res.autoArchiveInterval === '24h' ||
+            res.autoArchiveInterval === '7d')
         ) {
           setAutoArchiveIntervalState(res.autoArchiveInterval);
         }
@@ -542,12 +586,15 @@ export const SettingsApp: React.FC = () => {
       areaName: string
     ) => {
       if (areaName !== 'local' || !isMountedRef.current) return;
+      const dirty = dirtySettingsKeysRef.current;
 
       if (changes.theme && isValidThemeMode(changes.theme.newValue)) {
+        dirty.add('theme');
         setTheme(changes.theme.newValue);
         persistThemeBootstrap({ theme: changes.theme.newValue });
       }
       if (changes.colorTheme && isValidColorTheme(changes.colorTheme.newValue)) {
+        dirty.add('colorTheme');
         setColorTheme(changes.colorTheme.newValue);
         persistThemeBootstrap({ colorTheme: changes.colorTheme.newValue });
       }
@@ -556,6 +603,7 @@ export const SettingsApp: React.FC = () => {
         (changes.quickAccessDensity.newValue === 'relaxed' ||
           changes.quickAccessDensity.newValue === 'compact')
       ) {
+        dirty.add('quickAccessDensity');
         setQuickAccessDensity(changes.quickAccessDensity.newValue);
       }
       if (
@@ -563,18 +611,21 @@ export const SettingsApp: React.FC = () => {
         (changes.tabsDensity.newValue === 'relaxed' ||
           changes.tabsDensity.newValue === 'compact')
       ) {
+        dirty.add('tabsDensity');
         setTabsDensity(changes.tabsDensity.newValue);
       }
       if (
         changes.showMemorySaverBar &&
         typeof changes.showMemorySaverBar.newValue === 'boolean'
       ) {
+        dirty.add('showMemorySaverBar');
         setShowMemorySaverBar(changes.showMemorySaverBar.newValue);
       }
       if (
         changes.edgeTriggerEnabled &&
         typeof changes.edgeTriggerEnabled.newValue === 'boolean'
       ) {
+        dirty.add('edgeTriggerEnabled');
         setEdgeTriggerEnabled(changes.edgeTriggerEnabled.newValue);
         if (changes.edgeTriggerEnabled.newValue) {
           void refreshHostPermission();
@@ -585,12 +636,14 @@ export const SettingsApp: React.FC = () => {
         (changes.edgeTriggerMode.newValue === 'push' ||
           changes.edgeTriggerMode.newValue === 'hover')
       ) {
+        dirty.add('edgeTriggerMode');
         setEdgeTriggerMode(changes.edgeTriggerMode.newValue);
       }
       if (
         changes.tabPageFocusEnabled &&
         typeof changes.tabPageFocusEnabled.newValue === 'boolean'
       ) {
+        dirty.add('tabPageFocusEnabled');
         setTabPageFocusEnabled(changes.tabPageFocusEnabled.newValue);
         if (changes.tabPageFocusEnabled.newValue) {
           void refreshHostPermission();
@@ -600,12 +653,14 @@ export const SettingsApp: React.FC = () => {
         changes.highlightPillEnabled &&
         typeof changes.highlightPillEnabled.newValue === 'boolean'
       ) {
+        dirty.add('highlightPillEnabled');
         setHighlightPillEnabled(changes.highlightPillEnabled.newValue);
         if (changes.highlightPillEnabled.newValue) {
           void refreshHostPermission();
         }
       }
       if (changes.highlightPillActions !== undefined) {
+        dirty.add('highlightPillActions');
         setHighlightPillActions(
           normalizeHighlightPillActions(changes.highlightPillActions.newValue)
         );
@@ -617,6 +672,7 @@ export const SettingsApp: React.FC = () => {
           changes.autoArchiveInterval.newValue === '24h' ||
           changes.autoArchiveInterval.newValue === '7d')
       ) {
+        dirty.add('autoArchiveInterval');
         setAutoArchiveIntervalState(changes.autoArchiveInterval.newValue);
       }
     };
@@ -642,6 +698,13 @@ export const SettingsApp: React.FC = () => {
     }
   }, []);
 
+  const showGlobalShortcutCard = isSearching
+    ? matchesSearchQuery(
+        `${SETTING_SEARCH_INDEX['global-shortcut']} ${sidebarShortcut}`,
+        normalizedSearch
+      )
+    : activeSection === 'shortcuts';
+
   useEffect(() => {
     void refreshSidebarShortcut();
 
@@ -656,6 +719,15 @@ export const SettingsApp: React.FC = () => {
 
     window.addEventListener('focus', handleFocus);
     document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [refreshSidebarShortcut]);
+
+  useEffect(() => {
+    if (!showGlobalShortcutCard) return;
+    void refreshSidebarShortcut();
     const pollId = setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
         void refreshSidebarShortcut();
@@ -663,11 +735,9 @@ export const SettingsApp: React.FC = () => {
     }, 1500);
 
     return () => {
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleVisibility);
       clearInterval(pollId);
     };
-  }, [refreshSidebarShortcut]);
+  }, [showGlobalShortcutCard, refreshSidebarShortcut]);
 
   const handleSelectSection = useCallback((sectionId: SettingsSectionId) => {
     setActiveSection(sectionId);
@@ -683,14 +753,17 @@ export const SettingsApp: React.FC = () => {
 
   // Handlers for all settings
   const handleSelectThemeMode = useCallback((mode: ThemeMode) => {
+    dirtySettingsKeysRef.current.add('theme');
     setTheme(mode);
     persistThemeBootstrap({ theme: mode });
     void chrome?.storage?.local?.set?.({ theme: mode } as LocalSettings);
   }, []);
 
   const handleSelectColorTheme = useCallback((newTheme: ColorThemeId) => {
+    dirtySettingsKeysRef.current.add('colorTheme');
     setColorTheme(newTheme);
     if (isComfortColorTheme(newTheme)) {
+      dirtySettingsKeysRef.current.add('theme');
       setTheme('soft');
       persistThemeBootstrap({ theme: 'soft', colorTheme: newTheme });
       void chrome?.storage?.local?.set?.({ theme: 'soft', colorTheme: newTheme } as LocalSettings);
@@ -701,21 +774,25 @@ export const SettingsApp: React.FC = () => {
   }, []);
 
   const handleToggleQuickAccessDensity = useCallback((mode: 'relaxed' | 'compact') => {
+    dirtySettingsKeysRef.current.add('quickAccessDensity');
     setQuickAccessDensity(mode);
     void chrome?.storage?.local?.set?.({ quickAccessDensity: mode } as LocalSettings);
   }, []);
 
   const handleToggleTabsDensity = useCallback((mode: 'relaxed' | 'compact') => {
+    dirtySettingsKeysRef.current.add('tabsDensity');
     setTabsDensity(mode);
     void chrome?.storage?.local?.set?.({ tabsDensity: mode } as LocalSettings);
   }, []);
 
   const handleToggleMemorySaverBar = useCallback((show: boolean) => {
+    dirtySettingsKeysRef.current.add('showMemorySaverBar');
     setShowMemorySaverBar(show);
     void chrome?.storage?.local?.set?.({ showMemorySaverBar: show } as LocalSettings);
   }, []);
 
   const handleSetAutoArchiveInterval = useCallback((val: 'never' | '12h' | '24h' | '7d') => {
+    dirtySettingsKeysRef.current.add('autoArchiveInterval');
     setAutoArchiveIntervalState(val);
     void chrome?.storage?.local?.set?.({ autoArchiveInterval: val } as LocalSettings);
   }, []);
@@ -723,13 +800,10 @@ export const SettingsApp: React.FC = () => {
   const handleToggleEdgeTrigger = useCallback(
     async (enabled: boolean) => {
       if (!enabled) {
+        dirtySettingsKeysRef.current.add('edgeTriggerEnabled');
         setEdgeTriggerEnabled(false);
         await chrome?.storage?.local?.set?.({ edgeTriggerEnabled: false } as LocalSettings);
-        try {
-          chrome.runtime?.sendMessage?.({ type: 'SYNC_EDGE_TRIGGER', injectIntoOpenTabs: false });
-        } catch {
-          // ignore
-        }
+        sendRuntimeMessageSafely({ type: 'SYNC_EDGE_TRIGGER', injectIntoOpenTabs: false });
         return;
       }
 
@@ -742,19 +816,17 @@ export const SettingsApp: React.FC = () => {
         }
       }
 
+      dirtySettingsKeysRef.current.add('edgeTriggerEnabled');
       setHasEdgeHostPermission(true);
       setEdgeTriggerEnabled(true);
       await chrome?.storage?.local?.set?.({ edgeTriggerEnabled: true } as LocalSettings);
-      try {
-        chrome.runtime?.sendMessage?.({ type: 'SYNC_EDGE_TRIGGER', injectIntoOpenTabs: true });
-      } catch {
-        // ignore
-      }
+      sendRuntimeMessageSafely({ type: 'SYNC_EDGE_TRIGGER', injectIntoOpenTabs: true });
     },
     [hasEdgeHostPermission]
   );
 
   const handleChangeEdgeTriggerMode = useCallback((nextMode: EdgeTriggerMode) => {
+    dirtySettingsKeysRef.current.add('edgeTriggerMode');
     setEdgeTriggerMode(nextMode);
     void chrome?.storage?.local?.set?.({ edgeTriggerMode: nextMode } as LocalSettings);
   }, []);
@@ -762,6 +834,7 @@ export const SettingsApp: React.FC = () => {
   const handleToggleTabPageFocus = useCallback(
     async (enabled: boolean) => {
       if (!enabled) {
+        dirtySettingsKeysRef.current.add('tabPageFocusEnabled');
         setTabPageFocusEnabled(false);
         await chrome?.storage?.local?.set?.({ tabPageFocusEnabled: false } as LocalSettings);
         return;
@@ -776,6 +849,7 @@ export const SettingsApp: React.FC = () => {
         }
       }
 
+      dirtySettingsKeysRef.current.add('tabPageFocusEnabled');
       setHasEdgeHostPermission(true);
       setTabPageFocusEnabled(true);
       await chrome?.storage?.local?.set?.({ tabPageFocusEnabled: true } as LocalSettings);
@@ -786,16 +860,13 @@ export const SettingsApp: React.FC = () => {
   const handleToggleHighlightPill = useCallback(
     async (enabled: boolean) => {
       if (!enabled) {
+        dirtySettingsKeysRef.current.add('highlightPillEnabled');
         setHighlightPillEnabled(false);
         await chrome?.storage?.local?.set?.({ highlightPillEnabled: false } as LocalSettings);
-        try {
-          chrome.runtime?.sendMessage?.({
-            type: 'SYNC_HIGHLIGHT_PILL',
-            injectIntoOpenTabs: false
-          });
-        } catch {
-          // ignore
-        }
+        sendRuntimeMessageSafely({
+          type: 'SYNC_HIGHLIGHT_PILL',
+          injectIntoOpenTabs: false
+        });
         return;
       }
 
@@ -808,22 +879,20 @@ export const SettingsApp: React.FC = () => {
         }
       }
 
+      dirtySettingsKeysRef.current.add('highlightPillEnabled');
       setHasEdgeHostPermission(true);
       setHighlightPillEnabled(true);
       await chrome?.storage?.local?.set?.({ highlightPillEnabled: true } as LocalSettings);
-      try {
-        chrome.runtime?.sendMessage?.({
-          type: 'SYNC_HIGHLIGHT_PILL',
-          injectIntoOpenTabs: true
-        });
-      } catch {
-        // ignore
-      }
+      sendRuntimeMessageSafely({
+        type: 'SYNC_HIGHLIGHT_PILL',
+        injectIntoOpenTabs: true
+      });
     },
     [hasEdgeHostPermission]
   );
 
   const handleChangeHighlightPillActions = useCallback((nextActions: HighlightPillActions) => {
+    dirtySettingsKeysRef.current.add('highlightPillActions');
     const normalized = normalizeHighlightPillActions(nextActions);
     setHighlightPillActions(normalized);
     void chrome?.storage?.local?.set?.({ highlightPillActions: normalized } as LocalSettings);
@@ -848,7 +917,11 @@ export const SettingsApp: React.FC = () => {
       if (chrome?.tabs?.query && chrome?.tabs?.update) {
         const tabs = await chrome.tabs.query({ currentWindow: true });
         const existing = Array.isArray(tabs)
-          ? tabs.find((t) => typeof t.id === 'number' && t.url?.startsWith(shortcutsUrl))
+          ? tabs.find(
+              (t) =>
+                typeof t.id === 'number' &&
+                (t.url?.startsWith(shortcutsUrl) || t.pendingUrl?.startsWith(shortcutsUrl))
+            )
           : undefined;
         if (existing && typeof existing.id === 'number') {
           await chrome.tabs.update(existing.id, { active: true });
@@ -876,9 +949,14 @@ export const SettingsApp: React.FC = () => {
 
     try {
       let count = 0;
+      let skippedAudibleCount = 0;
       const currentTabs = (await chrome?.tabs?.query?.({ currentWindow: true })) || [];
       for (const tab of currentTabs) {
         if (typeof tab.id === 'number' && !tab.active && !tab.discarded) {
+          if (tab.audible) {
+            skippedAudibleCount++;
+            continue;
+          }
           try {
             await chrome.tabs.discard(tab.id);
             count++;
@@ -890,8 +968,14 @@ export const SettingsApp: React.FC = () => {
 
       if (!isMountedRef.current) return;
       if (count > 0) {
+        const audibleSuffix =
+          skippedAudibleCount > 0 ? ` (${skippedAudibleCount} playing audio kept awake)` : '';
         setHibernateFeedback({
-          text: `Hibernated ${count} background ${count === 1 ? 'tab' : 'tabs'} (~${count * 75} MB freed)`
+          text: `Hibernated ${count} background ${count === 1 ? 'tab' : 'tabs'} (~${count * 75} MB freed)${audibleSuffix}`
+        });
+      } else if (skippedAudibleCount > 0) {
+        setHibernateFeedback({
+          text: `Skipped ${skippedAudibleCount} background ${skippedAudibleCount === 1 ? 'tab' : 'tabs'} currently playing audio.`
         });
       } else {
         setHibernateFeedback({
@@ -948,16 +1032,18 @@ export const SettingsApp: React.FC = () => {
     })).filter((entry) => entry.items.length > 0);
   }, [normalizedSearch, isMacShortcuts]);
 
-  const showGlobalShortcutCard = isSearching
-    ? matchesSearchQuery(
-        `${SETTING_SEARCH_INDEX['global-shortcut']} ${sidebarShortcut}`,
-        normalizedSearch
-      )
-    : activeSection === 'shortcuts';
-
   const showShortcutGroups = isSearching
     ? filteredShortcutGroups.length > 0
     : activeSection === 'shortcuts';
+
+  const hasValidQuickAccessSelection = Boolean(
+    activeFolderIds.quickAccessId &&
+      allFolders.some((f) => f.id === activeFolderIds.quickAccessId)
+  );
+  const hasValidWorkspaceSelection = Boolean(
+    activeFolderIds.workspaceId &&
+      allFolders.some((f) => f.id === activeFolderIds.workspaceId)
+  );
 
   const hasAnySearchMatch = useMemo(() => {
     if (!isSearching) return true;
@@ -1037,7 +1123,7 @@ export const SettingsApp: React.FC = () => {
                   backgroundColor: 'var(--theme-surface-bg)',
                   borderColor: 'var(--theme-border-subtle)'
                 }}
-                className="w-full rounded-lg border py-1.5 pl-8 pr-7 text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:border-[var(--theme-accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)]/30"
+                className="w-full rounded-lg border py-1.5 pl-8 pr-7 text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:border-[var(--theme-accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)]/30 [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none"
               />
               {searchQuery && (
                 <button
@@ -1831,10 +1917,19 @@ export const SettingsApp: React.FC = () => {
                     </label>
                     <select
                       id={quickAccessSelectId}
-                      value={activeFolderIds.quickAccessId || ''}
+                      value={
+                        hasValidQuickAccessSelection ? activeFolderIds.quickAccessId || '' : ''
+                      }
                       onChange={(e) => void setQuickAccessFolderId(e.target.value)}
                       className="w-full rounded-lg border border-zinc-300 dark:border-white/15 bg-white dark:bg-zinc-900 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-[var(--theme-accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)]/30"
                     >
+                      {!hasValidQuickAccessSelection && (
+                        <option value="" disabled>
+                          {allFolders.length === 0
+                            ? 'Loading bookmark folders...'
+                            : 'Select a bookmark folder...'}
+                        </option>
+                      )}
                       {allFolders.map((folder) => (
                         <option key={folder.id} value={folder.id}>
                           {folder.path}
@@ -1852,10 +1947,19 @@ export const SettingsApp: React.FC = () => {
                     </label>
                     <select
                       id={workspaceSelectId}
-                      value={activeFolderIds.workspaceId || ''}
+                      value={
+                        hasValidWorkspaceSelection ? activeFolderIds.workspaceId || '' : ''
+                      }
                       onChange={(e) => void setWorkspaceFolderId(e.target.value)}
                       className="w-full rounded-lg border border-zinc-300 dark:border-white/15 bg-white dark:bg-zinc-900 px-3 py-2 text-xs text-zinc-900 dark:text-zinc-100 focus:border-[var(--theme-accent)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)]/30"
                     >
+                      {!hasValidWorkspaceSelection && (
+                        <option value="" disabled>
+                          {allFolders.length === 0
+                            ? 'Loading bookmark folders...'
+                            : 'Select a bookmark folder...'}
+                        </option>
+                      )}
                       {allFolders.map((folder) => (
                         <option key={folder.id} value={folder.id}>
                           {folder.path}

@@ -6,17 +6,33 @@
     <title>Arctic Command</title>
     <script src="themeInit.js"></script>
     <style>
-      html, body {
+      :where(html, body) {
+        color-scheme: light;
         background-color: #fafafa;
         margin: 0;
         padding: 0;
         height: 100%;
       }
-      html.soft, html.soft body {
-        background-color: #e6e7ec;
+      :where(html.light[data-soft-surface="true"], html.light[data-soft-surface="true"] body) {
+        color-scheme: light;
+        background-color: #ede6da;
       }
-      html.dark, html.dark body {
+      :where(html.dark, html.dark body) {
+        color-scheme: dark;
         background-color: #09090b;
+      }
+      :where(html.dark[data-soft-surface="true"], html.dark[data-soft-surface="true"] body) {
+        color-scheme: dark;
+        background-color: #252932;
+      }
+      :where(html.dark[data-color-theme="nordic-dusk"], html.dark[data-color-theme="nordic-dusk"] body) {
+        background-color: #2e3440;
+      }
+      :where(html.dark[data-color-theme="everforest-mist"], html.dark[data-color-theme="everforest-mist"] body) {
+        background-color: #2d353b;
+      }
+      :where(html.dark[data-color-theme="velvet-frappe"], html.dark[data-color-theme="velvet-frappe"] body) {
+        background-color: #292c3c;
       }
     </style>
     <!-- @chrome-workaround(newtab-omnibox-focus): Redirect stub to bypass Chrome newtab Omnibox focus stealing -->

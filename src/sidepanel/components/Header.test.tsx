@@ -355,4 +355,31 @@ describe('Header component', () => {
     fireEvent.click(copyBtn);
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(githubCommandUrl);
   });
+
+  it('preserves non-default ports on localhost/HTTP(S) URLs and keeps non-HTTP scheme prefixes intact (M6, L1)', () => {
+    const { rerender } = render(
+      <Header {...defaultProps} activeTabUrl="http://localhost:3000/dashboard?tab=1" />
+    );
+    expect(screen.getByText('localhost:3000/dashboard?tab=1')).toBeInTheDocument();
+    expect(screen.getByLabelText('Back')).toBeInTheDocument();
+    expect(screen.getByLabelText('Copy URL')).toBeInTheDocument();
+
+    // Standard port 443 on HTTPS is omitted cleanly
+    rerender(<Header {...defaultProps} activeTabUrl="https://www.example.com:443/docs" />);
+    expect(screen.getByText('example.com/docs')).toBeInTheDocument();
+
+    // Non-HTTP schemes with empty URL.hostname retain their scheme prefix
+    rerender(<Header {...defaultProps} activeTabUrl="blob:https://example.com/550e8400-e29b" />);
+    expect(screen.getByText('blob:https://example.com/550e8400-e29b')).toBeInTheDocument();
+
+    rerender(<Header {...defaultProps} activeTabUrl="view-source:https://example.com/index.html" />);
+    expect(screen.getByText('view-source:https://example.com/index.html')).toBeInTheDocument();
+
+    // Reload menu exposes menu/menuitem roles and clamps maxWidth for narrow Side Panels
+    const reloadBtn = screen.getByLabelText('Reload');
+    fireEvent.contextMenu(reloadBtn);
+    const menu = screen.getByRole('menu');
+    expect(menu.style.maxWidth).toBe('calc(100vw - 16px)');
+    expect(screen.getAllByRole('menuitem')).toHaveLength(2);
+  });
 });
