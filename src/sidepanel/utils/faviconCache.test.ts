@@ -4,7 +4,9 @@ import {
   FAVICON_CACHE_STORAGE_KEY,
   FAVICON_PROBE_URL,
   MAX_CACHED_FAVICONS,
+  MAX_FAVICON_ICON_URL_LENGTH,
   captureVerifiedTabFavicon,
+  ensureFaviconCacheHydrated,
   fetchRealChromeFaviconDataUrl,
   getCachedFaviconEntry,
   getFaviconCacheKey,
@@ -322,5 +324,223 @@ describe('faviconCache utilities', () => {
     expect(results[0]).toMatch(/^data:image\/png;base64,/);
     expect(results[1]).toBe(results[0]);
     expect(results[2]).toBe(results[0]);
+  });
+
+  it('invalidates and refreshes stale dataUrl when a site updates its favIconUrl (H1)', async () => {
+    vi.useFakeTimers();
+    const globeBytes = [1, 2, 3, 4];
+    const v1Bytes = [11, 22, 33, 44];
+    const v2Bytes = [55, 66, 77, 88];
+    let v2CommittedInChrome = false;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(encodeURIComponent(FAVICON_PROBE_URL))) {
+        return makePngResponse(globeBytes);
+      }
+      if (url.includes(encodeURIComponent('http://localhost:3000'))) {
+        return makePngResponse(v2CommittedInChrome ? v2Bytes : globeBytes);
+      }
+      return makePngResponse(globeBytes);
+    });
+
+    await hydrateFaviconCache();
+    const key = getFaviconCacheKey('http://localhost:3000');
+    const v1DataUrl = `data:image/png;base64,${btoa(String.fromCharCode(...v1Bytes))}`;
+
+    await upsertCachedFaviconEntries({
+      [key]: {
+        dataUrl: v1DataUrl,
+        iconUrl: 'http://localhost:3000/v1.png',
+        pageUrl: 'http://localhost:3000',
+        updatedAt: 1000
+      }
+    });
+    expect(getCachedFaviconEntry('http://localhost:3000')?.dataUrl).toBe(v1DataUrl);
+
+    // App on localhost:3000 updates favicon to v2.png before FaviconService commits v2 bytes
+    await recordVerifiedImgFavicon({
+      faviconSrc: 'http://localhost:3000/v2.png',
+      pageUrl: 'http://localhost:3000'
+    });
+
+    // Stale v1 dataUrl must NOT remain pinned to v2.png
+    expect(getCachedFaviconEntry('http://localhost:3000')?.iconUrl).toBe(
+      'http://localhost:3000/v2.png'
+    );
+    expect(getCachedFaviconEntry('http://localhost:3000')?.dataUrl).toBeUndefined();
+
+    // Once FaviconService commits v2 bytes, the 750ms delayed retry upgrades dataUrl to v2
+    v2CommittedInChrome = true;
+    await vi.advanceTimersByTimeAsync(800);
+
+    const updated = getCachedFaviconEntry('http://localhost:3000');
+    expect(updated?.iconUrl).toBe('http://localhost:3000/v2.png');
+    expect(updated?.dataUrl).toBe(
+      `data:image/png;base64,${btoa(String.fromCharCode(...v2Bytes))}`
+    );
+  });
+
+  it('ignores out-of-order older storage.onChanged echoes and prunes externally cleared cache (H2)', async () => {
+    const addListenerSpy = vi.spyOn(chrome.storage.onChanged, 'addListener');
+    await hydrateFaviconCache();
+    const storageListener = addListenerSpy.mock.calls[0]?.[0];
+    expect(storageListener).toBeTypeOf('function');
+
+    const key = getFaviconCacheKey('https://race.example.com');
+
+    await upsertCachedFaviconEntries({
+      [key]: {
+        dataUrl: 'data:image/png;base64,TkVX',
+        iconUrl: 'https://race.example.com/new.ico',
+        pageUrl: 'https://race.example.com',
+        updatedAt: 5000
+      }
+    });
+
+    // Simulate an out-of-order older storage.onChanged echo (updatedAt: 3000 < 5000)
+    storageListener!(
+      {
+        [FAVICON_CACHE_STORAGE_KEY]: {
+          oldValue: {},
+          newValue: {
+            [key]: {
+              dataUrl: 'data:image/png;base64,T0xE',
+              iconUrl: 'https://race.example.com/old.ico',
+              pageUrl: 'https://race.example.com',
+              updatedAt: 3000
+            }
+          }
+        }
+      },
+      'local'
+    );
+
+    // Newer entry must be preserved
+    expect(getCachedFaviconEntry('https://race.example.com')?.iconUrl).toBe(
+      'https://race.example.com/new.ico'
+    );
+
+    // External storage clear when no flush is active removes stale entries from memoryCache
+    storageListener!(
+      {
+        [FAVICON_CACHE_STORAGE_KEY]: {
+          oldValue: {},
+          newValue: undefined
+        }
+      },
+      'local'
+    );
+    expect(getCachedFaviconEntry('https://race.example.com')).toBeUndefined();
+  });
+
+  it('normalizes .new shortcut fallback URLs, prefers tabKey dataUrl over incomplete pageKey entry, and avoids redundant hydration reads (M3)', async () => {
+    await hydrateFaviconCache();
+    const getSpy = vi.spyOn(chrome.storage.local, 'get');
+    getSpy.mockClear();
+
+    // 1. Cold-cache .new shortcut resolves /_favicon/ against canonical docs.google.com URL
+    const docsHook = renderHook(() => useResolvedFavicon({ pageUrl: 'https://docs.new' }));
+    expect(docsHook.result.current.faviconSrc).toContain(
+      encodeURIComponent('https://docs.google.com/document/')
+    );
+    expect(docsHook.result.current.faviconSrc).not.toContain(
+      encodeURIComponent('https://docs.new')
+    );
+
+    // Already-hydrated ensureFaviconCacheHydrated performs 0 storage reads
+    ensureFaviconCacheHydrated();
+    expect(getSpy).not.toHaveBeenCalled();
+    docsHook.unmount();
+
+    // 2. When pageKey has only iconUrl and redirected same-site tabKey has verified dataUrl, prefers tabKey's dataUrl
+    const pageKey = getFaviconCacheKey('https://portal.example.com');
+    const tabKey = getFaviconCacheKey('https://app.portal.example.com/home');
+    await upsertCachedFaviconEntries({
+      [pageKey]: {
+        iconUrl: 'https://portal.example.com/favicon.ico',
+        pageUrl: 'https://portal.example.com',
+        updatedAt: 1000
+      },
+      [tabKey]: {
+        dataUrl: 'data:image/png;base64,VERIFIED',
+        iconUrl: 'https://app.portal.example.com/favicon.ico',
+        pageUrl: 'https://app.portal.example.com/home',
+        updatedAt: 1001
+      }
+    });
+
+    const redirectHook = renderHook(() =>
+      useResolvedFavicon({
+        pageUrl: 'https://portal.example.com',
+        tab: {
+          id: 9,
+          url: 'https://app.portal.example.com/home'
+        } as chrome.tabs.Tab
+      })
+    );
+    expect(redirectHook.result.current.faviconSrc).toBe('data:image/png;base64,VERIFIED');
+    redirectHook.unmount();
+  });
+
+  it('rejects non-image /_favicon/ MIME types, oversized HTTP icon URLs, and refreshes pending 750ms retry targets (M4)', async () => {
+    vi.useFakeTimers();
+
+    // Oversized HTTP URL rejected
+    const hugeUrl = `https://example.com/${'a'.repeat(MAX_FAVICON_ICON_URL_LENGTH)}`;
+    expect(isLoadableTabFaviconUrl(hugeUrl)).toBe(false);
+
+    // Non-image content-type rejected; parameterized image/png; charset=binary normalized
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(encodeURIComponent(FAVICON_PROBE_URL))) {
+        return makePngResponse([1, 1, 1]);
+      }
+      if (url.includes(encodeURIComponent('https://html-error.example.com'))) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'text/html; charset=utf-8' },
+          arrayBuffer: () => Promise.resolve(new Uint8Array([60, 104, 116, 109, 108]).buffer)
+        } as unknown as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'image/png; charset=binary' },
+        arrayBuffer: () => Promise.resolve(new Uint8Array([9, 9, 9]).buffer)
+      } as unknown as Response;
+    });
+
+    expect(await fetchRealChromeFaviconDataUrl('https://html-error.example.com')).toBe('');
+    expect(await fetchRealChromeFaviconDataUrl('https://charset-png.example.com')).toMatch(
+      /^data:image\/png;base64,/
+    );
+
+    // Rapid tab favIconUrl updates during the 750ms retry window retry with the latest favIconUrl
+    let ready = false;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(encodeURIComponent(FAVICON_PROBE_URL))) {
+        return makePngResponse([1, 1, 1]);
+      }
+      return makePngResponse(ready ? [7, 7, 7] : [1, 1, 1]);
+    });
+
+    await captureVerifiedTabFavicon({
+      url: 'https://spa.example.com',
+      favIconUrl: 'https://spa.example.com/loading-spinner.png'
+    });
+    await captureVerifiedTabFavicon({
+      url: 'https://spa.example.com',
+      favIconUrl: 'https://spa.example.com/final-brand.png'
+    });
+
+    ready = true;
+    await vi.advanceTimersByTimeAsync(800);
+
+    expect(getCachedFaviconEntry('https://spa.example.com')?.iconUrl).toBe(
+      'https://spa.example.com/final-brand.png'
+    );
   });
 });

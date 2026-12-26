@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { SettingsApp } from './App';
 import { openArcticSettingsPage } from '../shared/openSettings';
+import { detectIsMacPlatform } from '../shared/shortcuts';
+import { readThemeBootstrap, resetThemeBootstrapForTests } from '../sidepanel/utils/theme';
 import { mockChrome } from '../test/setup';
 
 describe('Full-page SettingsApp', () => {
@@ -316,7 +318,7 @@ describe('Full-page SettingsApp', () => {
     expect(screen.getByRole('heading', { level: 1, name: 'Appearance' })).toBeInTheDocument();
   });
 
-  it('skips background shortcut polling when document is hidden', async () => {
+  it('skips background shortcut polling on non-shortcut sections and when document is hidden, and polls only while viewing Shortcuts', async () => {
     vi.useFakeTimers();
     try {
       const getAllSpy = vi.spyOn(chrome.commands, 'getAll');
@@ -326,6 +328,25 @@ describe('Full-page SettingsApp', () => {
       });
       getAllSpy.mockClear();
 
+      // Visible on Appearance (default) -> 0 background polling calls
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3500);
+      });
+      expect(getAllSpy).not.toHaveBeenCalled();
+
+      // Switch to Keyboard Shortcuts -> polls while visible
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Keyboard Shortcuts' }));
+      });
+      getAllSpy.mockClear();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1600);
+      });
+      expect(getAllSpy).toHaveBeenCalledTimes(1);
+
+      // Pauses polling when hidden
+      getAllSpy.mockClear();
       Object.defineProperty(document, 'visibilityState', {
         configurable: true,
         value: 'hidden'
@@ -341,6 +362,136 @@ describe('Full-page SettingsApp', () => {
         value: 'visible'
       });
       vi.useRealTimers();
+    }
+  });
+
+  it('preserves audible background tabs during Hibernate Tabs, handles "/" shortcut from checkboxes, and survives slow loadSettings / rejected sendMessage / throwing matchMedia', async () => {
+    resetThemeBootstrapForTests();
+    let resolveInitialStorageGet: ((val: Record<string, unknown>) => void) | null = null;
+    const origGet = chrome.storage.local.get;
+    const origSendMessage = chrome.runtime.sendMessage;
+    const origMatchMedia = window.matchMedia;
+
+    try {
+      mockChrome.__setHostPermissionsGranted(true);
+      // 1. Slow initial storage read must NOT overwrite a faster user theme click (M2)
+      chrome.storage.local.get = vi.fn((keys?: unknown) => {
+        if (Array.isArray(keys) && keys.includes('theme') && !resolveInitialStorageGet) {
+          return new Promise((resolve) => {
+            resolveInitialStorageGet = resolve as (val: Record<string, unknown>) => void;
+          });
+        }
+        return (origGet as (k?: unknown) => Promise<unknown>)(keys);
+      }) as unknown as typeof chrome.storage.local.get;
+
+      // Rejected MV3 runtime.sendMessage Promise must not cause unhandled rejections
+      chrome.runtime.sendMessage = vi.fn(() =>
+        Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'))
+      ) as unknown as typeof chrome.runtime.sendMessage;
+
+      window.matchMedia = vi.fn(() => {
+        throw new Error('matchMedia unavailable');
+      });
+
+      mockChrome.__setTabs([
+        {
+          id: 1,
+          windowId: 10,
+          active: true,
+          discarded: false,
+          url: 'chrome-extension://mock-extension-id/settings.html'
+        } as chrome.tabs.Tab,
+        {
+          id: 2,
+          windowId: 10,
+          active: false,
+          discarded: false,
+          audible: true,
+          url: 'https://music.youtube.com/watch?v=1'
+        } as chrome.tabs.Tab,
+        {
+          id: 3,
+          windowId: 10,
+          active: false,
+          discarded: false,
+          audible: false,
+          url: 'https://docs.example.com'
+        } as chrome.tabs.Tab
+      ]);
+
+      render(<SettingsApp />);
+
+      // User clicks Dark (and System to exercise throwing matchMedia) before initial storage.get resolves
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'System' }));
+        fireEvent.click(screen.getByRole('button', { name: 'Dark' }));
+      });
+
+      // Now slow initial storage read resolves with stale 'light'
+      await act(async () => {
+        resolveInitialStorageGet?.({
+          theme: 'light',
+          colorTheme: 'glacier-blue',
+          highlightPillEnabled: true
+        });
+      });
+
+      // User's 'dark' click is preserved while untouched colorTheme hydrated to 'glacier-blue'
+      expect(screen.getByRole('button', { name: 'Dark' })).toHaveAttribute('aria-pressed', 'true');
+      expect(readThemeBootstrap()).toEqual({
+        theme: 'dark',
+        colorTheme: 'glacier-blue'
+      });
+
+      // 2. Rejected sendMessage Promise when toggling Highlight Pill off/on is swallowed cleanly
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Browsing & Overlays' }));
+      });
+      const translateCheckbox = await screen.findByRole('checkbox', { name: /Translate/i });
+
+      // Pressing "/" while focused on a checkbox jumps focus to search input (L1)
+      translateCheckbox.focus();
+      fireEvent.keyDown(translateCheckbox, { key: '/' });
+      expect(document.activeElement).toBe(screen.getByLabelText('Search settings and shortcuts'));
+
+      const pillSwitch = screen.getByRole('switch', {
+        name: 'On-Page Highlight Pill (Share & Save Quotes)'
+      });
+      await act(async () => {
+        fireEvent.click(pillSwitch);
+      });
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({
+        type: 'SYNC_HIGHLIGHT_PILL',
+        injectIntoOpenTabs: false
+      });
+
+      // 3. Hibernate Tabs skips audible tab #2 and only discards silent tab #3 (M5)
+      vi.mocked(chrome.tabs.discard).mockClear();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Tabs & Memory' }));
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Hibernate Tabs' }));
+      });
+
+      expect(chrome.tabs.discard).toHaveBeenCalledTimes(1);
+      expect(chrome.tabs.discard).toHaveBeenCalledWith(3);
+      expect(
+        await screen.findByText(/Hibernated 1 background tab.*1 playing audio kept awake/i)
+      ).toBeInTheDocument();
+
+      // 4. Client Hints platform detection (L1)
+      expect(
+        detectIsMacPlatform({
+          platform: '',
+          userAgent: 'Mozilla/5.0',
+          userAgentData: { platform: 'macOS' }
+        })
+      ).toBe(true);
+    } finally {
+      chrome.storage.local.get = origGet;
+      chrome.runtime.sendMessage = origSendMessage;
+      window.matchMedia = origMatchMedia;
     }
   });
 });
@@ -371,5 +522,54 @@ describe('openArcticSettingsPage helper', () => {
       url: 'chrome-extension://mock-extension-id/settings.html#shortcuts'
     });
     expect(chrome.tabs.create).not.toHaveBeenCalled();
+  });
+
+  it('prefers current-window pendingUrl settings tab and falls back to tabs.create if tabs.update fails on a closed tab (H3)', async () => {
+    const origQuery = chrome.tabs.query;
+    const origUpdate = chrome.tabs.update;
+    try {
+      const otherWindowTab = {
+        id: 11,
+        windowId: 1,
+        active: false,
+        url: 'chrome-extension://mock-extension-id/settings.html#about'
+      } as chrome.tabs.Tab;
+      const currentWindowLoadingTab = {
+        id: 22,
+        windowId: 2,
+        active: false,
+        url: '',
+        pendingUrl: 'chrome-extension://mock-extension-id/settings.html#appearance'
+      } as chrome.tabs.Tab;
+
+      mockChrome.__setTabs([otherWindowTab, currentWindowLoadingTab]);
+      chrome.tabs.query = vi.fn(async (queryInfo: chrome.tabs.QueryInfo) => {
+        if (queryInfo?.currentWindow) return [currentWindowLoadingTab];
+        return [otherWindowTab, currentWindowLoadingTab];
+      }) as unknown as typeof chrome.tabs.query;
+
+      vi.mocked(chrome.tabs.update).mockClear();
+      vi.mocked(chrome.tabs.create).mockClear();
+
+      await openArcticSettingsPage('shortcuts');
+      expect(chrome.tabs.update).toHaveBeenCalledWith(22, {
+        active: true,
+        url: 'chrome-extension://mock-extension-id/settings.html#shortcuts'
+      });
+      expect(chrome.tabs.create).not.toHaveBeenCalled();
+
+      // Simulate tab closing mid-race causing tabs.update to reject -> must fall back to tabs.create
+      chrome.tabs.update = vi.fn(() =>
+        Promise.reject(new Error('No tab with id: 22.'))
+      ) as unknown as typeof chrome.tabs.update;
+
+      await openArcticSettingsPage('folders');
+      expect(chrome.tabs.create).toHaveBeenCalledWith({
+        url: 'chrome-extension://mock-extension-id/settings.html#folders'
+      });
+    } finally {
+      chrome.tabs.query = origQuery;
+      chrome.tabs.update = origUpdate;
+    }
   });
 });

@@ -283,6 +283,9 @@ export function applyThemeToDocument(
       root.classList.remove('dark');
       root.classList.add('light');
     }
+    if (root.style) {
+      root.style.colorScheme = effective;
+    }
     root.setAttribute('data-theme-mode', theme);
     root.setAttribute('data-color-theme', colorTheme);
     if (theme === 'soft' || isComfortColorTheme(colorTheme)) {

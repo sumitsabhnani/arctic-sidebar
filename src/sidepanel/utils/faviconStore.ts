@@ -9,6 +9,7 @@ import {
 export const FAVICON_CACHE_STORAGE_KEY = 'cachedFaviconsByKey';
 export const MAX_CACHED_FAVICONS = 250;
 export const MAX_FAVICON_DATA_URL_LENGTH = 24576;
+export const MAX_FAVICON_ICON_URL_LENGTH = 4096;
 export const DEFAULT_FAVICON_CAPTURE_SIZE = 32;
 export const FAVICON_PROBE_URL = 'https://arctic-favicon-probe.invalid/';
 
@@ -49,12 +50,19 @@ const SHARED_HOSTING_SUFFIXES = new Set([
   'azurewebsites.net'
 ]);
 
+interface PendingFaviconRetry {
+  timer: ReturnType<typeof setTimeout>;
+  tab: Pick<chrome.tabs.Tab, 'url' | 'pendingUrl' | 'favIconUrl'>;
+  bookmarkUrl?: string;
+  size: number;
+}
+
 const memoryCache = new Map<string, CachedFaviconEntry>();
 const subscribersByKey = new Map<string, Set<() => void>>();
 const defaultGlobeBySize = new Map<number, string>();
 const inFlightDefaultProbeBySize = new Map<number, Promise<string>>();
 const inFlightFaviconFetchByKey = new Map<string, Promise<string>>();
-const pendingDelayedRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingDelayedRetries = new Map<string, PendingFaviconRetry>();
 
 let hasHydratedFromStorage = false;
 let hydrationPromise: Promise<Record<string, CachedFaviconEntry>> | null = null;
@@ -181,12 +189,15 @@ export function isLoadableTabFaviconUrl(favIconUrl?: string): boolean {
   const lower = trimmed.toLowerCase();
 
   if (lower.startsWith('https://') || lower.startsWith('http://')) {
-    return true;
+    return trimmed.length <= MAX_FAVICON_ICON_URL_LENGTH;
   }
   if (lower.startsWith('data:image/')) {
     return trimmed.length <= MAX_FAVICON_DATA_URL_LENGTH;
   }
   if (lower.startsWith('chrome-extension://')) {
+    if (trimmed.length > MAX_FAVICON_ICON_URL_LENGTH) {
+      return false;
+    }
     const ownId = typeof chrome !== 'undefined' ? chrome.runtime?.id : undefined;
     if (ownId) {
       return lower.startsWith(`chrome-extension://${ownId.toLowerCase()}/`);
@@ -291,7 +302,11 @@ async function fetchChromeFaviconRawDataUrl(pageUrl: string, size: number): Prom
     if (!buf || buf.byteLength === 0) {
       return '';
     }
-    const mime = resp.headers?.get?.('content-type') || 'image/png';
+    const rawContentType = resp.headers?.get?.('content-type') || 'image/png';
+    const mime = rawContentType.split(';')[0].trim().toLowerCase() || 'image/png';
+    if (!mime.startsWith('image/')) {
+      return '';
+    }
     const dataUrl = arrayBufferToDataUrl(buf, mime);
     if (dataUrl.length > MAX_FAVICON_DATA_URL_LENGTH) {
       return '';
@@ -362,24 +377,85 @@ export async function fetchRealChromeFaviconDataUrl(
   return requestPromise;
 }
 
+function sanitizeStoredFaviconEntry(raw: unknown): CachedFaviconEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const candidate = raw as Partial<CachedFaviconEntry>;
+  const dataUrl =
+    typeof candidate.dataUrl === 'string' && isLoadableTabFaviconUrl(candidate.dataUrl)
+      ? candidate.dataUrl.trim()
+      : undefined;
+  const iconUrl =
+    typeof candidate.iconUrl === 'string' && isLoadableTabFaviconUrl(candidate.iconUrl)
+      ? candidate.iconUrl.trim()
+      : undefined;
+  if (!dataUrl && !iconUrl) return null;
+  const pageUrl =
+    typeof candidate.pageUrl === 'string' &&
+    candidate.pageUrl.trim().length > 0 &&
+    candidate.pageUrl.trim().length <= MAX_FAVICON_ICON_URL_LENGTH
+      ? candidate.pageUrl.trim()
+      : undefined;
+  const updatedAt =
+    typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
+      ? candidate.updatedAt
+      : 0;
+  return {
+    ...(dataUrl ? { dataUrl } : {}),
+    ...(iconUrl ? { iconUrl } : {}),
+    ...(pageUrl ? { pageUrl } : {}),
+    updatedAt
+  };
+}
+
+function sanitizeStoredFaviconMap(rawMap: unknown): Record<string, CachedFaviconEntry> {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+    return {};
+  }
+  const clean: Record<string, CachedFaviconEntry> = {};
+  for (const [key, rawEntry] of Object.entries(rawMap as Record<string, unknown>)) {
+    if (!key) continue;
+    const entry = sanitizeStoredFaviconEntry(rawEntry);
+    if (entry) {
+      clean[key] = entry;
+    }
+  }
+  return clean;
+}
+
 const handleStorageChanged = (
   changes: { [key: string]: chrome.storage.StorageChange },
   areaName: string
 ) => {
   if (areaName !== 'local' || !changes[FAVICON_CACHE_STORAGE_KEY]) return;
-  const incoming =
-    (changes[FAVICON_CACHE_STORAGE_KEY].newValue as Record<string, CachedFaviconEntry> | undefined) ||
-    {};
+  const incoming = sanitizeStoredFaviconMap(changes[FAVICON_CACHE_STORAGE_KEY].newValue);
   const changedKeys: string[] = [];
 
+  // Reconcile externally deleted/evicted keys when no local coalesced flush is in flight
+  if (!pendingStorageFlush && !activeFlushPromise) {
+    for (const existingKey of Array.from(memoryCache.keys())) {
+      if (!Object.prototype.hasOwnProperty.call(incoming, existingKey)) {
+        memoryCache.delete(existingKey);
+        changedKeys.push(existingKey);
+      }
+    }
+  }
+
   for (const [key, entry] of Object.entries(incoming)) {
-    if (!key || !entry) continue;
     const prev = memoryCache.get(key);
+    const entryTs = entry.updatedAt || 0;
+    const prevTs = prev?.updatedAt || 0;
+
+    // Never allow an older storage echo to overwrite a newer optimistic in-memory entry
+    if (prev && entryTs < prevTs) {
+      continue;
+    }
+
     if (
       !prev ||
-      entry.updatedAt > prev.updatedAt ||
-      (entry.dataUrl && entry.dataUrl !== prev.dataUrl) ||
-      (entry.iconUrl && entry.iconUrl !== prev.iconUrl)
+      entryTs > prevTs ||
+      entry.dataUrl !== prev.dataUrl ||
+      entry.iconUrl !== prev.iconUrl ||
+      entry.pageUrl !== prev.pageUrl
     ) {
       memoryCache.set(key, entry);
       changedKeys.push(key);
@@ -403,6 +479,18 @@ function ensureStorageListener(): void {
   chrome.storage.onChanged.addListener(handleStorageChanged);
 }
 
+/**
+ * Triggers one-time background storage hydration and listener attachment in O(1)
+ * without cloning `memoryCache` on every mounted component row.
+ */
+export function ensureFaviconCacheHydrated(): void {
+  ensureStorageListener();
+  if (hasHydratedFromStorage || hydrationPromise) {
+    return;
+  }
+  void hydrateFaviconCache();
+}
+
 export async function hydrateFaviconCache(): Promise<Record<string, CachedFaviconEntry>> {
   ensureStorageListener();
   if (hasHydratedFromStorage) {
@@ -416,11 +504,9 @@ export async function hydrateFaviconCache(): Promise<Record<string, CachedFavico
     try {
       if (typeof chrome !== 'undefined' && chrome.storage?.local?.get) {
         const res = await chrome.storage.local.get([FAVICON_CACHE_STORAGE_KEY]);
-        const stored =
-          (res?.[FAVICON_CACHE_STORAGE_KEY] as Record<string, CachedFaviconEntry> | undefined) || {};
+        const stored = sanitizeStoredFaviconMap(res?.[FAVICON_CACHE_STORAGE_KEY]);
         const changedKeys: string[] = [];
         for (const [key, entry] of Object.entries(stored)) {
-          if (!key || !entry) continue;
           const existing = memoryCache.get(key);
           if (!existing || (entry.updatedAt || 0) >= (existing.updatedAt || 0)) {
             if (
@@ -499,24 +585,23 @@ async function performSingleStorageFlush(): Promise<void> {
     const existingData = chrome.storage?.local?.get
       ? await chrome.storage.local.get([FAVICON_CACHE_STORAGE_KEY])
       : {};
-    const stored =
-      (existingData?.[FAVICON_CACHE_STORAGE_KEY] as Record<string, CachedFaviconEntry> | undefined) ||
-      {};
+    const stored = sanitizeStoredFaviconMap(existingData?.[FAVICON_CACHE_STORAGE_KEY]);
 
     const merged: Record<string, CachedFaviconEntry> = { ...stored };
     for (const [k, memEntry] of memoryCache.entries()) {
       const prev = merged[k];
       if (!prev || memEntry.updatedAt >= (prev.updatedAt || 0)) {
+        const didIconUrlChange = Boolean(
+          memEntry.iconUrl && prev?.iconUrl && memEntry.iconUrl !== prev.iconUrl
+        );
+        const mergedDataUrl =
+          memEntry.dataUrl || (!didIconUrlChange ? prev?.dataUrl : undefined);
+        const mergedIconUrl = memEntry.iconUrl || prev?.iconUrl;
+        const mergedPageUrl = memEntry.pageUrl || prev?.pageUrl;
         merged[k] = {
-          ...(memEntry.dataUrl || prev?.dataUrl
-            ? { dataUrl: memEntry.dataUrl || prev?.dataUrl }
-            : {}),
-          ...(memEntry.iconUrl || prev?.iconUrl
-            ? { iconUrl: memEntry.iconUrl || prev?.iconUrl }
-            : {}),
-          ...(memEntry.pageUrl || prev?.pageUrl
-            ? { pageUrl: memEntry.pageUrl || prev?.pageUrl }
-            : {}),
+          ...(mergedDataUrl ? { dataUrl: mergedDataUrl } : {}),
+          ...(mergedIconUrl ? { iconUrl: mergedIconUrl } : {}),
+          ...(mergedPageUrl ? { pageUrl: mergedPageUrl } : {}),
           updatedAt: Math.max(memEntry.updatedAt || 0, prev?.updatedAt || 0)
         };
       }
@@ -597,8 +682,12 @@ export async function upsertCachedFaviconEntries(
     const patch = updatesByKey[key];
     if (!patch) continue;
     const prev = memoryCache.get(key);
-    const nextDataUrl = patch.dataUrl || prev?.dataUrl;
     const nextIconUrl = patch.iconUrl || prev?.iconUrl;
+    const didIconUrlChange = Boolean(
+      patch.iconUrl && prev?.iconUrl && patch.iconUrl !== prev.iconUrl
+    );
+    const nextDataUrl =
+      patch.dataUrl || (!didIconUrlChange ? prev?.dataUrl : undefined);
     const nextPageUrl = patch.pageUrl || prev?.pageUrl;
     if (!nextDataUrl && !nextIconUrl) continue;
 
@@ -608,11 +697,13 @@ export async function upsertCachedFaviconEntries(
       prev.iconUrl !== nextIconUrl ||
       prev.pageUrl !== nextPageUrl
     ) {
+      const nextUpdatedAt =
+        patch.updatedAt ?? (prev ? Math.max(now, (prev.updatedAt || 0) + 1) : now);
       memoryCache.set(key, {
         ...(nextDataUrl ? { dataUrl: nextDataUrl } : {}),
         ...(nextIconUrl ? { iconUrl: nextIconUrl } : {}),
         ...(nextPageUrl ? { pageUrl: nextPageUrl } : {}),
-        updatedAt: patch.updatedAt ?? now
+        updatedAt: nextUpdatedAt
       });
       changedKeys.push(key);
     }
@@ -642,6 +733,36 @@ export async function upsertCachedFaviconEntries(
   await scheduleCoalescedStorageFlush();
 }
 
+function scheduleDelayedFaviconRetry(
+  retryId: string,
+  tab: Pick<chrome.tabs.Tab, 'url' | 'pendingUrl' | 'favIconUrl'>,
+  bookmarkUrl: string | undefined,
+  size: number
+): void {
+  if (!retryId) return;
+  const existing = pendingDelayedRetries.get(retryId);
+  if (existing) {
+    existing.tab = tab;
+    existing.bookmarkUrl = bookmarkUrl;
+    existing.size = size;
+    return;
+  }
+  const timer = setTimeout(() => {
+    const latest = pendingDelayedRetries.get(retryId);
+    pendingDelayedRetries.delete(retryId);
+    if (!latest) return;
+    void captureVerifiedTabFavicon(latest.tab, latest.bookmarkUrl, {
+      size: latest.size,
+      allowDelayedRetry: false
+    });
+  }, 750);
+  pendingDelayedRetries.set(retryId, {
+    timer,
+    tab,
+    bookmarkUrl,
+    size
+  });
+}
 function collectTargetKeys(tabEffectiveUrl?: string, bookmarkUrl?: string): string[] {
   const keys = new Set<string>();
   const tabKey = getFaviconCacheKey(tabEffectiveUrl);
@@ -737,15 +858,8 @@ export async function captureVerifiedTabFavicon(
   // Chromium commits downloaded tab favicons to FaviconService slightly asynchronously after `favIconUrl` fires
   if (options?.allowDelayedRetry !== false) {
     const retryId = targetKeys[0];
-    if (retryId && !pendingDelayedRetryTimers.has(retryId)) {
-      const timer = setTimeout(() => {
-        pendingDelayedRetryTimers.delete(retryId);
-        void captureVerifiedTabFavicon(tab, bookmarkUrl, {
-          size,
-          allowDelayedRetry: false
-        });
-      }, 750);
-      pendingDelayedRetryTimers.set(retryId, timer);
+    if (retryId) {
+      scheduleDelayedFaviconRetry(retryId, tab, bookmarkUrl, size);
     }
   }
 
@@ -809,13 +923,27 @@ export async function recordVerifiedImgFavicon(params: {
         const upgradeUpdates: Record<string, Partial<CachedFaviconEntry>> = {};
         const upgradeNow = Date.now();
         for (const k of targetKeys) {
-          upgradeUpdates[k] = {
-            dataUrl: extracted,
-            pageUrl: effectivePageUrl,
-            updatedAt: upgradeNow
-          };
+          const current = memoryCache.get(k);
+          if (!current?.iconUrl || current.iconUrl === faviconSrc) {
+            upgradeUpdates[k] = {
+              dataUrl: extracted,
+              iconUrl: faviconSrc,
+              pageUrl: effectivePageUrl,
+              updatedAt: upgradeNow
+            };
+          }
         }
         await upsertCachedFaviconEntries(upgradeUpdates);
+      } else {
+        const retryId = targetKeys[0];
+        if (retryId) {
+          scheduleDelayedFaviconRetry(
+            retryId,
+            { url: effectivePageUrl, favIconUrl: faviconSrc },
+            pageUrl,
+            size
+          );
+        }
       }
     }
   }
@@ -830,10 +958,10 @@ export function resetFaviconCacheForTests(): void {
   defaultGlobeBySize.clear();
   inFlightDefaultProbeBySize.clear();
   inFlightFaviconFetchByKey.clear();
-  for (const timer of pendingDelayedRetryTimers.values()) {
-    clearTimeout(timer);
+  for (const entry of pendingDelayedRetries.values()) {
+    clearTimeout(entry.timer);
   }
-  pendingDelayedRetryTimers.clear();
+  pendingDelayedRetries.clear();
   hasHydratedFromStorage = false;
   hydrationPromise = null;
   pendingStorageFlush = false;

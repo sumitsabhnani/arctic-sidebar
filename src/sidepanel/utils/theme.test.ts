@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import themeInitScriptSource from '../../../public/themeInit.js?raw';
 import {
   COLOR_THEMES,
   THEME_BOOTSTRAP_STORAGE_KEY,
@@ -9,6 +10,10 @@ import {
   readThemeBootstrap,
   resolveEffectiveTheme
 } from './theme';
+
+function runPrePaintThemeInit(): void {
+  new Function(themeInitScriptSource)();
+}
 
 describe('theme utilities', () => {
   describe('isValidColorTheme', () => {
@@ -113,6 +118,7 @@ describe('theme utilities', () => {
       applyThemeToDocument('dark', 'midnight-amethyst');
       expect(document.documentElement.classList.contains('dark')).toBe(true);
       expect(document.documentElement.classList.contains('light')).toBe(false);
+      expect(document.documentElement.style.colorScheme).toBe('dark');
       expect(document.documentElement.getAttribute('data-theme-mode')).toBe('dark');
       expect(document.documentElement.getAttribute('data-color-theme')).toBe('midnight-amethyst');
       expect(document.documentElement.getAttribute('data-soft-surface')).toBeNull();
@@ -120,12 +126,14 @@ describe('theme utilities', () => {
       // Soft mode on a classic palette enables soft surfaces and dusk polarity
       applyThemeToDocument('soft', 'glacier-blue');
       expect(document.documentElement.classList.contains('dark')).toBe(true);
+      expect(document.documentElement.style.colorScheme).toBe('dark');
       expect(document.documentElement.getAttribute('data-theme-mode')).toBe('soft');
       expect(document.documentElement.getAttribute('data-soft-surface')).toBe('true');
 
       // Warm Oatmeal in Soft mode uses warm paper light polarity with soft surfaces
       applyThemeToDocument('soft', 'warm-oatmeal');
       expect(document.documentElement.classList.contains('light')).toBe(true);
+      expect(document.documentElement.style.colorScheme).toBe('light');
       expect(document.documentElement.getAttribute('data-color-theme')).toBe('warm-oatmeal');
       expect(document.documentElement.getAttribute('data-soft-surface')).toBe('true');
     });
@@ -144,6 +152,55 @@ describe('theme utilities', () => {
         expect(document.documentElement.classList.contains('dark')).toBe(true);
         expect(document.documentElement.classList.contains('light')).toBe(false);
         expect(document.documentElement.getAttribute('data-color-theme')).toBe('glacier-blue');
+      } finally {
+        window.matchMedia = originalMatchMedia;
+      }
+    });
+
+    it('themeInit.js validates palettes/modes, sets colorScheme, and survives matchMedia throws before paint', () => {
+      const originalMatchMedia = window.matchMedia;
+      try {
+        // 1. Rejects invalid palette & prototype property names back to pure-monochrome and invalid mode to light
+        window.localStorage.setItem(
+          THEME_BOOTSTRAP_STORAGE_KEY,
+          JSON.stringify({ theme: 'invalid-mode', colorTheme: 'toString' })
+        );
+        document.documentElement.setAttribute('data-soft-surface', 'true');
+        runPrePaintThemeInit();
+
+        expect(document.documentElement.classList.contains('light')).toBe(true);
+        expect(document.documentElement.classList.contains('dark')).toBe(false);
+        expect(document.documentElement.style.colorScheme).toBe('light');
+        expect(document.documentElement.getAttribute('data-theme-mode')).toBe('light');
+        expect(document.documentElement.getAttribute('data-color-theme')).toBe('pure-monochrome');
+        expect(document.documentElement.getAttribute('data-soft-surface')).toBeNull();
+
+        // 2. Applies soft comfort palette accurately
+        window.localStorage.setItem(
+          THEME_BOOTSTRAP_STORAGE_KEY,
+          JSON.stringify({ theme: 'soft', colorTheme: 'nordic-dusk' })
+        );
+        runPrePaintThemeInit();
+        expect(document.documentElement.classList.contains('dark')).toBe(true);
+        expect(document.documentElement.style.colorScheme).toBe('dark');
+        expect(document.documentElement.getAttribute('data-theme-mode')).toBe('soft');
+        expect(document.documentElement.getAttribute('data-color-theme')).toBe('nordic-dusk');
+        expect(document.documentElement.getAttribute('data-soft-surface')).toBe('true');
+
+        // 3. Isolates matchMedia throw in system mode so palette & attributes still apply
+        window.matchMedia = vi.fn(() => {
+          throw new Error('matchMedia blocked');
+        });
+        window.localStorage.setItem(
+          THEME_BOOTSTRAP_STORAGE_KEY,
+          JSON.stringify({ theme: 'system', colorTheme: 'velvet-frappe' })
+        );
+        runPrePaintThemeInit();
+        expect(document.documentElement.classList.contains('light')).toBe(true);
+        expect(document.documentElement.style.colorScheme).toBe('light');
+        expect(document.documentElement.getAttribute('data-theme-mode')).toBe('system');
+        expect(document.documentElement.getAttribute('data-color-theme')).toBe('velvet-frappe');
+        expect(document.documentElement.getAttribute('data-soft-surface')).toBe('true');
       } finally {
         window.matchMedia = originalMatchMedia;
       }
