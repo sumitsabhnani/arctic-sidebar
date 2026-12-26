@@ -17,10 +17,55 @@ import type {
   const UNIX_LOCAL_FILE_PATH_RE =
     /^\/(?:Users|home|var|tmp|opt|mnt|Volumes|Library|Applications|private|etc)\/.+/;
   const WINDOWS_LOCAL_FILE_PATH_RE = /^[a-zA-Z]:[\\/].+/;
+  const LOCALHOST_NAVIGATION_RE = /^localhost(:\d+)?([/?#].*)?$/i;
+  const IPV4_NAVIGATION_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?([/?#].*)?$/;
+  const IPV6_LOCAL_NAVIGATION_RE = /^\[::1\](:\d+)?([/?#].*)?$/;
+  const DOMAIN_NAVIGATION_RE = /^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(:\d+)?([/?#].*)?$/i;
+  const SAFE_CSS_COLOR_RE =
+    /^(?:#[0-9a-f]{3,8}|(?:rgb|rgba|hsl|hsla|oklch|oklab|color)\([0-9a-z.,%\s/-]+\))$/i;
 
   function sanitizeUrlEditorInput(raw: string): string {
     if (!raw) return '';
     return raw.replace(/[\r\n]+/g, '');
+  }
+
+  function sanitizeUrlEditorDraft(
+    raw: string,
+    selectionStart?: number | null,
+    selectionEnd?: number | null
+  ): { value: string; selectionStart: number; selectionEnd: number } {
+    const value = sanitizeUrlEditorInput(raw);
+    if (raw === value) {
+      const start = Math.max(0, Math.min(value.length, selectionStart ?? value.length));
+      const end = Math.max(start, Math.min(value.length, selectionEnd ?? start));
+      return { value, selectionStart: start, selectionEnd: end };
+    }
+    const rawStart = Math.max(0, Math.min(raw.length, selectionStart ?? raw.length));
+    const rawEnd = Math.max(rawStart, Math.min(raw.length, selectionEnd ?? rawStart));
+    const start = sanitizeUrlEditorInput(raw.slice(0, rawStart)).length;
+    const end = Math.max(start, sanitizeUrlEditorInput(raw.slice(0, rawEnd)).length);
+    return { value, selectionStart: start, selectionEnd: end };
+  }
+
+  function hasDisallowedUrlScheme(rawInput: string): boolean {
+    if (!rawInput) return false;
+    // eslint-disable-next-line no-control-regex
+    const compact = rawInput.replace(/[\u0000-\u001f]+/g, '').trim();
+    if (DISALLOWED_SCHEME_RE.test(compact)) return true;
+    if (/^view-source:/i.test(compact)) {
+      const inner = compact.slice('view-source:'.length).trim();
+      if (DISALLOWED_SCHEME_RE.test(inner)) return true;
+    }
+    return false;
+  }
+
+  function sanitizeOverlayAccentColor(rawColor: string, fallback: string): string {
+    const clean = (rawColor || '').trim();
+    return SAFE_CSS_COLOR_RE.test(clean) ? clean : fallback;
+  }
+
+  function isSafeFaviconDataUrl(url?: string): url is string {
+    return typeof url === 'string' && /^data:image\/[^\r\n]+$/i.test(url.trim());
   }
 
   function isDirectNavigationUrl(input: string): boolean {
@@ -30,9 +75,14 @@ import type {
     if (UNIX_LOCAL_FILE_PATH_RE.test(trimmed) || WINDOWS_LOCAL_FILE_PATH_RE.test(trimmed)) {
       return true;
     }
-    if (/^localhost(:\d+)?(\/.*)?$/i.test(trimmed)) return true;
-    if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?(\/.*)?$/.test(trimmed)) return true;
-    if (!/\s/.test(trimmed) && /^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(\/.*)?$/i.test(trimmed)) {
+    if (
+      LOCALHOST_NAVIGATION_RE.test(trimmed) ||
+      IPV4_NAVIGATION_RE.test(trimmed) ||
+      IPV6_LOCAL_NAVIGATION_RE.test(trimmed)
+    ) {
+      return true;
+    }
+    if (!/\s/.test(trimmed) && DOMAIN_NAVIGATION_RE.test(trimmed)) {
       return true;
     }
     return false;
@@ -80,11 +130,12 @@ import type {
         params: [] as UrlQueryParamEntry[]
       };
     }
+    const lower = cleaned.toLowerCase();
     if (
-      cleaned.startsWith('chrome://') ||
-      cleaned.startsWith('chrome-extension://') ||
-      cleaned.startsWith('edge://') ||
-      cleaned.startsWith('about:')
+      lower.startsWith('chrome://') ||
+      lower.startsWith('chrome-extension://') ||
+      lower.startsWith('edge://') ||
+      lower.startsWith('about:')
     ) {
       return {
         isSecure: false,
@@ -94,7 +145,7 @@ import type {
         params: [] as UrlQueryParamEntry[]
       };
     }
-    if (!isDirectNavigationUrl(cleaned) || DISALLOWED_SCHEME_RE.test(cleaned)) {
+    if (hasDisallowedUrlScheme(cleaned) || !isDirectNavigationUrl(cleaned)) {
       return {
         isSecure: false,
         isInternal: true,
@@ -171,16 +222,22 @@ import type {
         error: allowSearchQuery ? 'Enter a URL or search query.' : 'Please enter a URL.'
       };
     }
-    if (DISALLOWED_SCHEME_RE.test(trimmed)) {
+    if (hasDisallowedUrlScheme(trimmed)) {
       return { ok: false as const, error: 'Unsupported URL scheme.' };
     }
     const normalized = normalizeNavigationInput(trimmed);
     if (normalized) {
+      if (hasDisallowedUrlScheme(normalized)) {
+        return { ok: false as const, error: 'Unsupported URL scheme.' };
+      }
       if (SPECIAL_URL_SCHEME_RE.test(normalized)) {
         return { ok: true as const, value: normalized };
       }
       try {
         const parsed = new URL(normalized);
+        if (parsed.protocol === 'javascript:' || parsed.protocol === 'vbscript:') {
+          return { ok: false as const, error: 'Unsupported URL scheme.' };
+        }
         if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.hostname) {
           return { ok: false as const, error: 'Enter a valid URL (e.g. https://example.com).' };
         }
@@ -200,18 +257,32 @@ import type {
 
   function getContrastingAccentFg(hexOrColor: string): string {
     const clean = (hexOrColor || '').trim();
-    const match = clean.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
-    if (!match) return '#ffffff';
-    let hex = match[1];
-    if (hex.length === 3) {
-      hex = hex
-        .split('')
-        .map((c) => c + c)
-        .join('');
+    let r = 0;
+    let g = 0;
+    let b = 0;
+
+    const hexMatch = clean.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+    if (hexMatch) {
+      let hex = hexMatch[1];
+      if (hex.length === 3) {
+        hex = hex
+          .split('')
+          .map((c) => c + c)
+          .join('');
+      }
+      r = parseInt(hex.slice(0, 2), 16) / 255;
+      g = parseInt(hex.slice(2, 4), 16) / 255;
+      b = parseInt(hex.slice(4, 6), 16) / 255;
+    } else {
+      const rgbMatch = clean.match(
+        /^rgba?\(\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})(?:\s*[,/]\s*[\d.]+%?)?\s*\)$/i
+      );
+      if (!rgbMatch) return '#ffffff';
+      r = Math.min(255, parseInt(rgbMatch[1], 10)) / 255;
+      g = Math.min(255, parseInt(rgbMatch[2], 10)) / 255;
+      b = Math.min(255, parseInt(rgbMatch[3], 10)) / 255;
     }
-    const r = parseInt(hex.slice(0, 2), 16) / 255;
-    const g = parseInt(hex.slice(2, 4), 16) / 255;
-    const b = parseInt(hex.slice(4, 6), 16) / 255;
+
     const toLinear = (c: number) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
     const lum = 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
     return lum > 0.42 ? '#18181b' : '#ffffff';
@@ -223,7 +294,10 @@ import type {
     isSoft: boolean,
     accentColor: string
   ) {
-    const accent = accentColor || (themeMode === 'dark' ? '#38bdf8' : '#0284c7');
+    const accent = sanitizeOverlayAccentColor(
+      accentColor,
+      themeMode === 'dark' ? '#38bdf8' : '#0284c7'
+    );
     const accentFg = getContrastingAccentFg(accent);
 
     if (themeMode === 'dark') {
@@ -507,6 +581,7 @@ import type {
   let paramsSectionEl: HTMLDivElement | null = null;
   let paramsListEl: HTMLDivElement | null = null;
   let paramsToggleBtn: HTMLButtonElement | null = null;
+  let liveUrlBannerEl: HTMLDivElement | null = null;
   let protocolIconHolder: HTMLSpanElement | null = null;
   let initialHostForFavicon = '';
   let faviconFailed = false;
@@ -519,6 +594,9 @@ import type {
   };
   let isParamsExpanded = false;
   let copyFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let focusHandoffTimer: ReturnType<typeof setTimeout> | null = null;
+  let pointerResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let pointerDownInOverlay = false;
   let closingInternally = false;
   let editableParams: UrlQueryParamEntry[] = [];
   let nextParamSeq = 1;
@@ -538,6 +616,15 @@ import type {
       clearTimeout(copyFeedbackTimer);
       copyFeedbackTimer = null;
     }
+    if (focusHandoffTimer) {
+      clearTimeout(focusHandoffTimer);
+      focusHandoffTimer = null;
+    }
+    if (pointerResetTimer) {
+      clearTimeout(pointerResetTimer);
+      pointerResetTimer = null;
+    }
+    pointerDownInOverlay = false;
     closingInternally = true;
     try {
       if (dialogEl && dialogEl.open) {
@@ -559,6 +646,7 @@ import type {
     paramsSectionEl = null;
     paramsListEl = null;
     paramsToggleBtn = null;
+    liveUrlBannerEl = null;
     protocolIconHolder = null;
     activeRequest = null;
     initialHostForFavicon = '';
@@ -629,16 +717,19 @@ import type {
 
     if (protocolIconHolder) {
       protocolIconHolder.textContent = '';
+      const safeFaviconUrl = isSafeFaviconDataUrl(activeRequest?.faviconDataUrl)
+        ? activeRequest!.faviconDataUrl.trim()
+        : '';
       const canShowCachedFavicon =
-        Boolean(activeRequest?.faviconDataUrl) &&
+        Boolean(safeFaviconUrl) &&
         !faviconFailed &&
         Boolean(info.host) &&
         info.host === initialHostForFavicon;
 
-      if (canShowCachedFavicon && activeRequest?.faviconDataUrl) {
+      if (canShowCachedFavicon) {
         protocolIconHolder.className = 'proto-icon';
         const img = document.createElement('img');
-        img.src = activeRequest.faviconDataUrl;
+        img.src = safeFaviconUrl;
         img.alt = '';
         img.className = 'site-favicon';
         img.addEventListener('error', () => {
@@ -658,11 +749,19 @@ import type {
       }
     }
 
+    if (liveUrlBannerEl) {
+      const liveClean = sanitizeUrlEditorInput(activeRequest?.liveTabUrl || '').trim();
+      const currentClean = sanitizeUrlEditorInput(textareaEl.value).trim();
+      liveUrlBannerEl.style.display =
+        liveClean && liveClean !== currentClean ? 'flex' : 'none';
+    }
+
     if (syncFromUrl) {
       editableParams = info.params.map((p) => ({ ...p }));
     }
 
     if (paramsToggleBtn) {
+      paramsToggleBtn.setAttribute('aria-expanded', String(isParamsExpanded));
       if (info.canEditParams && (editableParams.length > 0 || isParamsExpanded)) {
         paramsToggleBtn.style.display = 'inline-flex';
         const labelSpan = paramsToggleBtn.querySelector('.params-btn-text');
@@ -710,6 +809,21 @@ import type {
       return;
     }
 
+    const handleParamInputKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && activeRequest?.secondaryActionLabel) {
+        e.preventDefault();
+        attemptSubmit('secondary');
+        return;
+      }
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (e.isComposing || e.keyCode === 229) {
+          return;
+        }
+        attemptSubmit('primary');
+      }
+    };
+
     editableParams.forEach((param, idx) => {
       const row = document.createElement('div');
       row.className = 'param-row';
@@ -724,6 +838,7 @@ import type {
         editableParams[idx] = { ...editableParams[idx], key: keyInput.value };
         applyParamsToTextarea();
       });
+      keyInput.addEventListener('keydown', handleParamInputKeyDown);
 
       const eq = document.createElement('span');
       eq.className = 'param-eq';
@@ -739,6 +854,7 @@ import type {
         editableParams[idx] = { ...editableParams[idx], value: valInput.value };
         applyParamsToTextarea();
       });
+      valInput.addEventListener('keydown', handleParamInputKeyDown);
 
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
@@ -836,12 +952,21 @@ import type {
 
     const shadow = host.attachShadow({ mode: 'open' });
 
-    const stopPageKeys: EventListener = (e: Event) => {
+    const stopHostPropagation: EventListener = (e: Event) => {
       e.stopPropagation();
     };
-    shadow.addEventListener('keydown', stopPageKeys);
-    shadow.addEventListener('keyup', stopPageKeys);
-    shadow.addEventListener('keypress', stopPageKeys);
+    for (const evtName of [
+      'keydown',
+      'keyup',
+      'keypress',
+      'beforeinput',
+      'input',
+      'copy',
+      'cut',
+      'paste'
+    ]) {
+      shadow.addEventListener(evtName, stopHostPropagation);
+    }
 
     const style = document.createElement('style');
     style.textContent = `
@@ -1393,7 +1518,11 @@ import type {
     paramsBtn.appendChild(paramsBtnText);
     paramsBtn.addEventListener('click', () => {
       isParamsExpanded = !isParamsExpanded;
-      updateProtocolAndParamsUI(true);
+      const shouldSyncFromUrl = isParamsExpanded && editableParams.length === 0;
+      updateProtocolAndParamsUI(shouldSyncFromUrl);
+      if (isParamsExpanded && !shouldSyncFromUrl) {
+        renderParamsRows();
+      }
     });
     paramsToggleBtn = paramsBtn;
 
@@ -1476,25 +1605,44 @@ import type {
     mirror.setAttribute('aria-hidden', 'true');
     mirrorEl = mirror;
 
-    textarea.addEventListener('focus', () => {
+    form.addEventListener('focusin', () => {
       notifyOverlayTookFocus();
     });
-    shell.addEventListener('pointerdown', () => {
+    form.addEventListener('pointerdown', () => {
+      pointerDownInOverlay = true;
+      if (pointerResetTimer) clearTimeout(pointerResetTimer);
+      pointerResetTimer = setTimeout(() => {
+        pointerResetTimer = null;
+        pointerDownInOverlay = false;
+      }, 0);
       try {
         window.focus();
       } catch {
         // ignore
       }
-      setTimeout(() => notifyOverlayTookFocus(), 0);
+      if (focusHandoffTimer) clearTimeout(focusHandoffTimer);
+      focusHandoffTimer = setTimeout(() => {
+        focusHandoffTimer = null;
+        notifyOverlayTookFocus();
+      }, 0);
     });
 
     textarea.addEventListener('input', () => {
-      const clean = sanitizeUrlEditorInput(textarea.value);
-      if (clean !== textarea.value) {
-        const pos = textarea.selectionStart ?? clean.length;
-        textarea.value = clean;
-        textarea.setSelectionRange(pos, pos);
+      const draft = sanitizeUrlEditorDraft(
+        textarea.value,
+        textarea.selectionStart,
+        textarea.selectionEnd
+      );
+      if (draft.value !== textarea.value) {
+        textarea.value = draft.value;
+        try {
+          textarea.setSelectionRange(draft.selectionStart, draft.selectionEnd);
+        } catch {
+          // ignore
+        }
       }
+      proxyState.selectionStart = textarea.selectionStart ?? textarea.value.length;
+      proxyState.selectionEnd = textarea.selectionEnd ?? textarea.value.length;
       setErrorMessage('');
       updateProtocolAndParamsUI(true);
       renderMirror();
@@ -1521,13 +1669,17 @@ import type {
     body.appendChild(label);
     body.appendChild(shell);
 
-    // Optional live tab URL banner when bookmark has navigated away
-    if (req.liveTabUrl && req.liveTabUrl !== req.initialUrl) {
+    // Optional live tab URL banner when bound tab has a different URL
+    if (req.liveTabUrl) {
       const banner = document.createElement('div');
       banner.className = 'live-url-banner';
+      const initialLiveClean = sanitizeUrlEditorInput(req.liveTabUrl).trim();
+      banner.style.display =
+        initialLiveClean && initialLiveClean !== initialClean.trim() ? 'flex' : 'none';
 
       const liveTxt = document.createElement('span');
       liveTxt.className = 'live-url-text';
+      liveTxt.title = req.liveTabUrl;
       liveTxt.textContent = `Current tab: ${req.liveTabUrl}`;
 
       const useLiveBtn = document.createElement('button');
@@ -1547,6 +1699,7 @@ import type {
 
       banner.appendChild(liveTxt);
       banner.appendChild(useLiveBtn);
+      liveUrlBannerEl = banner;
       body.appendChild(banner);
     }
 
@@ -1642,10 +1795,21 @@ import type {
     form.appendChild(footer);
     dialog.appendChild(form);
 
+    dialog.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (dialog.open) {
+          dialog.close();
+        }
+      }
+    });
+
     // Fallback for browsers without native dialog `closedby="any"` support
     if (!('closedBy' in HTMLDialogElement.prototype)) {
       const isOutsideCard = (ev: MouseEvent) => {
         const r = form.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) return ev.target === dialog;
         return (
           ev.clientX < r.left ||
           ev.clientX > r.right ||
@@ -1704,7 +1868,11 @@ import type {
     }
 
     textarea.focus({ preventScroll: true });
-    textarea.setSelectionRange(initialStart, initialEnd);
+    try {
+      textarea.setSelectionRange(initialStart, initialEnd);
+    } catch {
+      // ignore
+    }
 
     const hasNativeFocus = document.hasFocus();
     proxyState.active = !hasNativeFocus;
@@ -1715,21 +1883,28 @@ import type {
   }
 
   const handleFocusWindow = () => {
-    if (activeRequest && document.hasFocus()) {
+    if (!activeRequest || !proxyState.active || !document.hasFocus()) return;
+    const activeInShadow = hostEl?.shadowRoot?.activeElement;
+    if (!activeInShadow && !pointerDownInOverlay) {
       textareaEl?.focus({ preventScroll: true });
-      textareaEl?.setSelectionRange(proxyState.selectionStart, proxyState.selectionEnd);
-      notifyOverlayTookFocus();
+      try {
+        textareaEl?.setSelectionRange(proxyState.selectionStart, proxyState.selectionEnd);
+      } catch {
+        // ignore
+      }
     }
+    notifyOverlayTookFocus();
   };
 
   window.addEventListener('focus', handleFocusWindow);
 
   const handleRuntimeMessage = (
     message: Record<string, unknown>,
-    _sender: chrome.runtime.MessageSender,
+    sender: chrome.runtime.MessageSender,
     sendResponse: (response?: unknown) => void
   ): boolean | void => {
     if (!message || typeof message.type !== 'string') return;
+    if (sender?.id && chrome.runtime?.id && sender.id !== chrome.runtime.id) return;
 
     if (message.type === 'ARCTIC_OPEN_URL_EDITOR') {
       const req = message.request as UrlEditorRequest | undefined;
@@ -1758,13 +1933,19 @@ import type {
       }
       if (!document.hasFocus()) {
         const clean = sanitizeUrlEditorInput(payload.value);
+        const clampedStart = Math.max(0, Math.min(clean.length, payload.selectionStart));
+        const clampedEnd = Math.max(clampedStart, Math.min(clean.length, payload.selectionEnd));
         textareaEl.value = clean;
         proxyState = {
           active: payload.proxyActive,
-          selectionStart: payload.selectionStart,
-          selectionEnd: payload.selectionEnd
+          selectionStart: clampedStart,
+          selectionEnd: clampedEnd
         };
-        textareaEl.setSelectionRange(payload.selectionStart, payload.selectionEnd);
+        try {
+          textareaEl.setSelectionRange(clampedStart, clampedEnd);
+        } catch {
+          // ignore
+        }
         setErrorMessage('');
         updateProtocolAndParamsUI(true);
         renderMirror();

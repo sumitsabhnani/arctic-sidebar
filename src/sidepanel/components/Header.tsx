@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { spawnFloatingMenuExitGhost } from './ContextMenu';
+import { isBlankOrInternalNewTabUrl, sanitizeUrlEditorInput } from '../utils/urlEditor';
 import {
   RotateCw,
   RefreshCw,
@@ -32,26 +33,27 @@ interface HeaderProps {
 }
 
 function formatDisplayUrl(rawUrl?: string): { display: string; isSecure: boolean; isInternal: boolean } {
-  if (
-    !rawUrl ||
-    rawUrl === 'about:blank' ||
-    rawUrl.startsWith('chrome://newtab') ||
-    rawUrl.includes('/newtab.html') ||
-    rawUrl.includes('/command.html')
-  ) {
+  if (isBlankOrInternalNewTabUrl(rawUrl)) {
     return { display: 'Search or enter URL...', isSecure: false, isInternal: true };
   }
-  if (rawUrl.startsWith('chrome://') || rawUrl.startsWith('chrome-extension://')) {
-    return { display: rawUrl, isSecure: false, isInternal: true };
+  const url = rawUrl!;
+  const lower = url.toLowerCase();
+  if (
+    lower.startsWith('chrome://') ||
+    lower.startsWith('chrome-extension://') ||
+    lower.startsWith('edge://') ||
+    lower.startsWith('about:')
+  ) {
+    return { display: url, isSecure: false, isInternal: true };
   }
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = new URL(url);
     if (parsed.protocol === 'file:') {
-      let display = rawUrl;
+      let display = url;
       try {
-        display = decodeURI(rawUrl);
+        display = decodeURI(url);
       } catch {
-        display = rawUrl;
+        display = url;
       }
       return { display, isSecure: false, isInternal: false };
     }
@@ -66,7 +68,7 @@ function formatDisplayUrl(rawUrl?: string): { display: string; isSecure: boolean
       isInternal: false
     };
   } catch {
-    return { display: rawUrl, isSecure: false, isInternal: false };
+    return { display: url, isSecure: false, isInternal: false };
   }
 }
 
@@ -263,7 +265,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   const handleUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = urlInput.trim();
+    const trimmed = sanitizeUrlEditorInput(urlInput).trim();
     if (trimmed && onNavigateActiveTab) {
       onNavigateActiveTab(trimmed);
     }
@@ -271,13 +273,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   const { display: displayUrl, isSecure, isInternal } = formatDisplayUrl(activeTabUrl);
-  const canCopyUrl = Boolean(
-    activeTabUrl &&
-      activeTabUrl !== 'about:blank' &&
-      !activeTabUrl.startsWith('chrome://newtab') &&
-      !activeTabUrl.includes('/newtab.html') &&
-      !activeTabUrl.includes('/command.html')
-  );
+  const canCopyUrl = Boolean(activeTabUrl && !isBlankOrInternalNewTabUrl(activeTabUrl));
 
   return (
     <div
@@ -349,10 +345,15 @@ export const Header: React.FC<HeaderProps> = ({
                 ref={urlInputRef}
                 type="text"
                 value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
+                onChange={(e) => setUrlInput(sanitizeUrlEditorInput(e.target.value))}
                 onBlur={() => setIsEditingUrl(false)}
                 onKeyDown={(e) => {
+                  if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) {
+                    e.preventDefault();
+                    return;
+                  }
                   if (e.key === 'Escape') {
+                    e.stopPropagation();
                     setIsEditingUrl(false);
                     setUrlInput(activeTabUrl);
                   }

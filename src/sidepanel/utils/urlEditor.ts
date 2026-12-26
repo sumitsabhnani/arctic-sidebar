@@ -69,6 +69,8 @@ export interface InspectedEditorUrl {
 
 const DISALLOWED_SCHEME_RE = /^(?:javascript|vbscript):/i;
 const SPECIAL_ALLOWED_SCHEME_RE = /^(?:about|view-source|data|blob):/i;
+const SAFE_CSS_COLOR_RE =
+  /^(?:#[0-9a-f]{3,8}|(?:rgb|rgba|hsl|hsla|oklch|oklab|color)\([0-9a-z.,%\s/-]+\))$/i;
 
 /**
  * Strips CR/LF characters so multi-line auto-wrapping `<textarea>` controls
@@ -77,6 +79,91 @@ const SPECIAL_ALLOWED_SCHEME_RE = /^(?:about|view-source|data|blob):/i;
 export function sanitizeUrlEditorInput(raw: string): string {
   if (!raw) return '';
   return raw.replace(/[\r\n]+/g, '');
+}
+
+/**
+ * Strips CR/LF characters while adjusting selection offsets so pasting wrapped
+ * multi-line URLs preserves the exact cursor position.
+ */
+export function sanitizeUrlEditorDraft(
+  raw: string,
+  selectionStart?: number | null,
+  selectionEnd?: number | null
+): { value: string; selectionStart: number; selectionEnd: number } {
+  const value = sanitizeUrlEditorInput(raw);
+  if (raw === value) {
+    const start = Math.max(0, Math.min(value.length, selectionStart ?? value.length));
+    const end = Math.max(start, Math.min(value.length, selectionEnd ?? start));
+    return { value, selectionStart: start, selectionEnd: end };
+  }
+  const rawStart = Math.max(0, Math.min(raw.length, selectionStart ?? raw.length));
+  const rawEnd = Math.max(rawStart, Math.min(raw.length, selectionEnd ?? rawStart));
+  const start = sanitizeUrlEditorInput(raw.slice(0, rawStart)).length;
+  const end = Math.max(start, sanitizeUrlEditorInput(raw.slice(0, rawEnd)).length);
+  return { value, selectionStart: start, selectionEnd: end };
+}
+
+/**
+ * Checks whether a URL represents an empty page, browser New Tab page, or
+ * Arctic's own `newtab.html` / `command.html` extension entry without matching
+ * external web or localhost URLs that happen to end in `/newtab.html` or `/command.html`.
+ */
+export function isBlankOrInternalNewTabUrl(rawUrl?: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'about:blank' ||
+    lower === 'about:newtab' ||
+    lower.startsWith('chrome://newtab') ||
+    lower.startsWith('chrome://new-tab-page') ||
+    lower.startsWith('edge://newtab')
+  ) {
+    return true;
+  }
+  if (lower.startsWith('chrome-extension://')) {
+    const ownExtId =
+      typeof chrome !== 'undefined' && typeof chrome.runtime?.id === 'string'
+        ? chrome.runtime.id.trim().toLowerCase()
+        : '';
+    const prefix = ownExtId ? `chrome-extension://${ownExtId}/` : 'chrome-extension://';
+    if (!lower.startsWith(prefix)) return false;
+    const withoutScheme = lower.slice('chrome-extension://'.length);
+    const slashIdx = withoutScheme.indexOf('/');
+    if (slashIdx === -1) return false;
+    const cleanPath = withoutScheme
+      .slice(slashIdx + 1)
+      .split(/[?#]/)[0]
+      .replace(/^\/+/, '');
+    return cleanPath === 'newtab.html' || cleanPath === 'command.html';
+  }
+  return false;
+}
+
+/**
+ * Detects disallowed executable schemes (`javascript:`, `vbscript:`), including
+ * inputs obfuscated with ASCII C0 control characters (e.g. `java\tscript:`) or
+ * wrapped inside `view-source:`.
+ */
+export function hasDisallowedUrlScheme(rawInput: string): boolean {
+  if (!rawInput) return false;
+  // eslint-disable-next-line no-control-regex
+  const compact = rawInput.replace(/[\u0000-\u001f]+/g, '').trim();
+  if (DISALLOWED_SCHEME_RE.test(compact)) return true;
+  if (/^view-source:/i.test(compact)) {
+    const inner = compact.slice('view-source:'.length).trim();
+    if (DISALLOWED_SCHEME_RE.test(inner)) return true;
+  }
+  return false;
+}
+
+export function sanitizeOverlayAccentColor(rawColor: string, fallback: string): string {
+  const clean = (rawColor || '').trim();
+  return SAFE_CSS_COLOR_RE.test(clean) ? clean : fallback;
+}
+
+export function isSafeFaviconDataUrl(url?: string): url is string {
+  return typeof url === 'string' && /^data:image\/[^\r\n]+$/i.test(url.trim());
 }
 
 /**
@@ -95,11 +182,12 @@ export function inspectUrlForEditor(rawInput: string): InspectedEditorUrl {
     };
   }
 
+  const lower = cleaned.toLowerCase();
   if (
-    cleaned.startsWith('chrome://') ||
-    cleaned.startsWith('chrome-extension://') ||
-    cleaned.startsWith('edge://') ||
-    cleaned.startsWith('about:')
+    lower.startsWith('chrome://') ||
+    lower.startsWith('chrome-extension://') ||
+    lower.startsWith('edge://') ||
+    lower.startsWith('about:')
   ) {
     return {
       isSecure: false,
@@ -110,7 +198,7 @@ export function inspectUrlForEditor(rawInput: string): InspectedEditorUrl {
     };
   }
 
-  if (!isDirectNavigationUrl(cleaned) || DISALLOWED_SCHEME_RE.test(cleaned)) {
+  if (hasDisallowedUrlScheme(cleaned) || !isDirectNavigationUrl(cleaned)) {
     return {
       isSecure: false,
       isInternal: true,
@@ -234,7 +322,7 @@ export function resolveUrlEditorSubmission(
     };
   }
 
-  if (DISALLOWED_SCHEME_RE.test(trimmed)) {
+  if (hasDisallowedUrlScheme(trimmed)) {
     return {
       ok: false,
       error: 'Unsupported URL scheme.'
@@ -243,11 +331,23 @@ export function resolveUrlEditorSubmission(
 
   const normalized = normalizeNavigationInput(trimmed);
   if (normalized) {
+    if (hasDisallowedUrlScheme(normalized)) {
+      return {
+        ok: false,
+        error: 'Unsupported URL scheme.'
+      };
+    }
     if (SPECIAL_ALLOWED_SCHEME_RE.test(normalized)) {
       return { ok: true, value: normalized, isSearchQuery: false };
     }
     try {
       const parsed = new URL(normalized);
+      if (parsed.protocol === 'javascript:' || parsed.protocol === 'vbscript:') {
+        return {
+          ok: false,
+          error: 'Unsupported URL scheme.'
+        };
+      }
       if (
         (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
         !parsed.hostname
@@ -298,18 +398,32 @@ export interface OverlayPalette {
 
 export function getContrastingAccentFg(hexOrColor: string): string {
   const clean = (hexOrColor || '').trim();
-  const match = clean.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
-  if (!match) return '#ffffff';
-  let hex = match[1];
-  if (hex.length === 3) {
-    hex = hex
-      .split('')
-      .map((c) => c + c)
-      .join('');
+  let r = 0;
+  let g = 0;
+  let b = 0;
+
+  const hexMatch = clean.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hexMatch) {
+    let hex = hexMatch[1];
+    if (hex.length === 3) {
+      hex = hex
+        .split('')
+        .map((c) => c + c)
+        .join('');
+    }
+    r = parseInt(hex.slice(0, 2), 16) / 255;
+    g = parseInt(hex.slice(2, 4), 16) / 255;
+    b = parseInt(hex.slice(4, 6), 16) / 255;
+  } else {
+    const rgbMatch = clean.match(
+      /^rgba?\(\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})(?:\s*[,/]\s*[\d.]+%?)?\s*\)$/i
+    );
+    if (!rgbMatch) return '#ffffff';
+    r = Math.min(255, parseInt(rgbMatch[1], 10)) / 255;
+    g = Math.min(255, parseInt(rgbMatch[2], 10)) / 255;
+    b = Math.min(255, parseInt(rgbMatch[3], 10)) / 255;
   }
-  const r = parseInt(hex.slice(0, 2), 16) / 255;
-  const g = parseInt(hex.slice(2, 4), 16) / 255;
-  const b = parseInt(hex.slice(4, 6), 16) / 255;
+
   const toLinear = (c: number) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
   const lum = 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
   return lum > 0.42 ? '#18181b' : '#ffffff';
@@ -321,7 +435,10 @@ export function getUrlEditorOverlayPalette(
   isSoft: boolean,
   accentColor: string
 ): OverlayPalette {
-  const accent = accentColor || (themeMode === 'dark' ? '#38bdf8' : '#0284c7');
+  const accent = sanitizeOverlayAccentColor(
+    accentColor,
+    themeMode === 'dark' ? '#38bdf8' : '#0284c7'
+  );
   const accentFg = getContrastingAccentFg(accent);
 
   if (themeMode === 'dark') {

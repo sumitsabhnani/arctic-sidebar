@@ -1,9 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  getContrastingAccentFg,
   getUrlEditorOverlayPalette,
+  hasDisallowedUrlScheme,
   inspectUrlForEditor,
+  isBlankOrInternalNewTabUrl,
+  isSafeFaviconDataUrl,
   rebuildUrlWithQueryParams,
   resolveUrlEditorSubmission,
+  sanitizeOverlayAccentColor,
+  sanitizeUrlEditorDraft,
   sanitizeUrlEditorInput
 } from './urlEditor';
 
@@ -89,5 +95,77 @@ describe('urlEditor utilities', () => {
     const warmOatmeal = getUrlEditorOverlayPalette('warm-oatmeal', 'light', true, '#b85622');
     expect(warmOatmeal.surfaceBg).toBe('rgba(244, 238, 227, 0.98)');
     expect(warmOatmeal.accentFg).toBe('#ffffff');
+
+    // Computed rgb(...) accents resolve accurate contrast foregrounds
+    expect(getContrastingAccentFg('rgb(136, 192, 208)')).toBe('#18181b');
+    expect(getContrastingAccentFg('rgb(2, 132, 199)')).toBe('#ffffff');
+
+    // Malformed / CSS-injection accent strings fall back to theme default
+    const sanitized = getUrlEditorOverlayPalette(
+      'glacier-blue',
+      'dark',
+      false,
+      '#fff; } * { display: none'
+    );
+    expect(sanitized.accent).toBe('#38bdf8');
+    expect(sanitizeOverlayAccentColor('oklch(0.72 0.14 230)', '#0284c7')).toBe(
+      'oklch(0.72 0.14 230)'
+    );
+  });
+
+  it('adjusts selection offsets accurately when stripping CR/LF from multi-line pasted URLs', () => {
+    const raw = 'https://example.com/\r\npath/\npage?x=1';
+    // Caret placed right after 'page' (raw index 32 -> 3 CR/LF chars stripped before cursor -> index 29)
+    const draft = sanitizeUrlEditorDraft(raw, 32, 32);
+    expect(draft).toEqual({
+      value: 'https://example.com/path/page?x=1',
+      selectionStart: 29,
+      selectionEnd: 29
+    });
+  });
+
+  it('blocks control-character-obfuscated and view-source-wrapped javascript/vbscript schemes', () => {
+    expect(hasDisallowedUrlScheme('java\tscript:alert(1)')).toBe(true);
+    expect(hasDisallowedUrlScheme('vb\x00script:msgbox(1)')).toBe(true);
+    expect(hasDisallowedUrlScheme('view-source:javascript:alert(1)')).toBe(true);
+    expect(hasDisallowedUrlScheme('view-source:https://example.com')).toBe(false);
+
+    expect(resolveUrlEditorSubmission('java\tscript:alert(1)', true)).toEqual({
+      ok: false,
+      error: 'Unsupported URL scheme.'
+    });
+    expect(resolveUrlEditorSubmission('view-source:javascript:alert(1)', false)).toEqual({
+      ok: false,
+      error: 'Unsupported URL scheme.'
+    });
+    expect(resolveUrlEditorSubmission('view-source:https://example.com', false)).toEqual({
+      ok: true,
+      value: 'view-source:https://example.com',
+      isSearchQuery: false
+    });
+  });
+
+  it('scopes blank/newtab detection strictly to internal URLs without hiding web URLs ending in /command.html or /newtab.html', () => {
+    expect(isBlankOrInternalNewTabUrl('')).toBe(true);
+    expect(isBlankOrInternalNewTabUrl('about:blank')).toBe(true);
+    expect(isBlankOrInternalNewTabUrl('chrome://newtab/')).toBe(true);
+    expect(isBlankOrInternalNewTabUrl('edge://newtab')).toBe(true);
+
+    const ownId = chrome.runtime?.id || 'test-ext-id';
+    expect(isBlankOrInternalNewTabUrl(`chrome-extension://${ownId}/command.html`)).toBe(true);
+    expect(isBlankOrInternalNewTabUrl(`chrome-extension://${ownId}/newtab.html?focus=1`)).toBe(
+      true
+    );
+    expect(isBlankOrInternalNewTabUrl(`chrome-extension://${ownId}/settings.html`)).toBe(false);
+
+    // Real web or localhost URLs containing /command.html or /newtab.html must NEVER be treated as blank new tabs
+    expect(
+      isBlankOrInternalNewTabUrl('https://github.com/org/arctic-sidebar/blob/main/command.html')
+    ).toBe(false);
+    expect(isBlankOrInternalNewTabUrl('http://localhost:5173/docs/newtab.html')).toBe(false);
+
+    expect(isSafeFaviconDataUrl('data:image/png;base64,iVBORw0KGgo=')).toBe(true);
+    expect(isSafeFaviconDataUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeFaviconDataUrl('https://evil.example/track.png')).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -13,8 +13,10 @@ import {
 import {
   getContrastingAccentFg,
   inspectUrlForEditor,
+  isSafeFaviconDataUrl,
   rebuildUrlWithQueryParams,
   resolveUrlEditorSubmission,
+  sanitizeUrlEditorDraft,
   sanitizeUrlEditorInput,
   type UrlEditorRequest,
   type UrlEditorSubmitAction,
@@ -60,6 +62,8 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const closingInternallyRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusHandoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const nextParamSeqRef = useRef(1);
 
   const [value, setValue] = useState('');
@@ -74,8 +78,24 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
       if (copyTimerRef.current) {
         clearTimeout(copyTimerRef.current);
       }
+      if (focusHandoffTimerRef.current) {
+        clearTimeout(focusHandoffTimerRef.current);
+      }
     };
   }, []);
+
+  useLayoutEffect(() => {
+    const pending = pendingSelectionRef.current;
+    if (!pending) return;
+    pendingSelectionRef.current = null;
+    const ta = textareaRef.current;
+    if (!ta) return;
+    try {
+      ta.setSelectionRange(pending.start, pending.end);
+    } catch {
+      // ignore
+    }
+  }, [value]);
 
   // Initialize state & open native <dialog> modal when request changes
   useEffect(() => {
@@ -215,8 +235,12 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
       (typeof document === 'undefined' || !document.hasFocus())
   );
 
+  const safeFaviconUrl = isSafeFaviconDataUrl(request.faviconDataUrl)
+    ? request.faviconDataUrl.trim()
+    : '';
+
   const canShowFavicon = Boolean(
-    request.faviconDataUrl &&
+    safeFaviconUrl &&
       !faviconFailed &&
       inspected.host &&
       inspected.host === initialHost
@@ -245,11 +269,36 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
     onSubmit(action, res.value);
   };
 
-  const handleValueChange = (rawNext: string) => {
-    const clean = sanitizeUrlEditorInput(rawNext);
-    setValue(clean);
+  const handleValueChange = (
+    rawNext: string,
+    selectionStart?: number | null,
+    selectionEnd?: number | null
+  ) => {
+    const draft = sanitizeUrlEditorDraft(rawNext, selectionStart, selectionEnd);
+    if (draft.value !== rawNext) {
+      pendingSelectionRef.current = {
+        start: draft.selectionStart,
+        end: draft.selectionEnd
+      };
+    }
+    setValue(draft.value);
     setError('');
-    setEditableParams(inspectUrlForEditor(clean).params);
+    setEditableParams(inspectUrlForEditor(draft.value).params);
+  };
+
+  const handleParamKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && request.secondaryActionLabel) {
+      e.preventDefault();
+      handleAttemptSubmit('secondary');
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+        return;
+      }
+      handleAttemptSubmit('primary');
+    }
   };
 
   const handleParamUpdate = (idx: number, field: 'key' | 'value', nextVal: string) => {
@@ -320,6 +369,47 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
       <form
         ref={formRef}
         noValidate
+        onPointerDown={() => {
+          if (isCenter && onOverlayTookFocus && proxySync?.proxyActive) {
+            try {
+              window.focus();
+            } catch {
+              // ignore
+            }
+            if (focusHandoffTimerRef.current) {
+              clearTimeout(focusHandoffTimerRef.current);
+            }
+            focusHandoffTimerRef.current = setTimeout(() => {
+              focusHandoffTimerRef.current = null;
+              if (typeof document !== 'undefined' && document.hasFocus()) {
+                const ta = textareaRef.current;
+                const currentVal = ta ? sanitizeUrlEditorInput(ta.value) : value;
+                onOverlayTookFocus({
+                  value: currentVal,
+                  selectionStart: ta?.selectionStart ?? currentVal.length,
+                  selectionEnd: ta?.selectionEnd ?? currentVal.length
+                });
+              }
+            }, 0);
+          }
+        }}
+        onFocusCapture={() => {
+          if (
+            isCenter &&
+            onOverlayTookFocus &&
+            proxySync?.proxyActive &&
+            typeof document !== 'undefined' &&
+            document.hasFocus()
+          ) {
+            const ta = textareaRef.current;
+            const currentVal = ta ? sanitizeUrlEditorInput(ta.value) : value;
+            onOverlayTookFocus({
+              value: currentVal,
+              selectionStart: ta?.selectionStart ?? currentVal.length,
+              selectionEnd: ta?.selectionEnd ?? currentVal.length
+            });
+          }
+        }}
         onSubmit={(e) => {
           e.preventDefault();
           handleAttemptSubmit('primary');
@@ -334,9 +424,9 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
         <div className="flex items-center justify-between gap-2 pl-3.5 pr-2.5 pt-2.5 pb-2">
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <span className="flex-shrink-0 inline-flex items-center justify-center w-4 h-4 text-zinc-400 dark:text-zinc-500">
-              {canShowFavicon && request.faviconDataUrl ? (
+              {canShowFavicon ? (
                 <img
-                  src={request.faviconDataUrl}
+                  src={safeFaviconUrl}
                   alt=""
                   onError={() => setFaviconFailed(true)}
                   className="w-3.5 h-3.5 object-contain rounded-[3px]"
@@ -443,25 +533,6 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
           </label>
 
           <div
-            onPointerDown={() => {
-              if (isCenter && onOverlayTookFocus) {
-                try {
-                  window.focus();
-                } catch {
-                  // ignore
-                }
-                setTimeout(() => {
-                  if (typeof document !== 'undefined' && document.hasFocus()) {
-                    const ta = textareaRef.current;
-                    onOverlayTookFocus({
-                      value,
-                      selectionStart: ta?.selectionStart ?? value.length,
-                      selectionEnd: ta?.selectionEnd ?? value.length
-                    });
-                  }
-                }, 0);
-              }
-            }}
             className={`relative rounded-xl border bg-white/80 dark:bg-black/25 transition-all ${
               showMirror
                 ? 'border-[var(--theme-accent)]/60 ring-3 ring-[var(--theme-accent)]/12'
@@ -479,22 +550,9 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
               value={value}
               placeholder={request.placeholder}
               aria-invalid={error ? 'true' : undefined}
-              onFocus={() => {
-                if (
-                  isCenter &&
-                  onOverlayTookFocus &&
-                  typeof document !== 'undefined' &&
-                  document.hasFocus()
-                ) {
-                  const ta = textareaRef.current;
-                  onOverlayTookFocus({
-                    value,
-                    selectionStart: ta?.selectionStart ?? value.length,
-                    selectionEnd: ta?.selectionEnd ?? value.length
-                  });
-                }
-              }}
-              onChange={(e) => handleValueChange(e.target.value)}
+              onChange={(e) =>
+                handleValueChange(e.target.value, e.target.selectionStart, e.target.selectionEnd)
+              }
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && request.secondaryActionLabel) {
                   e.preventDefault();
@@ -547,8 +605,9 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
             )}
           </div>
 
-          {/* Live tab URL helper banner when bookmark has navigated away */}
-          {request.liveTabUrl && request.liveTabUrl !== request.initialUrl && (
+          {/* Live tab URL helper banner when bound tab has a different URL */}
+          {request.liveTabUrl &&
+            sanitizeUrlEditorInput(request.liveTabUrl).trim() !== value.trim() && (
             <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/[0.03] dark:bg-white/[0.04] border border-black/10 dark:border-white/10 text-[11px] text-zinc-500 dark:text-zinc-400">
               <span className="truncate min-w-0 flex-1" title={request.liveTabUrl}>
                 Current tab: {request.liveTabUrl}
@@ -583,6 +642,7 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
                         placeholder="key"
                         aria-label={`Parameter ${idx + 1} name`}
                         onChange={(e) => handleParamUpdate(idx, 'key', e.target.value)}
+                        onKeyDown={handleParamKeyDown}
                         className="w-[36%] min-w-[72px] h-7 px-2 rounded-md border border-black/10 dark:border-white/10 bg-white/90 dark:bg-zinc-900 font-mono text-[11.5px] text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-[var(--theme-accent)] select-text"
                       />
                       <span className="text-xs font-mono text-zinc-400">=</span>
@@ -592,6 +652,7 @@ export const UrlEditorModal: React.FC<UrlEditorModalProps> = ({
                         placeholder="value"
                         aria-label={`Parameter ${idx + 1} value`}
                         onChange={(e) => handleParamUpdate(idx, 'value', e.target.value)}
+                        onKeyDown={handleParamKeyDown}
                         className="flex-1 min-w-0 h-7 px-2 rounded-md border border-black/10 dark:border-white/10 bg-white/90 dark:bg-zinc-900 font-mono text-[11.5px] text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-[var(--theme-accent)] select-text"
                       />
                       <button
