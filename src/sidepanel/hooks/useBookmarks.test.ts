@@ -1698,4 +1698,514 @@ describe('useBookmarks hook', () => {
     expect(chrome.bookmarks.getSubTree).not.toHaveBeenCalled();
     expect(chrome.bookmarks.getChildren).not.toHaveBeenCalled();
   });
+
+  it('deleteSpace preserves external user Chrome folders, blocks deleting Home, remaps tabSpaceByTabId, and prunes collapsedFolderIds', async () => {
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '1',
+            title: 'Bookmarks Bar',
+            children: [
+              {
+                id: 'ext-work-ws',
+                title: 'Company Bookmarks',
+                children: [{ id: 'ext-bm', title: 'Handbook', url: 'https://company.example.com' }]
+              },
+              {
+                id: 'ext-work-qa',
+                title: 'Company Quick',
+                children: [{ id: 'ext-qa-bm', title: 'Mail', url: 'https://mail.example.com' }]
+              }
+            ]
+          },
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [{ id: '11', title: 'Quick Access', children: [] }]
+                  },
+                  {
+                    id: '30',
+                    title: 'OwnedSpace',
+                    children: [
+                      { id: '31', title: 'Quick Access', children: [] },
+                      { id: '32', title: 'Subfolder', children: [] }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({
+      spaces: [
+        { id: 'home', name: 'Home', folderId: '12', quickAccessFolderId: '11', icon: 'home' },
+        {
+          id: 'space-ext',
+          name: 'Client',
+          folderId: 'ext-work-ws',
+          quickAccessFolderId: 'ext-work-qa',
+          icon: 'briefcase'
+        },
+        {
+          id: 'space-owned',
+          name: 'OwnedSpace',
+          folderId: '30',
+          quickAccessFolderId: '31',
+          icon: 'folder'
+        }
+      ],
+      spacesUpdatedAt: 100,
+      activeSpaceId: 'space-ext',
+      collapsedFolderIds: { '30': false, '32': false, '12': false },
+      tabSpaceByTabId: { 101: 'space-ext', 202: 'space-owned' }
+    });
+    mockChrome.__setSyncStorage({});
+
+    const { result } = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 1. deleteSpace('home') is ignored even when multiple spaces exist
+    const countBefore = result.current.spaces.length;
+    await act(async () => {
+      await result.current.deleteSpace('home');
+    });
+    expect(result.current.spaces.length).toBe(countBefore);
+    expect(result.current.spaces.some((s) => s.id === 'home')).toBe(true);
+
+    // 2. Deleting a Space backed by external Bookmarks Bar folders removes the Space entry
+    // without deleting the external Chrome bookmark folders, and remaps its tabSpaceByTabId
+    await act(async () => {
+      await result.current.deleteSpace('space-ext');
+    });
+    expect(result.current.spaces.some((s) => s.id === 'space-ext')).toBe(false);
+    const [extWs] = await chrome.bookmarks.getSubTree('ext-work-ws');
+    const [extQa] = await chrome.bookmarks.getSubTree('ext-work-qa');
+    expect(extWs.children?.map((c) => c.id)).toEqual(['ext-bm']);
+    expect(extQa.children?.map((c) => c.id)).toEqual(['ext-qa-bm']);
+    expect(
+      (mockChrome.__getLocalStorage().tabSpaceByTabId as Record<number, string>)[101]
+    ).toBe('home');
+
+    // 3. Deleting an Arctic-owned Space removes its Arctic folder AND prunes its collapsedFolderIds
+    await act(async () => {
+      await result.current.deleteSpace('space-owned');
+    });
+    const collapsedAfter = mockChrome.__getLocalStorage().collapsedFolderIds as Record<
+      string,
+      boolean
+    >;
+    expect(collapsedAfter['30']).toBeUndefined();
+    expect(collapsedAfter['32']).toBeUndefined();
+    expect(collapsedAfter['12']).toBe(false);
+    expect(
+      (mockChrome.__getLocalStorage().tabSpaceByTabId as Record<number, string>)[202]
+    ).toBe('home');
+  });
+
+  it('blocks colliding or reserved Space names in createSpace/renameSpace so user Spaces are never merged or deleted', async () => {
+    const { result } = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      await result.current.createSpace('Work', 'briefcase');
+      await result.current.createSpace('Study', 'book');
+    });
+
+    const studySpace = result.current.spaces.find((s) => s.name === 'Study')!;
+    const workSpace = result.current.spaces.find((s) => s.name === 'Work')!;
+
+    // Disallow creating Spaces with reserved structural names
+    await act(async () => {
+      await result.current.createSpace('Quick Access');
+      await result.current.createSpace('Quick Access (Extra)');
+      await result.current.createSpace('Workspace');
+    });
+    expect(result.current.spaces.map((s) => s.name)).toEqual(['Home', 'Work', 'Study']);
+
+    // Creating a space named 'Home' selects existing 'home' without duplicating it
+    await act(async () => {
+      await result.current.createSpace('Home');
+    });
+    expect(result.current.activeSpaceId).toBe('home');
+    expect(result.current.spaces.filter((s) => s.name === 'Home')).toHaveLength(1);
+
+    // Disallow renaming Study to collide with Work or to reserved structural names
+    await act(async () => {
+      await result.current.renameSpace(studySpace.id, 'work');
+      await result.current.renameSpace(studySpace.id, 'Quick Access');
+      await result.current.renameSpace(studySpace.id, 'Workspace');
+      await result.current.renameSpace(studySpace.id, 'Home');
+    });
+    expect(result.current.spaces.map((s) => s.name)).toEqual(['Home', 'Work', 'Study']);
+
+    // No-op rename with identical name does not trigger storage.sync writes
+    vi.mocked(chrome.storage.sync.set).mockClear();
+    await act(async () => {
+      await result.current.renameSpace(workSpace.id, 'Work');
+    });
+    expect(chrome.storage.sync.set).not.toHaveBeenCalled();
+
+    // Case-only rename of the SAME space is still allowed
+    await act(async () => {
+      await result.current.renameSpace(workSpace.id, 'WORK');
+    });
+    expect(result.current.spaces.find((s) => s.id === workSpace.id)?.name).toBe('WORK');
+  });
+
+  it('does not revert selectSpace when an earlier loadBookmarks is mid-flight, and preserves external events arriving during reads', async () => {
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      { id: 'bm-h1', title: 'Home Link', url: 'https://home.example.com' }
+                    ]
+                  },
+                  {
+                    id: '20',
+                    title: 'Work',
+                    children: [
+                      { id: '21', title: 'Quick Access', children: [] },
+                      { id: 'bm-w1', title: 'Work Link', url: 'https://work.example.com' }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({});
+    mockChrome.__setSyncStorage({});
+
+    const { result } = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const workSpace = result.current.spaces.find((s) => s.name === 'Work')!;
+    expect(result.current.activeSpaceId).toBe('home');
+
+    // Hold getChildren('0') inside refreshBookmarks so selectSpace runs mid-flight
+    let releaseGetChildren!: () => void;
+    const origGetChildren = chrome.bookmarks.getChildren;
+    let intercepted = false;
+    const getChildrenSpy = vi.spyOn(chrome.bookmarks, 'getChildren').mockImplementation((id: string) => {
+      if (!intercepted && id === '0') {
+        intercepted = true;
+        return new Promise<chrome.bookmarks.BookmarkTreeNode[]>((resolve) => {
+          releaseGetChildren = () => {
+            void Promise.resolve(origGetChildren(id)).then(resolve);
+          };
+        });
+      }
+      return origGetChildren(id);
+    });
+
+    let refreshPromise!: Promise<void>;
+    act(() => {
+      refreshPromise = result.current.refreshBookmarks({ skipFolderListRefresh: true });
+    });
+
+    // Wait a microtask so loadBookmarks has read stale settings.activeSpaceId = 'home' and paused in getChildren('0')
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // While loadBookmarks is mid-read: 1) user clicks Work space, AND 2) an external bookmark is created in Work
+    let selectPromise!: Promise<void>;
+    await act(async () => {
+      selectPromise = result.current.selectSpace(workSpace.id);
+      await chrome.bookmarks.create({
+        parentId: '20',
+        title: 'External Added',
+        url: 'https://external.example.com'
+      });
+    });
+
+    getChildrenSpy.mockRestore();
+    await act(async () => {
+      releaseGetChildren();
+      await refreshPromise;
+      await selectPromise;
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    // User's switch to Work must be preserved (NOT reverted to 'home') AND external bookmark must be loaded
+    expect(result.current.activeSpaceId).toBe(workSpace.id);
+    expect(mockChrome.__getLocalStorage().activeSpaceId).toBe(workSpace.id);
+    expect(
+      (result.current.workspaceNode?.children || []).some((c) => c.title === 'External Added')
+    ).toBe(true);
+  });
+
+  it('serializes concurrent fresh-install mounts so only one Arctic hierarchy is created', async () => {
+    mockChrome.__setLocalStorage({});
+    mockChrome.__setSyncStorage({});
+
+    const hookA = renderHook(() => useBookmarks());
+    const hookB = renderHook(() => useBookmarks());
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const otherChildren = await chrome.bookmarks.getChildren('2');
+    const arcticFolders = otherChildren.filter((c) => !c.url && c.title === 'Arctic');
+    expect(arcticFolders).toHaveLength(1);
+    const arcticChildren = await chrome.bookmarks.getChildren(arcticFolders[0].id);
+    expect(arcticChildren.filter((c) => !c.url && c.title === 'Home')).toHaveLength(1);
+
+    hookA.unmount();
+    hookB.unmount();
+  });
+
+  it('reuses unchanged BookmarkTreeNode references across reloads via structural sharing', async () => {
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      {
+                        id: 'folder-a',
+                        title: 'Folder A',
+                        children: [{ id: 'bm-a1', title: 'A1', url: 'https://a1.example.com' }]
+                      },
+                      {
+                        id: 'folder-b',
+                        title: 'Folder B',
+                        children: [{ id: 'bm-b1', title: 'B1', url: 'https://b1.example.com' }]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({});
+    mockChrome.__setSyncStorage({});
+
+    const { result } = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const wsBefore = result.current.workspaceNode!;
+    const folderABefore = wsBefore.children!.find((c) => c.id === 'folder-a')!;
+    const folderBBefore = wsBefore.children!.find((c) => c.id === 'folder-b')!;
+
+    // Reload with zero changes -> exact same workspaceNode reference
+    await act(async () => {
+      await result.current.refreshBookmarks({ skipFolderListRefresh: true });
+    });
+    expect(result.current.workspaceNode).toBe(wsBefore);
+
+    // Mutate only a bookmark inside Folder A -> Folder B keeps exact same object reference
+    await act(async () => {
+      await result.current.renameBookmarkOrFolder('bm-a1', 'A1 Renamed');
+    });
+    const wsAfter = result.current.workspaceNode!;
+    const folderAAfter = wsAfter.children!.find((c) => c.id === 'folder-a')!;
+    const folderBAfter = wsAfter.children!.find((c) => c.id === 'folder-b')!;
+
+    expect(folderAAfter).not.toBe(folderABefore);
+    expect(folderBAfter).toBe(folderBBefore);
+  });
+
+  it('setAllFoldersCollapsed works with includeAllFolders: false, repairs deleted custom Home workspaceFolderId, handles untitled folders without sync loops, and cleans up external removals', async () => {
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '1',
+            title: 'Bookmarks Bar',
+            children: [{ id: 'bar-unrelated', title: 'Unrelated Bar Folder', children: [] }]
+          },
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      {
+                        id: 'f-arctic',
+                        title: 'Arctic Subfolder',
+                        children: [{ id: 'bm-ext-del', title: 'To Delete', url: 'https://del.example.com' }]
+                      }
+                    ]
+                  },
+                  {
+                    id: '99',
+                    title: '   ',
+                    children: [{ id: '991', title: 'Quick Access', children: [] }]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({
+      workspaceFolderId: 'deleted-custom-ws-id',
+      persistedBindingsByBookmarkId: {
+        'bm-ext-del': {
+          bookmarkId: 'bm-ext-del',
+          originalUrl: 'https://del.example.com',
+          currentUrl: 'https://del.example.com/1',
+          currentTitle: 'To Delete',
+          isNavigatedAway: true,
+          updatedAt: 1
+        }
+      }
+    });
+    mockChrome.__setSyncStorage({});
+
+    const { result } = renderHook(() => useBookmarks({ includeAllFolders: false }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 1. Deleted custom workspaceFolderId was repaired in activeFolderIds, spaces, and storage.local
+    expect(result.current.activeFolderIds.workspaceId).toBe('12');
+    expect(result.current.spaces.find((s) => s.id === 'home')?.folderId).toBe('12');
+    expect(mockChrome.__getLocalStorage().workspaceFolderId).toBeUndefined();
+
+    // 2. Untitled folder got normalized to 'Untitled' and does not echo storage.sync on subsequent reload
+    expect(result.current.spaces.some((s) => s.name === 'Untitled' && s.folderId === '99')).toBe(
+      true
+    );
+    vi.mocked(chrome.storage.sync.set).mockClear();
+    await act(async () => {
+      await result.current.refreshBookmarks({ skipFolderListRefresh: true });
+    });
+    expect(chrome.storage.sync.set).not.toHaveBeenCalled();
+
+    // 3. setAllFoldersCollapsed works even with includeAllFolders: false and ignores unrelated Bookmarks Bar folders
+    act(() => {
+      result.current.setAllFoldersCollapsed(false);
+    });
+    expect(result.current.collapsedFolderIds['f-arctic']).toBe(false);
+    expect(result.current.collapsedFolderIds['bar-unrelated']).toBeUndefined();
+
+    // 4. External bookmark folder removal prunes collapsedFolderIds AND persistedBindingsByBookmarkId
+    await act(async () => {
+      await chrome.bookmarks.removeTree('f-arctic');
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    expect(result.current.collapsedFolderIds['f-arctic']).toBeUndefined();
+    const persisted = mockChrome.__getLocalStorage().persistedBindingsByBookmarkId as Record<
+      string,
+      unknown
+    >;
+    expect(persisted['bm-ext-del']).toBeUndefined();
+  });
+
+  it('moveBookmarks continues moving remaining items when one bookmark throws during move', async () => {
+    mockChrome.__setBookmarksTree([
+      {
+        id: '0',
+        title: 'Root',
+        children: [
+          {
+            id: '2',
+            title: 'Other Bookmarks',
+            children: [
+              {
+                id: '10',
+                title: 'Arctic',
+                children: [
+                  {
+                    id: '12',
+                    title: 'Home',
+                    children: [
+                      { id: '11', title: 'Quick Access', children: [] },
+                      { id: 'bm-1', title: 'Link 1', url: 'https://1.example.com' },
+                      { id: 'bm-2', title: 'Link 2', url: 'https://2.example.com' },
+                      { id: 'dest', title: 'Dest', children: [] }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]);
+    mockChrome.__setLocalStorage({});
+    mockChrome.__setSyncStorage({});
+
+    const { result } = renderHook(() => useBookmarks());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Reject both the initial indexed move and the unindexed retry for bm-1; bm-2 should still succeed
+    vi.mocked(chrome.bookmarks.move)
+      .mockRejectedValueOnce(new Error('Bookmark missing'))
+      .mockRejectedValueOnce(new Error('Bookmark missing'));
+
+    await act(async () => {
+      await result.current.moveBookmarks(['bm-1', 'bm-2'], 'dest', 0);
+    });
+
+    const [destSub] = await chrome.bookmarks.getSubTree('dest');
+    expect(destSub.children?.map((c) => c.id)).toContain('bm-2');
+  });
 });

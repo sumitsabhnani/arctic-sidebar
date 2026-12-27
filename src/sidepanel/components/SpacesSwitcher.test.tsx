@@ -1,7 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { SpacesSwitcher } from './SpacesSwitcher';
 import type { SpaceItem } from '../../types';
+import { endDragSession, startDragSession } from '../utils/dnd';
 
 describe('SpacesSwitcher component', () => {
   const mockSpaces: SpaceItem[] = [
@@ -132,5 +133,94 @@ describe('SpacesSwitcher component', () => {
       />
     );
     expect(screen.queryByText(/Memory Saver Active/i)).not.toBeInTheDocument();
+  });
+
+  it('sets aria-current="page" on active space pill and skips no-op window.prompt renames', () => {
+    const onRenameSpace = vi.fn();
+    const onOpenContextMenu = vi.fn();
+    render(
+      <SpacesSwitcher
+        {...defaultProps}
+        onRenameSpace={onRenameSpace}
+        onOpenContextMenu={onOpenContextMenu}
+      />
+    );
+
+    const homeBtn = screen.getByText('Home').closest('button')!;
+    const workBtn = screen.getByText('Work').closest('button')!;
+    expect(homeBtn).toHaveAttribute('aria-current', 'page');
+    expect(workBtn).not.toHaveAttribute('aria-current');
+
+    const promptSpy = vi.spyOn(window, 'prompt').mockReturnValue('Work');
+    try {
+      fireEvent.contextMenu(workBtn);
+      const menuItems = onOpenContextMenu.mock.calls[0][1];
+      const renameItem = menuItems.find((i: { label: string }) => i.label === 'Rename "Work"');
+      renameItem.action();
+      expect(onRenameSpace).not.toHaveBeenCalled();
+
+      promptSpy.mockReturnValue('Engineering');
+      renameItem.action();
+      expect(onRenameSpace).toHaveBeenCalledWith('work', 'Engineering');
+    } finally {
+      promptSpy.mockRestore();
+    }
+  });
+
+  it('resolves activeDrag fallback on drop, preserves external link copy dropEffect, and clears stuck hover state on Escape', () => {
+    const onDropItemToSpace = vi.fn();
+    render(<SpacesSwitcher {...defaultProps} onDropItemToSpace={onDropItemToSpace} />);
+    const workBtn = screen.getByText('Work').closest('button')!;
+
+    // External link drag (no active internal drag, effectAllowed = copyLink) sets dropEffect = 'copy'
+    const extTransfer = { effectAllowed: 'copyLink', dropEffect: 'none' };
+    fireEvent.dragOver(workBtn, { dataTransfer: extTransfer });
+    expect(extTransfer.dropEffect).toBe('copy');
+    expect(workBtn.className).toContain('theme-drag-over-inside');
+    fireEvent.dragLeave(workBtn, { relatedTarget: document.body });
+    expect(workBtn.className).not.toContain('theme-drag-over-inside');
+
+    // Escape clears stuck drag-over highlight during an active drag session
+    startDragSession({ type: 'openTab', tabId: 99, url: 'https://react.dev', title: 'React' });
+    fireEvent.dragOver(workBtn, { dataTransfer: { effectAllowed: 'copyMove', dropEffect: 'none' } });
+    expect(workBtn.className).toContain('theme-drag-over-inside');
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(workBtn.className).not.toContain('theme-drag-over-inside');
+
+    // Drop with empty dataTransfer JSON resolves via activeDrag session fallback before ending session
+    startDragSession({ type: 'openTab', tabId: 99, url: 'https://react.dev', title: 'React' });
+    fireEvent.drop(workBtn, {
+      dataTransfer: { getData: () => '' }
+    });
+    expect(onDropItemToSpace).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'openTab', tabId: 99, url: 'https://react.dev' }),
+      '11'
+    );
+    endDragSession();
+  });
+
+  it('ignores Escape during IME composition and stops Escape propagation when closing new space form', () => {
+    const parentKeyDown = vi.fn();
+    render(
+      <div onKeyDown={parentKeyDown}>
+        <SpacesSwitcher {...defaultProps} />
+      </div>
+    );
+
+    fireEvent.click(screen.getByTitle('Add New Space'));
+    const input = screen.getByPlaceholderText(/Space name/i);
+
+    // Escape during IME composition keeps form open
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+    expect(screen.getByPlaceholderText(/Space name/i)).toBeInTheDocument();
+
+    // Normal Escape closes form and stops propagation to parent
+    parentKeyDown.mockClear();
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: false });
+    expect(screen.queryByPlaceholderText(/Space name/i)).not.toBeInTheDocument();
+    expect(parentKeyDown).not.toHaveBeenCalled();
   });
 });

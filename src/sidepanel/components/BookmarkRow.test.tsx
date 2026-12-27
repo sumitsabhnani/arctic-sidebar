@@ -641,4 +641,77 @@ describe('BookmarkRow component', () => {
     const mutedItems = onOpenContextMenu.mock.calls[0][1];
     expect(mutedItems.some((item: { label: string }) => item.label === 'Unmute Tab')).toBe(true);
   });
+
+  it('prevents row keydown from hijacking child buttons/favicon, guards Escape/no-op rename blurs, preserves ports in relaxed mode, and skips javascript: middle-click', () => {
+    const onRowClick = vi.fn();
+    const onFaviconClick = vi.fn();
+    const onRenameBookmark = vi.fn();
+    const onOpenInNewTab = vi.fn();
+
+    const { container, rerender } = render(
+      <BookmarkRow
+        {...defaultProps}
+        bookmark={{
+          id: 'b-local',
+          parentId: 'folder-1',
+          title: 'Local Dev',
+          url: 'http://localhost:3000/dashboard'
+        }}
+        densityMode="relaxed"
+        onRowClick={onRowClick}
+        onFaviconClick={onFaviconClick}
+        onRenameBookmark={onRenameBookmark}
+        onOpenInNewTab={onOpenInNewTab}
+      />
+    );
+
+    // 1. Relaxed subtitle preserves custom port
+    expect(screen.getByText('localhost:3000/dashboard')).toBeInTheDocument();
+
+    // 2. Pressing Enter/Space on child Close button does NOT trigger onRowClick
+    const closeBtn = container.querySelector('button[data-tooltip="Close running tab"]') as HTMLElement;
+    fireEvent.keyDown(closeBtn, { key: 'Enter' });
+    fireEvent.keyDown(closeBtn, { key: ' ' });
+    expect(onRowClick).not.toHaveBeenCalled();
+
+    // 3. Pressing Enter on inner favicon button triggers onFaviconClick ONLY (does not bubble to onRowClick)
+    const faviconBtn = screen.getByTitle(/Double-click to reload/i);
+    fireEvent.keyDown(faviconBtn, { key: 'Enter' });
+    expect(onFaviconClick).toHaveBeenCalledTimes(1);
+    expect(onRowClick).not.toHaveBeenCalled();
+
+    // 4. Uncontrolled rename blur with unchanged title does NOT fire onRenameBookmark
+    fireEvent.doubleClick(screen.getByText('Local Dev'));
+    let input = screen.getByDisplayValue('Local Dev');
+    fireEvent.blur(input, { relatedTarget: document.body });
+    expect(onRenameBookmark).not.toHaveBeenCalled();
+
+    // 5. Uncontrolled rename cancelled with Escape (even if blur follows) does NOT fire onRenameBookmark; IME Escape ignored
+    fireEvent.doubleClick(screen.getByText('Local Dev'));
+    input = screen.getByDisplayValue('Local Dev');
+    fireEvent.change(input, { target: { value: 'Should Not Save' } });
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+    expect(screen.getByDisplayValue('Should Not Save')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: false });
+    fireEvent.blur(input, { relatedTarget: document.body });
+    expect(onRenameBookmark).not.toHaveBeenCalled();
+
+    // 6. Middle-click on unopened javascript: bookmarklet does not open a blank tab
+    rerender(
+      <BookmarkRow
+        {...defaultProps}
+        bookmark={{
+          id: 'b-js',
+          parentId: 'folder-1',
+          title: 'Bookmarklet',
+          url: 'javascript:void(0)'
+        }}
+        binding={undefined}
+        onOpenInNewTab={onOpenInNewTab}
+      />
+    );
+    const jsRow = container.querySelector('[data-bookmark-id="b-js"]') as HTMLElement;
+    fireEvent(jsRow, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(onOpenInNewTab).not.toHaveBeenCalled();
+  });
 });
