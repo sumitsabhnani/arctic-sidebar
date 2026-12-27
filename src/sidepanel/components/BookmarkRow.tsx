@@ -45,7 +45,7 @@ function formatSubdomain(rawUrl?: string): string {
   const cleaned = stripTextFragmentFromUrl(rawUrl);
   try {
     const u = new URL(cleaned);
-    let host = u.hostname.replace(/^www\./, '');
+    const host = u.host.replace(/^www\./, '');
     const path = u.pathname === '/' ? '' : u.pathname;
     return `${host}${path}`;
   } catch {
@@ -162,6 +162,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
   });
   const [localIsEditing, setLocalIsEditing] = useState(false);
   const [localEditTitle, setLocalEditTitle] = useState(bookmark.title || '');
+  const renameHandledRef = useRef(false);
   const [isCopied, setIsCopied] = useState(false);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -176,6 +177,12 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
   const isControlled = typeof onStartRename === 'function';
   const effectiveIsEditing = isControlled ? Boolean(controlledIsEditing) : localIsEditing;
   const effectiveEditTitle = isControlled && typeof controlledEditTitle === 'string' ? controlledEditTitle : localEditTitle;
+
+  useEffect(() => {
+    if (effectiveIsEditing) {
+      renameHandledRef.current = false;
+    }
+  }, [effectiveIsEditing]);
 
   const isNavAway = binding?.isNavigatedAway ?? false;
   const isRunning = Boolean(binding);
@@ -215,7 +222,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
     e.preventDefault();
 
     const anchorRect = e.currentTarget.getBoundingClientRect();
-    const otherSpaces = spaces.filter((s) => s.id !== activeSpaceId);
+    const otherSpaces = spaces.filter((s) => s.id !== activeSpaceId && Boolean(s.folderId));
     const isMultiSelected = Boolean(selectedBookmarkIds && selectedBookmarkIds.has(bookmark.id) && selectedBookmarkIds.size > 1);
 
     if (isMultiSelected) {
@@ -352,7 +359,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
               } else {
                 Promise.resolve(chrome.tabs.duplicate(binding.tabId)).catch(() => {});
               }
-            } else if (bookmark.url) {
+            } else if (bookmark.url && !/^\s*javascript:/i.test(bookmark.url)) {
               if (onOpenInNewTab) {
                 onOpenInNewTab(bookmark.url);
               } else {
@@ -561,14 +568,27 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
   };
 
   const handleCommitRename = () => {
+    if (renameHandledRef.current) return;
+    renameHandledRef.current = true;
     if (onSaveRename) {
       onSaveRename();
     } else {
       const trimmed = effectiveEditTitle.trim();
-      if (trimmed && onRenameBookmark) {
+      if (trimmed && trimmed !== (bookmark.title || '').trim() && onRenameBookmark) {
         void onRenameBookmark(bookmark.id, trimmed);
       }
       setLocalIsEditing(false);
+    }
+  };
+
+  const handleCancelRename = () => {
+    if (renameHandledRef.current) return;
+    renameHandledRef.current = true;
+    if (onCancelRename) {
+      onCancelRename();
+    } else {
+      setLocalIsEditing(false);
+      setLocalEditTitle(bookmark.title || '');
     }
   };
 
@@ -594,15 +614,14 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
           }}
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
-              if (onCancelRename) {
-                onCancelRename();
-              } else {
-                setLocalIsEditing(false);
-                setLocalEditTitle(bookmark.title || '');
-              }
+              if (e.nativeEvent.isComposing) return;
+              e.preventDefault();
+              e.stopPropagation();
+              handleCancelRename();
             }
           }}
           onBlur={(e) => {
+            if (renameHandledRef.current) return;
             if (
               e.currentTarget.form &&
               e.relatedTarget &&
@@ -628,14 +647,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
           type="button"
           title="Cancel"
           onMouseDown={(e) => e.preventDefault()}
-          onClick={() => {
-            if (onCancelRename) {
-              onCancelRename();
-            } else {
-              setLocalIsEditing(false);
-              setLocalEditTitle(bookmark.title || '');
-            }
-          }}
+          onClick={handleCancelRename}
           className="p-1 rounded text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
         >
           <X className="w-3.5 h-3.5" />
@@ -670,7 +682,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
         e.stopPropagation();
         if (isRunning && binding) {
           onCloseTab(binding.tabId, e);
-        } else if (bookmark.url) {
+        } else if (bookmark.url && !/^\s*javascript:/i.test(bookmark.url)) {
           if (onOpenInNewTab) {
             onOpenInNewTab(bookmark.url, { active: false });
           } else {
@@ -697,6 +709,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
       }}
       onContextMenu={handleContextMenu}
       onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           markKeyboardRowActivation();
@@ -757,6 +770,7 @@ export const BookmarkRow: React.FC<BookmarkRowProps> = React.memo(({
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
+              e.stopPropagation();
               markKeyboardRowActivation();
               onFaviconClick(bookmark, e as unknown as React.MouseEvent);
             }

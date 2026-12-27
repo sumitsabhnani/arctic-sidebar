@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   Folder,
   FolderOpen,
@@ -152,10 +152,12 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
   // Inline subfolder creation state
   const [isCreatingSubfolder, setIsCreatingSubfolder] = useState(false);
   const [newSubfolderTitle, setNewSubfolderTitle] = useState('');
+  const subfolderHandledRef = useRef(false);
 
   // Inline rename state
   const [localIsRenaming, setLocalIsRenaming] = useState(false);
   const [localRenameTitle, setLocalRenameTitle] = useState(node.title || '');
+  const renameHandledRef = useRef(false);
 
   const isControlled = typeof onStartRename === 'function';
   const isRenaming = isControlled
@@ -164,6 +166,18 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
   const renameTitle = isControlled
     ? (editingTarget && editingTarget.type === 'folder' && editingTarget.id === node.id ? editingTarget.title : (node.title || ''))
     : localRenameTitle;
+
+  useEffect(() => {
+    if (isRenaming) {
+      renameHandledRef.current = false;
+    }
+  }, [isRenaming]);
+
+  useEffect(() => {
+    if (isCreatingSubfolder) {
+      subfolderHandledRef.current = false;
+    }
+  }, [isCreatingSubfolder]);
 
   // Drop target & drag source state
   const [dropState, setDropState] = useState<'inside' | 'top' | 'bottom' | null>(null);
@@ -212,6 +226,8 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
 
   const handleConfirmSubfolder = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (subfolderHandledRef.current) return;
+    subfolderHandledRef.current = true;
     const title = newSubfolderTitle.trim();
     if (title) {
       onCreateFolder(node.id, title);
@@ -221,12 +237,16 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
   };
 
   const handleCancelSubfolder = () => {
+    if (subfolderHandledRef.current) return;
+    subfolderHandledRef.current = true;
     setIsCreatingSubfolder(false);
     setNewSubfolderTitle('');
   };
 
   const handleConfirmRename = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (renameHandledRef.current) return;
+    renameHandledRef.current = true;
     if (onSaveRename) {
       onSaveRename();
     } else {
@@ -239,6 +259,8 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
   };
 
   const handleCancelRename = () => {
+    if (renameHandledRef.current) return;
+    renameHandledRef.current = true;
     if (onCancelRename) {
       onCancelRename();
     } else {
@@ -358,7 +380,7 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
     if (!onOpenContextMenu) return;
     e.preventDefault();
 
-    const otherSpaces = spaces.filter((s) => s.id !== activeSpaceId);
+    const otherSpaces = spaces.filter((s) => s.id !== activeSpaceId && Boolean(s.folderId));
     const runningTabIdsUnderFolder = onDiscardTab ? getRunningTabIdsUnderFolder() : [];
 
     const items = buildMenuSections([
@@ -491,9 +513,15 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
               }
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') handleCancelRename();
+              if (e.key === 'Escape') {
+                if (e.nativeEvent.isComposing) return;
+                e.preventDefault();
+                e.stopPropagation();
+                handleCancelRename();
+              }
             }}
             onBlur={(e) => {
+              if (renameHandledRef.current) return;
               if (
                 e.currentTarget.form &&
                 e.relatedTarget &&
@@ -548,6 +576,7 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
             const directBookmarks = children.filter(
               (child) =>
                 Boolean(child.url) &&
+                !/^\s*javascript:/i.test(child.url || '') &&
                 !isScratchpadUrl(child.url) &&
                 child.title !== 'Scratchpad Backup'
             );
@@ -590,6 +619,7 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
           }}
           onContextMenu={handleContextMenu}
           onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
               onToggleCollapse(node.id);
@@ -668,7 +698,27 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
                 onChange={(e) => setNewSubfolderTitle(e.target.value)}
                 placeholder="Subfolder name..."
                 onKeyDown={(e) => {
-                  if (e.key === 'Escape') handleCancelSubfolder();
+                  if (e.key === 'Escape') {
+                    if (e.nativeEvent.isComposing) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    handleCancelSubfolder();
+                  }
+                }}
+                onBlur={(e) => {
+                  if (subfolderHandledRef.current) return;
+                  if (
+                    e.currentTarget.form &&
+                    e.relatedTarget &&
+                    e.currentTarget.form.contains(e.relatedTarget as Node)
+                  ) {
+                    return;
+                  }
+                  if (newSubfolderTitle.trim()) {
+                    handleConfirmSubfolder();
+                  } else {
+                    handleCancelSubfolder();
+                  }
                 }}
                 autoFocus
                 className="flex-1 bg-zinc-200 dark:bg-zinc-800 border border-[var(--theme-accent)] rounded px-2 py-0.5 text-xs text-zinc-900 dark:text-white placeholder-zinc-500 focus:outline-none"
@@ -676,6 +726,7 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
               <button
                 type="submit"
                 data-tooltip="Create"
+                onMouseDown={(e) => e.preventDefault()}
                 className="p-1 rounded text-emerald-500 hover:bg-emerald-500/20"
               >
                 <Check className="w-3.5 h-3.5" />
@@ -683,6 +734,7 @@ export const FolderNode: React.FC<FolderNodeProps> = React.memo(({
               <button
                 type="button"
                 data-tooltip="Cancel"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={handleCancelSubfolder}
                 className="p-1 rounded text-zinc-400 hover:text-zinc-900 dark:hover:text-white"
               >

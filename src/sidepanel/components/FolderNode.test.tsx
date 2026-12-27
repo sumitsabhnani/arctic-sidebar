@@ -309,4 +309,59 @@ describe('FolderNode Component', () => {
     expect(onOpenInNewTab).toHaveBeenNthCalledWith(1, 'https://react.dev', { active: false });
     expect(onOpenInNewTab).toHaveBeenNthCalledWith(2, 'https://vite.dev', { active: false });
   });
+
+  it('does not hijack Enter/Space on focused child buttons, prevents blur-save after Escape rename cancel, and closes empty subfolder form on blur', () => {
+    const onToggleCollapse = vi.fn();
+    const onRenameFolder = vi.fn();
+    const onCreateFolder = vi.fn();
+    const onOpenInNewTab = vi.fn();
+    const props = createBaseFolderProps({
+      onToggleCollapse,
+      onRenameFolder,
+      onCreateFolder,
+      onOpenInNewTab,
+      node: {
+        id: 'folder-1',
+        parentId: 'root-space',
+        title: 'Engineering',
+        children: [
+          { id: 'b-js', title: 'Bookmarklet', url: 'javascript:alert(1)' },
+          { id: 'b-ok', title: 'Docs', url: 'https://docs.example.com' }
+        ]
+      }
+    });
+
+    const { container } = render(<FolderNode {...props} />);
+
+    // 1. Enter/Space on focused child "New subfolder" button must NOT toggle folder collapse
+    const newSubfolderBtn = container.querySelector('[data-tooltip="New subfolder"]') as HTMLElement;
+    fireEvent.keyDown(newSubfolderBtn, { key: 'Enter' });
+    fireEvent.keyDown(newSubfolderBtn, { key: ' ' });
+    expect(onToggleCollapse).not.toHaveBeenCalled();
+
+    // 2. Empty subfolder input closes cleanly on outside blur
+    fireEvent.click(newSubfolderBtn);
+    const subInput = screen.getByPlaceholderText('Subfolder name...');
+    fireEvent.blur(subInput, { relatedTarget: document.body });
+    expect(screen.queryByPlaceholderText('Subfolder name...')).not.toBeInTheDocument();
+    expect(onCreateFolder).not.toHaveBeenCalled();
+
+    // 3. Inline rename cancelled with Escape (even if followed by blur) does NOT save cancelled title; IME Escape is ignored
+    fireEvent.doubleClick(screen.getByText('Engineering'));
+    const renameInput = screen.getByDisplayValue('Engineering');
+    fireEvent.change(renameInput, { target: { value: 'Cancelled Name' } });
+    fireEvent.keyDown(renameInput, { key: 'Escape', isComposing: true });
+    expect(screen.getByDisplayValue('Cancelled Name')).toBeInTheDocument();
+
+    fireEvent.keyDown(renameInput, { key: 'Escape', isComposing: false });
+    fireEvent.blur(renameInput, { relatedTarget: document.body });
+    expect(onRenameFolder).not.toHaveBeenCalled();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+
+    // 4. Middle-click skips javascript: bookmarklets
+    const folderRow = screen.getByText('Engineering').closest('[role="button"]') as HTMLElement;
+    fireEvent(folderRow, new MouseEvent('auxclick', { bubbles: true, button: 1 }));
+    expect(onOpenInNewTab).toHaveBeenCalledTimes(1);
+    expect(onOpenInNewTab).toHaveBeenCalledWith('https://docs.example.com', { active: false });
+  });
 });

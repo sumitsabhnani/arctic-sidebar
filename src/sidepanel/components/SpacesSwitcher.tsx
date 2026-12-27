@@ -16,7 +16,13 @@ import {
   Settings
 } from 'lucide-react';
 import type { SpaceItem } from '../../types';
-import { endDragSession, parseDragPayload } from '../utils/dnd';
+import {
+  endDragSession,
+  getActiveDrag,
+  getPreferredDropEffect,
+  parseDragPayload,
+  useResetOnDragEnd
+} from '../utils/dnd';
 import type { ContextMenuItem } from './ContextMenu';
 
 interface SpacesSwitcherProps {
@@ -84,6 +90,9 @@ export const SpacesSwitcher: React.FC<SpacesSwitcherProps> = React.memo(({
   const [newSpaceName, setNewSpaceName] = useState('');
   const [newSpaceIcon, setNewSpaceIcon] = useState('book');
   const [dragOverSpaceId, setDragOverSpaceId] = useState<string | null>(null);
+  useResetOnDragEnd(dragOverSpaceId !== null, () => {
+    setDragOverSpaceId(null);
+  });
 
   const handleConfirmAdd = (e: React.FormEvent) => {
     e.preventDefault();
@@ -105,8 +114,9 @@ export const SpacesSwitcher: React.FC<SpacesSwitcherProps> = React.memo(({
         icon: <Edit2 className="w-3.5 h-3.5" />,
         action: () => {
           const next = window.prompt('Rename Space:', space.name);
-          if (next && next.trim()) {
-            onRenameSpace(space.id, next.trim());
+          const trimmed = next?.trim();
+          if (trimmed && trimmed !== space.name) {
+            onRenameSpace(space.id, trimmed);
           }
         }
       },
@@ -171,6 +181,9 @@ export const SpacesSwitcher: React.FC<SpacesSwitcherProps> = React.memo(({
               placeholder="Space name (e.g. Study, Design)..."
               onKeyDown={(e) => {
                 if (e.key === 'Escape') {
+                  if (e.nativeEvent.isComposing) return;
+                  e.preventDefault();
+                  e.stopPropagation();
                   setIsAdding(false);
                   setNewSpaceName('');
                 }
@@ -259,13 +272,15 @@ export const SpacesSwitcher: React.FC<SpacesSwitcherProps> = React.memo(({
               <button
                 key={space.id}
                 type="button"
+                aria-current={isActive ? 'page' : undefined}
                 title={`${space.name} Space (Click to switch, Right-click to edit, or Drop tabs here)`}
                 onClick={() => onSelectSpace(space.id)}
                 onContextMenu={(e) => handleSpaceContextMenu(e, space)}
                 onDragOver={(e) => {
+                  if (!space.folderId) return;
                   e.preventDefault();
-                  e.dataTransfer.dropEffect = 'move';
-                  setDragOverSpaceId(space.id);
+                  e.dataTransfer.dropEffect = getPreferredDropEffect(e, Boolean(getActiveDrag()));
+                  setDragOverSpaceId((prev) => (prev === space.id ? prev : space.id));
                 }}
                 onDragLeave={(e) => {
                   if (e.currentTarget.contains(e.relatedTarget as Node)) return;
@@ -274,9 +289,9 @@ export const SpacesSwitcher: React.FC<SpacesSwitcherProps> = React.memo(({
                 onDrop={(e) => {
                   e.preventDefault();
                   setDragOverSpaceId(null);
-                  endDragSession();
                   const data = parseDragPayload(e);
-                  if (data) {
+                  endDragSession();
+                  if (data && space.folderId) {
                     onDropItemToSpace?.(data as { type: string; [key: string]: unknown }, space.folderId);
                   }
                 }}

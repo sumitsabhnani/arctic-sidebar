@@ -26,7 +26,7 @@ export function toSyncedSpaces(
 ): SyncedSpaceItem[] {
   return spaces.map((s) => {
     const prevName = prevNamesById?.[s.id]?.trim();
-    const trimmedName = s.name.trim() || (s.id === 'home' ? 'Home' : s.name);
+    const trimmedName = s.name.trim() || (s.id === 'home' ? 'Home' : 'Untitled');
     return {
       id: s.id,
       name: trimmedName,
@@ -118,19 +118,84 @@ export function mergeRemoteSyncedSpaces(params: {
     return s.id === 'home' || lower === 'home' || lower === 'workspace';
   };
 
-  for (const rs of remoteSpaces) {
+  // Match in prioritized passes so an earlier remote entry's name/prevName fallback
+  // can never steal a local folder from a later remote entry with an exact ID match.
+  const matchedLocalIdxByRemote = new Array<number>(remoteSpaces.length).fill(-1);
+
+  // Pass 1: Match 'home' and exact non-home IDs
+  for (let i = 0; i < remoteSpaces.length; i++) {
+    const rs = remoteSpaces[i];
+    if (rs.id === 'home') {
+      let homeIdx = localSpaces.findIndex((s, idx) => !usedLocalIndices.has(idx) && s.id === 'home');
+      if (homeIdx === -1) {
+        homeIdx = localSpaces.findIndex(
+          (s, idx) => !usedLocalIndices.has(idx) && isLocalHomeEntry(s)
+        );
+      }
+      if (homeIdx !== -1) {
+        usedLocalIndices.add(homeIdx);
+        matchedLocalIdxByRemote[i] = homeIdx;
+      }
+      continue;
+    }
+
+    const exactIdx = localSpaces.findIndex(
+      (s, idx) => !usedLocalIndices.has(idx) && s.id !== 'home' && s.id === rs.id
+    );
+    if (exactIdx !== -1) {
+      usedLocalIndices.add(exactIdx);
+      matchedLocalIdxByRemote[i] = exactIdx;
+    }
+  }
+
+  // Pass 2: Match remaining non-home spaces by prevName (case-insensitive)
+  for (let i = 0; i < remoteSpaces.length; i++) {
+    if (matchedLocalIdxByRemote[i] !== -1) continue;
+    const rs = remoteSpaces[i];
+    if (rs.id === 'home' || !rs.prevName?.trim()) continue;
+    const prevLower = rs.prevName.trim().toLowerCase();
+    const prevIdx = localSpaces.findIndex(
+      (s, idx) =>
+        !usedLocalIndices.has(idx) &&
+        s.id !== 'home' &&
+        s.name.trim().toLowerCase() === prevLower
+    );
+    if (prevIdx !== -1) {
+      usedLocalIndices.add(prevIdx);
+      matchedLocalIdxByRemote[i] = prevIdx;
+    }
+  }
+
+  // Pass 3: Match remaining non-home spaces by current name (case-insensitive)
+  for (let i = 0; i < remoteSpaces.length; i++) {
+    if (matchedLocalIdxByRemote[i] !== -1) continue;
+    const rs = remoteSpaces[i];
+    if (rs.id === 'home') continue;
+    const targetLower = rs.name.trim().toLowerCase();
+    const nameIdx = localSpaces.findIndex(
+      (s, idx) =>
+        !usedLocalIndices.has(idx) &&
+        s.id !== 'home' &&
+        s.name.trim().toLowerCase() === targetLower
+    );
+    if (nameIdx !== -1) {
+      usedLocalIndices.add(nameIdx);
+      matchedLocalIdxByRemote[i] = nameIdx;
+    }
+  }
+
+  // Assemble mergedSpaces in remoteSpaces order
+  for (let i = 0; i < remoteSpaces.length; i++) {
+    const rs = remoteSpaces[i];
     const trimmedName = rs.name.trim();
     if (rs.prevName?.trim()) {
       prevNameBySpaceId[rs.id] = rs.prevName.trim();
     }
 
+    const matchIdx = matchedLocalIdxByRemote[i];
     if (rs.id === 'home') {
-      const homeIdx = localSpaces.findIndex(
-        (s, idx) => !usedLocalIndices.has(idx) && isLocalHomeEntry(s)
-      );
-      if (homeIdx !== -1) {
-        usedLocalIndices.add(homeIdx);
-        const localHome = localSpaces[homeIdx];
+      if (matchIdx !== -1) {
+        const localHome = localSpaces[matchIdx];
         if (localHome.id !== 'home') {
           idRedirects[localHome.id] = 'home';
         }
@@ -158,31 +223,7 @@ export function mergeRemoteSyncedSpaces(params: {
       continue;
     }
 
-    // Match non-Home space by: 1) exact ID, 2) prevName (case-insensitive), 3) current name (case-insensitive)
-    let matchIdx = localSpaces.findIndex(
-      (s, idx) => !usedLocalIndices.has(idx) && s.id !== 'home' && s.id === rs.id
-    );
-    if (matchIdx === -1 && rs.prevName?.trim()) {
-      const prevLower = rs.prevName.trim().toLowerCase();
-      matchIdx = localSpaces.findIndex(
-        (s, idx) =>
-          !usedLocalIndices.has(idx) &&
-          s.id !== 'home' &&
-          s.name.trim().toLowerCase() === prevLower
-      );
-    }
-    if (matchIdx === -1) {
-      const targetLower = trimmedName.toLowerCase();
-      matchIdx = localSpaces.findIndex(
-        (s, idx) =>
-          !usedLocalIndices.has(idx) &&
-          s.id !== 'home' &&
-          s.name.trim().toLowerCase() === targetLower
-      );
-    }
-
     if (matchIdx !== -1) {
-      usedLocalIndices.add(matchIdx);
       const localMatch = localSpaces[matchIdx];
       if (localMatch.id !== rs.id) {
         idRedirects[localMatch.id] = rs.id;
@@ -253,16 +294,48 @@ export async function reconcileSyncedSpacesInBackground(): Promise<boolean> {
     const merged = mergeRemoteSyncedSpaces({ localSpaces, remoteSpaces });
 
     // Update any matched Arctic-owned bookmark folder titles locally (skip external folders outside Arctic)
-    if (merged.renamedLocalFolders.length > 0 && chrome.bookmarks?.getSubTree && chrome.bookmarks?.update) {
+    const getShallowBookmarkNode = async (
+      id: string
+    ): Promise<chrome.bookmarks.BookmarkTreeNode | undefined> => {
+      if (typeof chrome.bookmarks?.get === 'function') {
+        const nodes = await chrome.bookmarks.get(id);
+        if (Array.isArray(nodes) && nodes.length > 0) {
+          return nodes[0];
+        }
+      }
+      if (typeof chrome.bookmarks?.getSubTree === 'function') {
+        const nodes = await chrome.bookmarks.getSubTree(id);
+        if (Array.isArray(nodes) && nodes.length > 0) {
+          return nodes[0];
+        }
+      }
+      return undefined;
+    };
+
+    if (
+      merged.renamedLocalFolders.length > 0 &&
+      (typeof chrome.bookmarks?.get === 'function' ||
+        typeof chrome.bookmarks?.getSubTree === 'function') &&
+      typeof chrome.bookmarks?.update === 'function'
+    ) {
       for (const { folderId, newTitle } of merged.renamedLocalFolders) {
         try {
-          const [folderSub] = await chrome.bookmarks.getSubTree(folderId);
-          if (!folderSub || folderSub.url || !folderSub.parentId) continue;
-          if (folderSub.parentId === '0' || folderSub.parentId === '1' || folderSub.parentId === '2') {
+          const folderNode = await getShallowBookmarkNode(folderId);
+          if (!folderNode || folderNode.url || !folderNode.parentId) continue;
+          if (
+            folderNode.parentId === '0' ||
+            folderNode.parentId === '1' ||
+            folderNode.parentId === '2'
+          ) {
             continue;
           }
-          const [parentSub] = await chrome.bookmarks.getSubTree(folderSub.parentId);
-          if (parentSub && !parentSub.url && parentSub.title === 'Arctic' && folderSub.title !== newTitle) {
+          const parentNode = await getShallowBookmarkNode(folderNode.parentId);
+          if (
+            parentNode &&
+            !parentNode.url &&
+            parentNode.title === 'Arctic' &&
+            folderNode.title !== newTitle
+          ) {
             await chrome.bookmarks.update(folderId, { title: newTitle });
           }
         } catch {

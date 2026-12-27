@@ -47,23 +47,173 @@ function areSpacesEqual(a: SpaceItem[] | undefined, b: SpaceItem[]): boolean {
   return true;
 }
 
-async function collectSubtreeBookmarkIds(nodeId: string): Promise<string[]> {
+function isLegacyNamedQuickAccessTitle(lower: string): boolean {
+  return lower.startsWith('quick access (') && lower.endsWith(')');
+}
+
+function isReservedSpaceName(
+  name: string,
+  options?: { allowHome?: boolean }
+): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return true;
+  if (
+    lower === QUICK_ACCESS_FOLDER_NAME.toLowerCase() ||
+    isLegacyNamedQuickAccessTitle(lower) ||
+    lower === 'workspace'
+  ) {
+    return true;
+  }
+  if (!options?.allowHome && lower === 'home') {
+    return true;
+  }
+  return false;
+}
+
+function collectSubtreeIdsFromNode(node: chrome.bookmarks.BookmarkTreeNode): {
+  bookmarkIds: string[];
+  folderIds: string[];
+} {
+  const bookmarkIds: string[] = [];
+  const folderIds: string[] = [];
+  const walk = (n: chrome.bookmarks.BookmarkTreeNode) => {
+    if (n.url) {
+      bookmarkIds.push(n.id);
+    } else {
+      folderIds.push(n.id);
+    }
+    if (n.children) {
+      for (const child of n.children) {
+        walk(child);
+      }
+    }
+  };
+  walk(node);
+  return { bookmarkIds, folderIds };
+}
+
+async function collectSubtreeIds(nodeId: string): Promise<{
+  bookmarkIds: string[];
+  folderIds: string[];
+}> {
   try {
     const [sub] = await chrome.bookmarks.getSubTree(nodeId);
-    if (!sub) return [nodeId];
-    const ids: string[] = [];
-    const walk = (n: chrome.bookmarks.BookmarkTreeNode) => {
-      if (n.url) ids.push(n.id);
-      if (n.children) {
-        for (const child of n.children) {
-          walk(child);
-        }
-      }
-    };
-    walk(sub);
-    return ids;
+    if (!sub) return { bookmarkIds: [nodeId], folderIds: [nodeId] };
+    return collectSubtreeIdsFromNode(sub);
   } catch {
-    return [nodeId];
+    return { bookmarkIds: [nodeId], folderIds: [nodeId] };
+  }
+}
+
+async function getShallowBookmarkNode(
+  id: string
+): Promise<chrome.bookmarks.BookmarkTreeNode | undefined> {
+  if (typeof chrome.bookmarks?.get === 'function') {
+    const nodes = await chrome.bookmarks.get(id);
+    if (Array.isArray(nodes) && nodes.length > 0) {
+      return nodes[0];
+    }
+  }
+  if (typeof chrome.bookmarks?.getSubTree === 'function') {
+    const nodes = await chrome.bookmarks.getSubTree(id);
+    if (Array.isArray(nodes) && nodes.length > 0) {
+      return nodes[0];
+    }
+  }
+  return undefined;
+}
+
+async function isFolderOwnedByArctic(
+  folderId: string | undefined,
+  defaultRootId: string | null,
+  ownedSpaceFolderId?: string
+): Promise<boolean> {
+  if (!folderId || !defaultRootId) return false;
+  if (folderId === '0' || folderId === '1' || folderId === '2' || folderId === '3') {
+    return false;
+  }
+  try {
+    const node = await getShallowBookmarkNode(folderId);
+    if (!node || node.url || !node.parentId) return false;
+    if (node.parentId === defaultRootId) return true;
+    if (ownedSpaceFolderId && node.parentId === ownedSpaceFolderId) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function reuseUnchangedBookmarkNode(
+  prev: chrome.bookmarks.BookmarkTreeNode | null,
+  next: chrome.bookmarks.BookmarkTreeNode | null
+): chrome.bookmarks.BookmarkTreeNode | null {
+  if (!next) return null;
+  if (!prev || prev.id !== next.id) return next;
+
+  const sameMeta =
+    prev.parentId === next.parentId &&
+    prev.index === next.index &&
+    prev.title === next.title &&
+    prev.url === next.url;
+
+  const prevChildren = prev.children;
+  const nextChildren = next.children;
+
+  if (!nextChildren) {
+    return sameMeta && !prevChildren ? prev : next;
+  }
+
+  const prevById = new Map<string, chrome.bookmarks.BookmarkTreeNode>();
+  if (prevChildren) {
+    for (const child of prevChildren) {
+      prevById.set(child.id, child);
+    }
+  }
+
+  let allChildrenIdentical =
+    Boolean(prevChildren) && prevChildren!.length === nextChildren.length;
+  const mergedChildren: chrome.bookmarks.BookmarkTreeNode[] = new Array(nextChildren.length);
+
+  for (let i = 0; i < nextChildren.length; i++) {
+    const nextChild = nextChildren[i];
+    const prevChild = prevById.get(nextChild.id) || null;
+    const reconciled = reuseUnchangedBookmarkNode(prevChild, nextChild)!;
+    mergedChildren[i] = reconciled;
+    if (allChildrenIdentical && prevChildren![i] !== reconciled) {
+      allChildrenIdentical = false;
+    }
+  }
+
+  if (sameMeta && allChildrenIdentical) {
+    return prev;
+  }
+  return { ...next, children: mergedChildren };
+}
+
+let activeArcticInitLock: Promise<void> | null = null;
+
+async function withArcticInitLock<T>(fn: () => Promise<T>): Promise<T> {
+  const locksApi = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  if (locksApi && typeof locksApi.request === 'function') {
+    return locksApi.request('arctic-bookmarks-ensure-default', async () => fn());
+  }
+  const prevLock = activeArcticInitLock;
+  let release!: () => void;
+  const myLock = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tailLock = prevLock ? prevLock.then(() => myLock, () => myLock) : myLock;
+  activeArcticInitLock = tailLock;
+  if (prevLock) {
+    await prevLock;
+  }
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (activeArcticInitLock === tailLock) {
+      activeArcticInitLock = null;
+    }
   }
 }
 
@@ -169,6 +319,10 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
   const folderListReqIdRef = useRef<number>(0);
   const bookmarkDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const storageDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastPersistedSpacesTsRef = useRef<number>(0);
+  const spaceSelectEpochRef = useRef<number>(0);
+  const pendingSelectedSpaceIdRef = useRef<string | null>(null);
+  const hasUserMutatedCollapsedRef = useRef<boolean>(false);
   const spacesRef = useRef<SpaceItem[]>(spaces);
   spacesRef.current = spaces;
   const activeSpaceIdRef = useRef<string>(activeSpaceId);
@@ -193,6 +347,18 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
   const endInternalMutation = useCallback(() => {
     internalMutationCountRef.current = Math.max(0, internalMutationCountRef.current - 1);
   }, []);
+
+  const withInternalMutation = useCallback(
+    async <T,>(fn: () => Promise<T>): Promise<T> => {
+      beginInternalMutation();
+      try {
+        return await fn();
+      } finally {
+        endInternalMutation();
+      }
+    },
+    [beginInternalMutation, endInternalMutation]
+  );
 
   const persistSpaces = useCallback(
     async (
@@ -227,7 +393,16 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         } catch {
           // ignore
         }
-        resolvedUpdatedAt = nextMonotonicSpacesTimestamp(prevLocalTs, prevSyncTs);
+        resolvedUpdatedAt = nextMonotonicSpacesTimestamp(
+          Math.max(prevLocalTs, lastPersistedSpacesTsRef.current),
+          prevSyncTs
+        );
+      }
+      if (typeof resolvedUpdatedAt === 'number') {
+        lastPersistedSpacesTsRef.current = Math.max(
+          lastPersistedSpacesTsRef.current,
+          resolvedUpdatedAt
+        );
       }
 
       const localPayload: Record<string, unknown> = {
@@ -240,7 +415,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       if (newActiveSpaceId) {
         localPayload.activeSpaceId = newActiveSpaceId;
       }
-      await chrome.storage.local.set(localPayload);
+      await withInternalMutation(() => chrome.storage.local.set(localPayload));
 
       if (shouldSyncRemote && chrome.storage && chrome.storage.sync) {
         const syncPayload: Record<string, unknown> = {
@@ -251,13 +426,13 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
           ...(newActiveSpaceId ? { activeSpaceId: newActiveSpaceId } : {})
         };
         try {
-          await chrome.storage.sync.set(syncPayload);
+          await withInternalMutation(() => chrome.storage.sync.set(syncPayload));
         } catch (e) {
           console.warn('[Arctic] Could not sync spaces to storage.sync:', e);
         }
       }
     },
-    []
+    [withInternalMutation]
   );
 
   // Load collapsed folders from storage.local
@@ -266,10 +441,15 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
     chrome.storage.local.get(['collapsedFolderIds'], (res) => {
       if (isMountedRef.current && res.collapsedFolderIds) {
         const nextCollapsed = res.collapsedFolderIds as Record<string, boolean>;
-        setCollapsedFolderIds(nextCollapsed);
-        if (enableBootstrap) {
-          persistSidebarBootstrap({ collapsedFolderIds: nextCollapsed });
-        }
+        setCollapsedFolderIds((prev) => {
+          const merged = hasUserMutatedCollapsedRef.current
+            ? { ...nextCollapsed, ...prev }
+            : nextCollapsed;
+          if (enableBootstrap) {
+            persistSidebarBootstrap({ collapsedFolderIds: merged });
+          }
+          return merged;
+        });
       }
     });
     return () => {
@@ -277,8 +457,34 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
     };
   }, [enableBootstrap]);
 
+  const pruneCollapsedFolderIds = useCallback(
+    (folderIds: string[]) => {
+      if (folderIds.length === 0) return;
+      const removeSet = new Set(folderIds);
+      setCollapsedFolderIds((prev) => {
+        let changed = false;
+        const updated: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (removeSet.has(k)) {
+            changed = true;
+          } else {
+            updated[k] = v;
+          }
+        }
+        if (!changed) return prev;
+        chrome.storage.local.set({ collapsedFolderIds: updated });
+        if (enableBootstrap) {
+          persistSidebarBootstrap({ collapsedFolderIds: updated });
+        }
+        return updated;
+      });
+    },
+    [enableBootstrap]
+  );
+
   const toggleFolderCollapse = useCallback(
     (folderId: string, options?: { recursive?: boolean }) => {
+      hasUserMutatedCollapsedRef.current = true;
       setCollapsedFolderIds((prev) => {
         const currentCollapsed = prev[folderId] !== undefined ? prev[folderId] : true;
         const nextCollapsed = !currentCollapsed;
@@ -332,10 +538,25 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
 
   const setAllFoldersCollapsed = useCallback(
     (collapsed: boolean) => {
+      hasUserMutatedCollapsedRef.current = true;
       setCollapsedFolderIds((prev) => {
         const updated = { ...prev };
-        for (const folder of allFoldersRef.current) {
-          updated[folder.id] = collapsed;
+        const seen = new Set<string>();
+        const walkFolders = (node: chrome.bookmarks.BookmarkTreeNode) => {
+          if (!node.url && !seen.has(node.id)) {
+            seen.add(node.id);
+            updated[node.id] = collapsed;
+          }
+          if (node.children) {
+            for (const child of node.children) {
+              if (!child.url) {
+                walkFolders(child);
+              }
+            }
+          }
+        };
+        for (const root of treesSnapshotRef.current) {
+          walkFolders(root);
         }
         chrome.storage.local.set({ collapsedFolderIds: updated });
         if (enableBootstrap) {
@@ -350,6 +571,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
   const expandFoldersById = useCallback(
     (folderIds: string[]) => {
       if (folderIds.length === 0) return;
+      hasUserMutatedCollapsedRef.current = true;
       setCollapsedFolderIds((prev) => {
         let changed = false;
         const updated = { ...prev };
@@ -428,7 +650,9 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
           (tc) => tc.url && tc.url.toLowerCase() === child.url!.toLowerCase()
         );
         if (!alreadyExists) {
-          const moved = await chrome.bookmarks.move(child.id, { parentId: targetFolder.id });
+          const moved = await withInternalMutation(() =>
+            chrome.bookmarks.move(child.id, { parentId: targetFolder.id })
+          );
           targetChildren = [...targetChildren, moved];
         }
       } else {
@@ -438,14 +662,16 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         if (matchingTargetSub) {
           await mergeAndRemoveFolder(matchingTargetSub, child);
         } else {
-          const moved = await chrome.bookmarks.move(child.id, { parentId: targetFolder.id });
+          const moved = await withInternalMutation(() =>
+            chrome.bookmarks.move(child.id, { parentId: targetFolder.id })
+          );
           targetChildren = [...targetChildren, moved];
         }
       }
     }
 
     try {
-      await chrome.bookmarks.removeTree(sourceFolder.id);
+      await withInternalMutation(() => chrome.bookmarks.removeTree(sourceFolder.id));
     } catch {
       // ignore if already removed
     }
@@ -472,41 +698,47 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
     if (!qaFolder) {
       mutatedQa = true;
       onMutated?.();
-      qaFolder = await chrome.bookmarks.create({
-        parentId: spaceFolder.id,
-        title: QUICK_ACCESS_FOLDER_NAME,
-        index: 0
-      });
+      qaFolder = await withInternalMutation(() =>
+        chrome.bookmarks.create({
+          parentId: spaceFolder.id,
+          title: QUICK_ACCESS_FOLDER_NAME,
+          index: 0
+        })
+      );
 
       if (populateStarterBookmarks && legacyRootQaFolders.length === 0) {
-        await Promise.all([
-          chrome.bookmarks.create({
-            parentId: qaFolder.id,
-            title: 'Google',
-            url: 'https://www.google.com'
-          }),
-          chrome.bookmarks.create({
-            parentId: qaFolder.id,
-            title: 'GitHub',
-            url: 'https://github.com'
-          }),
-          chrome.bookmarks.create({
-            parentId: qaFolder.id,
-            title: 'YouTube',
-            url: 'https://www.youtube.com'
-          }),
-          chrome.bookmarks.create({
-            parentId: qaFolder.id,
-            title: 'Reddit',
-            url: 'https://www.reddit.com'
-          })
-        ]);
+        await withInternalMutation(() =>
+          Promise.all([
+            chrome.bookmarks.create({
+              parentId: qaFolder.id,
+              title: 'Google',
+              url: 'https://www.google.com'
+            }),
+            chrome.bookmarks.create({
+              parentId: qaFolder.id,
+              title: 'GitHub',
+              url: 'https://github.com'
+            }),
+            chrome.bookmarks.create({
+              parentId: qaFolder.id,
+              title: 'YouTube',
+              url: 'https://www.youtube.com'
+            }),
+            chrome.bookmarks.create({
+              parentId: qaFolder.id,
+              title: 'Reddit',
+              url: 'https://www.reddit.com'
+            })
+          ])
+        );
       }
     } else if (qaFolder.title !== QUICK_ACCESS_FOLDER_NAME) {
       mutatedQa = true;
       onMutated?.();
       try {
-        await chrome.bookmarks.update(qaFolder.id, { title: QUICK_ACCESS_FOLDER_NAME });
+        await withInternalMutation(() =>
+          chrome.bookmarks.update(qaFolder.id, { title: QUICK_ACCESS_FOLDER_NAME })
+        );
         qaFolder.title = QUICK_ACCESS_FOLDER_NAME;
       } catch {
         // ignore
@@ -590,14 +822,18 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
     let arcticSidebar = arcticFolders[0];
     let isNewSidebar = false;
     if (!arcticSidebar) {
-      arcticSidebar = await chrome.bookmarks.create({
-        parentId: otherId,
-        title: 'Arctic'
-      });
+      arcticSidebar = await withInternalMutation(() =>
+        chrome.bookmarks.create({
+          parentId: otherId,
+          title: 'Arctic'
+        })
+      );
       isNewSidebar = true;
     } else {
       if (arcticSidebar.title !== 'Arctic') {
-        await chrome.bookmarks.update(arcticSidebar.id, { title: 'Arctic' });
+        await withInternalMutation(() =>
+          chrome.bookmarks.update(arcticSidebar.id, { title: 'Arctic' })
+        );
         arcticSidebar.title = 'Arctic';
       }
       // If multiple Arctic root folders exist, merge them into the primary one
@@ -645,7 +881,9 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
 
         if (key === 'home' && primary.title !== 'Home') {
           try {
-            await chrome.bookmarks.update(primary.id, { title: 'Home' });
+            await withInternalMutation(() =>
+              chrome.bookmarks.update(primary.id, { title: 'Home' })
+            );
             primary.title = 'Home';
           } catch {
             // ignore
@@ -663,7 +901,9 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       } else if (key === 'home' && group[0].title.toLowerCase() === 'workspace') {
         mutatedStep1 = true;
         try {
-          await chrome.bookmarks.update(group[0].id, { title: 'Home' });
+          await withInternalMutation(() =>
+            chrome.bookmarks.update(group[0].id, { title: 'Home' })
+          );
           group[0].title = 'Home';
         } catch {
           // ignore
@@ -695,7 +935,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       const lower = child.title.trim().toLowerCase();
       const isEmpty = !child.children || child.children.length === 0;
 
-      if (lower.startsWith('quick access (')) {
+      if (isLegacyNamedQuickAccessTitle(lower)) {
         const spaceNameLower = lower.slice('quick access ('.length, -1).trim();
         if (activeSpaceNamesLower.has(spaceNameLower)) continue;
 
@@ -710,7 +950,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
             ((spaceNameLower === 'work' || spaceNameLower === 'personal') && spaceFolderEmpty))
         ) {
           try {
-            await chrome.bookmarks.removeTree(child.id);
+            await withInternalMutation(() => chrome.bookmarks.removeTree(child.id));
             removedIds.add(child.id);
           } catch {
             // ignore
@@ -727,14 +967,14 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         const qaEmpty = !matchingQa || !matchingQa.children || matchingQa.children.length === 0;
         if (qaEmpty) {
           try {
-            await chrome.bookmarks.removeTree(child.id);
+            await withInternalMutation(() => chrome.bookmarks.removeTree(child.id));
             removedIds.add(child.id);
           } catch {
             // ignore
           }
           if (matchingQa) {
             try {
-              await chrome.bookmarks.removeTree(matchingQa.id);
+              await withInternalMutation(() => chrome.bookmarks.removeTree(matchingQa.id));
               removedIds.add(matchingQa.id);
             } catch {
               // ignore
@@ -779,10 +1019,12 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
     };
     if (!homeFolder) {
       mutatedLater = true;
-      homeFolder = await chrome.bookmarks.create({
-        parentId: arcticSidebar.id,
-        title: normalizedKnownHomeName || 'Home'
-      });
+      homeFolder = await withInternalMutation(() =>
+        chrome.bookmarks.create({
+          parentId: arcticSidebar.id,
+          title: normalizedKnownHomeName || 'Home'
+        })
+      );
     }
 
     // Ensure 'Home / Quick Access' exists and migrate any root-level 'Quick Access' or 'Quick Access (Home)' into it
@@ -812,7 +1054,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         !removedIds.has(c.id) &&
         c.id !== homeFolder!.id &&
         c.title.trim().toLowerCase() !== 'quick access' &&
-        !c.title.trim().toLowerCase().startsWith('quick access (')
+        !isLegacyNamedQuickAccessTitle(c.title.trim().toLowerCase())
     );
 
     for (const spFolder of remainingSpaceFolders) {
@@ -834,7 +1076,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       (c) =>
         !c.url &&
         !removedIds.has(c.id) &&
-        c.title.trim().toLowerCase().startsWith('quick access (')
+        isLegacyNamedQuickAccessTitle(c.title.trim().toLowerCase())
     );
     for (const orphanQa of leftoverQaFolders) {
       const lowerTitle = orphanQa.title.trim().toLowerCase();
@@ -843,10 +1085,12 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       if (hasItems && spaceName && lowerTitle !== 'quick access (work)' && lowerTitle !== 'quick access (personal)') {
         try {
           mutatedLater = true;
-          const recoveredSpaceFolder = await chrome.bookmarks.create({
-            parentId: arcticSidebar.id,
-            title: spaceName
-          });
+          const recoveredSpaceFolder = await withInternalMutation(() =>
+            chrome.bookmarks.create({
+              parentId: arcticSidebar.id,
+              title: spaceName
+            })
+          );
           await ensureSpaceQuickAccessChild(recoveredSpaceFolder, [orphanQa], false, markLaterMutated);
           removedIds.add(orphanQa.id);
         } catch {
@@ -855,7 +1099,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       } else {
         try {
           mutatedLater = true;
-          await chrome.bookmarks.removeTree(orphanQa.id);
+          await withInternalMutation(() => chrome.bookmarks.removeTree(orphanQa.id));
           removedIds.add(orphanQa.id);
         } catch {
           // ignore
@@ -900,7 +1144,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       return;
     }
     isLoadingRef.current = true;
-    beginInternalMutation();
+    const loadStartEpoch = spaceSelectEpochRef.current;
 
     try {
       // Read local settings and cross-machine synced space metadata in parallel
@@ -967,10 +1211,8 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       const knownHomeFolderId = settings.workspaceFolderId || homeEntry?.folderId;
       const knownHomeName = homeEntry?.name?.trim();
 
-      const defaultIds = await ensureDefaultFolders(
-        activeSpaceNamesLower,
-        knownHomeFolderId,
-        knownHomeName
+      const defaultIds = await withArcticInitLock(() =>
+        ensureDefaultFolders(activeSpaceNamesLower, knownHomeFolderId, knownHomeName)
       );
       const homeFolderId = settings.workspaceFolderId || defaultIds.workspaceId;
       const children = defaultIds.arcticSidebarSubtree.children || [];
@@ -999,7 +1241,9 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
             if (hasRemoteSyncUpdate) {
               if (folderTitle !== resolvedHomeName) {
                 try {
-                  await chrome.bookmarks.update(homeInArctic.id, { title: resolvedHomeName });
+                  await withInternalMutation(() =>
+                    chrome.bookmarks.update(homeInArctic.id, { title: resolvedHomeName })
+                  );
                   homeInArctic.title = resolvedHomeName;
                   if (defaultIds.homeSubtree?.id === homeInArctic.id) {
                     defaultIds.homeSubtree.title = resolvedHomeName;
@@ -1058,7 +1302,9 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
             if (hasRemoteSyncUpdate) {
               if (folderTitle !== updated.name.trim()) {
                 try {
-                  await chrome.bookmarks.update(inArcticById.id, { title: updated.name.trim() });
+                  await withInternalMutation(() =>
+                    chrome.bookmarks.update(inArcticById.id, { title: updated.name.trim() })
+                  );
                   inArcticById.title = updated.name.trim();
                 } catch {
                   // ignore
@@ -1099,7 +1345,9 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
 
               if (hasRemoteSyncUpdate && primaryFolder.title.trim() !== updated.name.trim()) {
                 try {
-                  await chrome.bookmarks.update(primaryFolder.id, { title: updated.name.trim() });
+                  await withInternalMutation(() =>
+                    chrome.bookmarks.update(primaryFolder!.id, { title: updated.name.trim() })
+                  );
                   primaryFolder.title = updated.name.trim();
                 } catch {
                   // ignore
@@ -1116,10 +1364,12 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
               }
             } else if (hasRemoteSyncUpdate) {
               try {
-                const createdFolder = await chrome.bookmarks.create({
-                  parentId: defaultIds.rootId,
-                  title: updated.name.trim()
-                });
+                const createdFolder = await withInternalMutation(() =>
+                  chrome.bookmarks.create({
+                    parentId: defaultIds.rootId,
+                    title: updated.name.trim()
+                  })
+                );
                 const createdQa = await ensureSpaceQuickAccessChild(createdFolder, [], false);
                 primaryFolder = { ...createdFolder, children: [createdQa] };
                 updated.folderId = createdFolder.id;
@@ -1201,12 +1451,13 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       // Automatically discover any non-Home space folders present under Arctic root
       for (const child of children) {
         if (child.url) continue;
-        const lower = child.title.trim().toLowerCase();
+        const trimmedTitle = child.title.trim() || 'Untitled';
+        const lower = trimmedTitle.toLowerCase();
         if (
           lower === 'home' ||
           lower === 'workspace' ||
           lower === 'quick access' ||
-          lower.startsWith('quick access (') ||
+          isLegacyNamedQuickAccessTitle(lower) ||
           seenFolderIds.has(child.id) ||
           seenSpaceNamesLower.has(lower)
         ) {
@@ -1235,22 +1486,104 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         seenFolderIds.add(child.id);
         ensuredSpaces.push({
           id: discoveredId,
-          name: child.title.trim(),
+          name: trimmedTitle,
           folderId: child.id,
-          icon: inferSpaceIcon(child.title),
+          icon: inferSpaceIcon(trimmedTitle),
           quickAccessFolderId: qaId
         });
       }
 
       currentSpaces = ensuredSpaces;
 
+      // Respect any user space switch that happened while this loadBookmarks() was mid-flight
+      const consumedEpoch = spaceSelectEpochRef.current;
+      const inFlightSelectedSpaceId =
+        consumedEpoch !== loadStartEpoch && pendingSelectedSpaceIdRef.current
+          ? idRedirects[pendingSelectedSpaceIdRef.current] || pendingSelectedSpaceIdRef.current
+          : undefined;
+
       const preferredActiveId =
+        inFlightSelectedSpaceId ||
         (settings.activeSpaceId && (idRedirects[settings.activeSpaceId] || settings.activeSpaceId)) ||
         (typeof syncRaw.activeSpaceId === 'string' ? syncRaw.activeSpaceId : undefined);
       const currentActiveSpaceId =
         preferredActiveId && currentSpaces.some((s) => s.id === preferredActiveId)
           ? preferredActiveId
           : currentSpaces[0].id;
+
+      const activeSpaceIdx = currentSpaces.findIndex((s) => s.id === currentActiveSpaceId);
+      const activeSpace = activeSpaceIdx !== -1 ? currentSpaces[activeSpaceIdx] : currentSpaces[0];
+
+      let workspaceId = activeSpace.folderId || homeFolderId;
+      let activeQaId =
+        activeSpace.id === 'home' && settings.quickAccessFolderId
+          ? settings.quickAccessFolderId
+          : activeSpace.quickAccessFolderId || defaultIds.quickAccessId;
+
+      // Load Quick Access & active Space sub-trees BEFORE persisting/committing activeFolderIds
+      // so deleted custom folder IDs are repaired cleanly in both state and storage.
+      const wsInArctic = children.find((c) => !c.url && c.id === workspaceId);
+      const qaInArctic =
+        wsInArctic?.children?.find((c) => !c.url && c.id === activeQaId) ||
+        children.find((c) => !c.url && c.id === activeQaId);
+
+      let resolvedQaNode: chrome.bookmarks.BookmarkTreeNode | null = null;
+      if (activeQaId === defaultIds.quickAccessId && defaultIds.quickAccessSubtree) {
+        resolvedQaNode = defaultIds.quickAccessSubtree;
+      } else if (qaInArctic) {
+        resolvedQaNode = qaInArctic;
+      } else {
+        try {
+          const [qa] = await chrome.bookmarks.getSubTree(activeQaId);
+          resolvedQaNode = qa;
+        } catch (err) {
+          console.warn('[Arctic] Quick Access folder not found, falling back to default:', err);
+          resolvedQaNode = defaultIds.quickAccessSubtree;
+          activeQaId = defaultIds.quickAccessId;
+          const targetIdx = activeSpaceIdx !== -1 ? activeSpaceIdx : 0;
+          currentSpaces = currentSpaces.map((sp, idx) =>
+            idx === targetIdx ? { ...sp, quickAccessFolderId: defaultIds.quickAccessId } : sp
+          );
+          if (activeSpace.id === 'home') {
+            await withInternalMutation(() => chrome.storage.local.remove('quickAccessFolderId'));
+          }
+        }
+      }
+      if (resolvedQaNode && deletingNodeIdsRef.current.size > 0) {
+        resolvedQaNode = pruneIdsFromBookmarkNode(resolvedQaNode, deletingNodeIdsRef.current);
+      }
+      if (resolvedQaNode) {
+        resolvedQaNode = stampBookmarkTreeIndices(resolvedQaNode);
+      }
+
+      let resolvedWsNode: chrome.bookmarks.BookmarkTreeNode | null = null;
+      if (workspaceId === defaultIds.workspaceId && defaultIds.homeSubtree) {
+        resolvedWsNode = defaultIds.homeSubtree;
+      } else if (wsInArctic) {
+        resolvedWsNode = wsInArctic;
+      } else {
+        try {
+          const [ws] = await chrome.bookmarks.getSubTree(workspaceId);
+          resolvedWsNode = ws;
+        } catch (err) {
+          console.warn('[Arctic] Space folder not found, falling back to default Home:', err);
+          resolvedWsNode = defaultIds.homeSubtree;
+          workspaceId = defaultIds.workspaceId;
+          const targetIdx = activeSpaceIdx !== -1 ? activeSpaceIdx : 0;
+          currentSpaces = currentSpaces.map((sp, idx) =>
+            idx === targetIdx ? { ...sp, folderId: defaultIds.workspaceId } : sp
+          );
+          if (activeSpace.id === 'home') {
+            await withInternalMutation(() => chrome.storage.local.remove('workspaceFolderId'));
+          }
+        }
+      }
+      if (resolvedWsNode && deletingNodeIdsRef.current.size > 0) {
+        resolvedWsNode = pruneIdsFromBookmarkNode(resolvedWsNode, deletingNodeIdsRef.current);
+      }
+      if (resolvedWsNode) {
+        resolvedWsNode = stampBookmarkTreeIndices(resolvedWsNode);
+      }
 
       let extraLocalFields: Record<string, unknown> | undefined;
       if (Object.keys(idRedirects).length > 0 && settings.tabSpaceByTabId) {
@@ -1281,7 +1614,10 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
 
       // Persist spaces to storage.local (and only push to storage.sync when synced metadata differs, avoiding cross-machine echo loops)
       if (localChanged || !remoteMatchesCurrent) {
-        await persistSpaces(currentSpaces, currentActiveSpaceId, {
+        // Avoid overwriting a newer activeSpaceId selected while this load was running
+        const activeIdToPersist =
+          spaceSelectEpochRef.current === consumedEpoch ? currentActiveSpaceId : undefined;
+        await persistSpaces(currentSpaces, activeIdToPersist, {
           syncRemote: !remoteMatchesCurrent,
           prevNamesById: Object.keys(prevNamesForSync).length > 0 ? prevNamesForSync : undefined,
           spacesUpdatedAt:
@@ -1294,82 +1630,38 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         });
       }
 
-      const activeSpace =
-        currentSpaces.find((s) => s.id === currentActiveSpaceId) || currentSpaces[0];
-
-      const workspaceId = activeSpace.folderId || homeFolderId;
-      const activeQaId =
-        activeSpace.id === 'home' && settings.quickAccessFolderId
-          ? settings.quickAccessFolderId
-          : activeSpace.quickAccessFolderId || defaultIds.quickAccessId;
+      if (spaceSelectEpochRef.current === consumedEpoch) {
+        pendingSelectedSpaceIdRef.current = null;
+      }
 
       if (!isMountedRef.current) return;
 
-      spacesRef.current = currentSpaces;
-      activeSpaceIdRef.current = currentActiveSpaceId;
-      activeFolderIdsRef.current = {
+      const nextFolderIds = {
         quickAccessId: activeQaId,
         workspaceId,
         defaultRootId: defaultIds.rootId
       };
-      setSpaces(currentSpaces);
+      const prevFolderIds = activeFolderIdsRef.current;
+      const folderIdsUnchanged =
+        prevFolderIds.quickAccessId === nextFolderIds.quickAccessId &&
+        prevFolderIds.workspaceId === nextFolderIds.workspaceId &&
+        prevFolderIds.defaultRootId === nextFolderIds.defaultRootId;
+
+      spacesRef.current = currentSpaces;
+      activeSpaceIdRef.current = currentActiveSpaceId;
+      activeFolderIdsRef.current = folderIdsUnchanged ? prevFolderIds : nextFolderIds;
+      setSpaces((prev) => (areSpacesEqual(prev, currentSpaces) ? prev : currentSpaces));
       setActiveSpaceId(currentActiveSpaceId);
-      setActiveFolderIds(activeFolderIdsRef.current);
+      setActiveFolderIds((prev) =>
+        prev.quickAccessId === nextFolderIds.quickAccessId &&
+        prev.workspaceId === nextFolderIds.workspaceId &&
+        prev.defaultRootId === nextFolderIds.defaultRootId
+          ? prev
+          : nextFolderIds
+      );
 
-      // Load Quick Access & active Space sub-trees (reuse already-fetched Arctic subtree nodes whenever present)
-      const wsInArctic = children.find((c) => !c.url && c.id === workspaceId);
-      const qaInArctic =
-        wsInArctic?.children?.find((c) => !c.url && c.id === activeQaId) ||
-        children.find((c) => !c.url && c.id === activeQaId);
-
-      let resolvedQaNode: chrome.bookmarks.BookmarkTreeNode | null = null;
-      if (activeQaId === defaultIds.quickAccessId && defaultIds.quickAccessSubtree) {
-        resolvedQaNode = defaultIds.quickAccessSubtree;
-      } else if (qaInArctic) {
-        resolvedQaNode = qaInArctic;
-      } else {
-        try {
-          const [qa] = await chrome.bookmarks.getSubTree(activeQaId);
-          resolvedQaNode = qa;
-        } catch (err) {
-          console.warn('[Arctic] Quick Access folder not found, falling back to default:', err);
-          resolvedQaNode = defaultIds.quickAccessSubtree;
-          if (activeSpace.id === 'home') {
-            await chrome.storage.local.remove('quickAccessFolderId');
-          }
-        }
-      }
-      if (resolvedQaNode && deletingNodeIdsRef.current.size > 0) {
-        resolvedQaNode = pruneIdsFromBookmarkNode(resolvedQaNode, deletingNodeIdsRef.current);
-      }
-      if (resolvedQaNode) {
-        resolvedQaNode = stampBookmarkTreeIndices(resolvedQaNode);
-      }
-      if (!isMountedRef.current) return;
-      setQuickAccessNode(resolvedQaNode);
-
-      let resolvedWsNode: chrome.bookmarks.BookmarkTreeNode | null = null;
-      if (workspaceId === defaultIds.workspaceId && defaultIds.homeSubtree) {
-        resolvedWsNode = defaultIds.homeSubtree;
-      } else if (wsInArctic) {
-        resolvedWsNode = wsInArctic;
-      } else {
-        try {
-          const [ws] = await chrome.bookmarks.getSubTree(workspaceId);
-          resolvedWsNode = ws;
-        } catch (err) {
-          console.warn('[Arctic] Space folder not found, falling back to default Home:', err);
-          resolvedWsNode = defaultIds.homeSubtree;
-        }
-      }
-      if (resolvedWsNode && deletingNodeIdsRef.current.size > 0) {
-        resolvedWsNode = pruneIdsFromBookmarkNode(resolvedWsNode, deletingNodeIdsRef.current);
-      }
-      if (resolvedWsNode) {
-        resolvedWsNode = stampBookmarkTreeIndices(resolvedWsNode);
-      }
-      if (!isMountedRef.current) return;
-      setWorkspaceNode(resolvedWsNode);
+      setQuickAccessNode((prev) => reuseUnchangedBookmarkNode(prev, resolvedQaNode));
+      setWorkspaceNode((prev) => reuseUnchangedBookmarkNode(prev, resolvedWsNode));
 
       // Assemble bookmark subtrees across ALL Spaces (active space first, then all other spaces)
       const combinedSpaceNodes: chrome.bookmarks.BookmarkTreeNode[] = [];
@@ -1425,8 +1717,22 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       }
 
       if (!isMountedRef.current) return;
-      allSpaceBookmarkNodesRef.current = combinedSpaceNodes;
-      setAllSpaceBookmarkNodes(combinedSpaceNodes);
+      const prevAllNodes = allSpaceBookmarkNodesRef.current;
+      const prevAllById = new Map<string, chrome.bookmarks.BookmarkTreeNode>();
+      for (const n of prevAllNodes) {
+        prevAllById.set(n.id, n);
+      }
+      let allNodesIdentical = prevAllNodes.length === combinedSpaceNodes.length;
+      const reconciledAllNodes = combinedSpaceNodes.map((node, idx) => {
+        const reconciled = reuseUnchangedBookmarkNode(prevAllById.get(node.id) || null, node)!;
+        if (allNodesIdentical && prevAllNodes[idx] !== reconciled) {
+          allNodesIdentical = false;
+        }
+        return reconciled;
+      });
+      const finalAllNodes = allNodesIdentical ? prevAllNodes : reconciledAllNodes;
+      allSpaceBookmarkNodesRef.current = finalAllNodes;
+      setAllSpaceBookmarkNodes(finalAllNodes);
 
       if (enableBootstrap) {
         persistSidebarBootstrap({
@@ -1458,7 +1764,6 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
     } catch (err) {
       console.error('[Arctic] Error loading bookmarks:', err);
     } finally {
-      endInternalMutation();
       isLoadingRef.current = false;
       if (isMountedRef.current) {
         setLoading(false);
@@ -1470,12 +1775,15 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         void loadBookmarks({ skipFolderListRefresh: !needsFolderList });
       }
     }
-  }, [beginInternalMutation, enableBootstrap, endInternalMutation, includeAllFolders, persistSpaces]);
+  }, [enableBootstrap, includeAllFolders, persistSpaces, withInternalMutation]);
 
   // Switch active Space (updates activeSpaceId, activeFolderIds, quickAccessNode, and workspaceNode
   // synchronously in one atomic React batch whenever cached in memory to prevent torn intermediate frames)
   const selectSpace = useCallback(
     async (spaceId: string) => {
+      const myEpoch = ++spaceSelectEpochRef.current;
+      pendingSelectedSpaceIdRef.current = spaceId;
+
       const targetSpace = spacesRef.current.find((s) => s.id === spaceId);
       const snapshotNodes = allSpaceBookmarkNodesRef.current;
       const targetWsId = targetSpace?.folderId || null;
@@ -1490,13 +1798,11 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
           findNodeInTrees(treesSnapshotRef.current, targetQaId)
         : null;
 
-      const hasCompleteCache =
-        Boolean(targetSpace) &&
-        Boolean(cachedWsNode) &&
-        (!targetQaId || Boolean(cachedQaNode)) &&
-        !isLoadingRef.current;
+      const hasCachedNodes =
+        Boolean(targetSpace) && Boolean(cachedWsNode) && (!targetQaId || Boolean(cachedQaNode));
+      const hasCompleteCache = hasCachedNodes && !isLoadingRef.current;
 
-      if (hasCompleteCache && targetSpace) {
+      if (hasCachedNodes && targetSpace) {
         const nextFolderIds = {
           quickAccessId: targetQaId || activeFolderIdsRef.current.quickAccessId,
           workspaceId: targetWsId || activeFolderIdsRef.current.workspaceId,
@@ -1532,20 +1838,21 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
             workspaceNode: cachedWsNode
           });
         }
+      } else {
+        activeSpaceIdRef.current = spaceId;
       }
 
-      beginInternalMutation();
-      try {
-        await chrome.storage.local.set({ activeSpaceId: spaceId });
-      } finally {
-        endInternalMutation();
+      if (spaceSelectEpochRef.current === myEpoch) {
+        await withInternalMutation(() => chrome.storage.local.set({ activeSpaceId: spaceId }));
       }
 
       if (!hasCompleteCache) {
         await loadBookmarks({ skipFolderListRefresh: true });
+      } else if (spaceSelectEpochRef.current === myEpoch) {
+        pendingSelectedSpaceIdRef.current = null;
       }
     },
-    [beginInternalMutation, enableBootstrap, endInternalMutation, loadBookmarks]
+    [enableBootstrap, loadBookmarks, withInternalMutation]
   );
 
   // Create a new Space (reuses or merges any existing folder with the same name under Arctic root, or creates a new one)
@@ -1553,11 +1860,34 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
     async (name: string, icon: string = 'folder', existingFolderId?: string) => {
       const trimmed = name.trim();
       if (!trimmed) return;
+      const trimmedLower = trimmed.toLowerCase();
+
+      const preStored = (await chrome.storage.local.get(['spaces'])) as LocalSettings;
+      const preSpaces =
+        Array.isArray(preStored.spaces) && preStored.spaces.length > 0
+          ? preStored.spaces
+          : spacesRef.current;
+
+      // If the requested name matches the built-in Home space, switch to it instead of duplicating its folder
+      const existingHome = preSpaces.find((s) => s.id === 'home');
+      if (existingHome && existingHome.name.trim().toLowerCase() === trimmedLower) {
+        await selectSpace('home');
+        return;
+      }
+
+      // Disallow reserved structural names ('Quick Access', 'Quick Access (...)', 'Workspace', or 'Home' when Home was renamed)
+      if (isReservedSpaceName(trimmed, { allowHome: false })) {
+        return;
+      }
+
       beginInternalMutation();
       try {
-        const parentId = activeFolderIdsRef.current.defaultRootId || '2';
+        let parentId = activeFolderIdsRef.current.defaultRootId;
+        if (!parentId) {
+          const ensured = await withArcticInitLock(() => ensureDefaultFolders());
+          parentId = ensured.rootId;
+        }
         const activeQaId = activeFolderIdsRef.current.quickAccessId;
-        const trimmedLower = trimmed.toLowerCase();
         const targetQaTitle = `Quick Access (${trimmed})`;
         const targetQaLower = targetQaTitle.toLowerCase();
 
@@ -1572,18 +1902,14 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         let folderId = existingFolderId;
         if (!folderId) {
           const matchingFolders = rootChildren.filter(
-            (c) => !c.url && c.title.toLowerCase() === trimmedLower
+            (c) => !c.url && c.title.trim().toLowerCase() === trimmedLower
           );
           if (matchingFolders.length > 0) {
             folderId = matchingFolders[0].id;
-            // If duplicate folders with the same name exist (e.g. from prior reinstalls), merge their contents into the primary folder
+            // If duplicate folders with the same name exist (e.g. from prior reinstalls), recursively merge them
             for (let i = 1; i < matchingFolders.length; i++) {
               try {
-                const dupChildren = await chrome.bookmarks.getChildren(matchingFolders[i].id);
-                for (const item of dupChildren) {
-                  await chrome.bookmarks.move(item.id, { parentId: folderId });
-                }
-                await chrome.bookmarks.removeTree(matchingFolders[i].id);
+                await mergeAndRemoveFolder(matchingFolders[0], matchingFolders[i]);
               } catch {
                 // ignore
               }
@@ -1624,7 +1950,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
             : spacesRef.current;
 
         const existingSpaceIdx = baseSpaces.findIndex(
-          (s) => s.name.toLowerCase() === trimmedLower && s.id !== 'home'
+          (s) => s.name.trim().toLowerCase() === trimmedLower && s.id !== 'home'
         );
 
         let updatedSpaces: SpaceItem[];
@@ -1655,7 +1981,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       }
       await loadBookmarks();
     },
-    [beginInternalMutation, endInternalMutation, persistSpaces, loadBookmarks]
+    [beginInternalMutation, endInternalMutation, persistSpaces, loadBookmarks, selectSpace]
   );
 
   // Rename a Space
@@ -1663,7 +1989,10 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
     async (spaceId: string, newName: string) => {
       const trimmed = newName.trim();
       if (!trimmed) return;
+      if (isReservedSpaceName(trimmed, { allowHome: spaceId === 'home' })) return;
+
       beginInternalMutation();
+      let didUpdate = false;
       try {
         const stored = (await chrome.storage.local.get(['spaces'])) as LocalSettings;
         const baseSpaces =
@@ -1673,14 +2002,26 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         const target =
           baseSpaces.find((s) => s.id === spaceId) ||
           spacesRef.current.find((s) => s.id === spaceId);
-        const previousName = target?.name;
-        if (target && target.folderId) {
+        if (!target || target.name === trimmed) return;
+
+        // Prevent renaming to collide with another existing Space (which would trigger destructive folder merge)
+        const trimmedLower = trimmed.toLowerCase();
+        if (
+          baseSpaces.some(
+            (s) => s.id !== spaceId && s.name.trim().toLowerCase() === trimmedLower
+          )
+        ) {
+          return;
+        }
+
+        const previousName = target.name;
+        if (target.folderId) {
           try {
             const defaultRootId = activeFolderIdsRef.current.defaultRootId;
             let shouldRenameBookmarkFolder = true;
-            if (defaultRootId && chrome.bookmarks.getSubTree) {
-              const [folderSub] = await chrome.bookmarks.getSubTree(target.folderId);
-              if (folderSub?.parentId && folderSub.parentId !== defaultRootId) {
+            if (defaultRootId) {
+              const folderNode = await getShallowBookmarkNode(target.folderId);
+              if (folderNode?.parentId && folderNode.parentId !== defaultRootId) {
                 shouldRenameBookmarkFolder = false;
               }
             }
@@ -1699,10 +2040,13 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
             ? { prevNamesById: { [spaceId]: previousName } }
             : undefined
         );
+        didUpdate = true;
       } finally {
         endInternalMutation();
       }
-      await loadBookmarks();
+      if (didUpdate) {
+        await loadBookmarks();
+      }
     },
     [beginInternalMutation, endInternalMutation, persistSpaces, loadBookmarks]
   );
@@ -1710,7 +2054,12 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
   // Delete a Space (keeps at least 1 space and cleans up persisted tab bindings)
   const deleteSpace = useCallback(
     async (spaceId: string) => {
-      const stored = (await chrome.storage.local.get(['spaces', 'activeSpaceId'])) as LocalSettings;
+      if (spaceId === 'home') return;
+      const stored = (await chrome.storage.local.get([
+        'spaces',
+        'activeSpaceId',
+        'tabSpaceByTabId'
+      ])) as LocalSettings;
       const baseSpaces =
         Array.isArray(stored.spaces) && stored.spaces.length > 0
           ? stored.spaces
@@ -1718,21 +2067,26 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       if (baseSpaces.length <= 1) return;
 
       beginInternalMutation();
+      const folderIdsToPrune = new Set<string>();
       try {
         const target =
           baseSpaces.find((s) => s.id === spaceId) ||
           spacesRef.current.find((s) => s.id === spaceId);
         const homeId = baseSpaces.find((s) => s.id === 'home')?.folderId;
         const homeQaId = baseSpaces.find((s) => s.id === 'home')?.quickAccessFolderId;
+        const defaultRootId = activeFolderIdsRef.current.defaultRootId;
 
         if (target && target.id !== 'home') {
           const removedIds = new Set<string>();
           const bookmarkIdsToClean = new Set<string>();
 
           const collectAndRemoveTree = async (folderId: string) => {
-            const bmIds = await collectSubtreeBookmarkIds(folderId);
-            for (const bId of bmIds) {
+            const { bookmarkIds, folderIds } = await collectSubtreeIds(folderId);
+            for (const bId of bookmarkIds) {
               bookmarkIdsToClean.add(bId);
+            }
+            for (const fId of folderIds) {
+              folderIdsToPrune.add(fId);
             }
             try {
               await chrome.bookmarks.removeTree(folderId);
@@ -1742,16 +2096,29 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
             }
           };
 
-          if (target.quickAccessFolderId && target.quickAccessFolderId !== homeQaId) {
+          const isSpaceFolderInArctic = Boolean(
+            target.folderId &&
+              target.folderId !== homeId &&
+              (await isFolderOwnedByArctic(target.folderId, defaultRootId))
+          );
+
+          if (
+            target.quickAccessFolderId &&
+            target.quickAccessFolderId !== homeQaId &&
+            (await isFolderOwnedByArctic(
+              target.quickAccessFolderId,
+              defaultRootId,
+              isSpaceFolderInArctic ? target.folderId : undefined
+            ))
+          ) {
             await collectAndRemoveTree(target.quickAccessFolderId);
           }
-          if (target.folderId && target.folderId !== homeId) {
+          if (isSpaceFolderInArctic && target.folderId) {
             await collectAndRemoveTree(target.folderId);
           }
 
           // Also clean up any matching folder by title under the Arctic root in case folderId was stale
-          const defaultRootId = activeFolderIdsRef.current.defaultRootId;
-          if (defaultRootId) {
+          if (defaultRootId && isSpaceFolderInArctic) {
             try {
               const rootChildren = await chrome.bookmarks.getChildren(defaultRootId);
               const targetTitleLower = target.name.toLowerCase();
@@ -1777,11 +2144,17 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
           }
         }
 
-        const updated = baseSpaces.filter(
-          (s) =>
-            s.id !== spaceId &&
-            !(target && target.id !== 'home' && s.name.toLowerCase() === target.name.toLowerCase())
-        );
+        const removedSpaceIds = new Set<string>([spaceId]);
+        if (target && target.id !== 'home') {
+          const targetNameLower = target.name.toLowerCase();
+          for (const s of baseSpaces) {
+            if (s.id !== 'home' && s.name.toLowerCase() === targetNameLower) {
+              removedSpaceIds.add(s.id);
+            }
+          }
+        }
+
+        const updated = baseSpaces.filter((s) => !removedSpaceIds.has(s.id));
         const finalSpaces =
           updated.length > 0
             ? updated
@@ -1790,15 +2163,33 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         const nextActive =
           finalSpaces.some((s) => s.id === currentAct) ? currentAct : finalSpaces[0].id;
 
+        let extraLocalFields: Record<string, unknown> | undefined;
+        if (stored.tabSpaceByTabId) {
+          const updatedTabSpaces = { ...stored.tabSpaceByTabId };
+          let changedTabSpaces = false;
+          for (const [tabIdKey, spId] of Object.entries(updatedTabSpaces)) {
+            if (removedSpaceIds.has(spId)) {
+              updatedTabSpaces[Number(tabIdKey)] = nextActive;
+              changedTabSpaces = true;
+            }
+          }
+          if (changedTabSpaces) {
+            extraLocalFields = { tabSpaceByTabId: updatedTabSpaces };
+          }
+        }
+
         setSpaces(finalSpaces);
         setActiveSpaceId(nextActive);
-        await persistSpaces(finalSpaces, nextActive);
+        await persistSpaces(finalSpaces, nextActive, { extraLocalFields });
       } finally {
         endInternalMutation();
       }
+      if (folderIdsToPrune.size > 0) {
+        pruneCollapsedFolderIds(Array.from(folderIdsToPrune));
+      }
       await loadBookmarks();
     },
-    [beginInternalMutation, endInternalMutation, persistSpaces, loadBookmarks]
+    [beginInternalMutation, endInternalMutation, persistSpaces, pruneCollapsedFolderIds, loadBookmarks]
   );
 
   // Set custom folder IDs (scoped strictly to the active space; only update legacy global Home keys when editing Home)
@@ -1891,7 +2282,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       }
       await loadBookmarks({ skipFolderListRefresh: true });
     },
-    [beginInternalMutation, enableBootstrap, endInternalMutation, loadBookmarks]
+    [beginInternalMutation, endInternalMutation, loadBookmarks]
   );
 
   // Add folder (if a folder named 'Quick Access' already exists in parent, reuse it instead of duplicating)
@@ -1921,27 +2312,42 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       }
       await loadBookmarks();
     },
-    [beginInternalMutation, enableBootstrap, endInternalMutation, loadBookmarks]
+    [beginInternalMutation, endInternalMutation, loadBookmarks]
   );
 
   // Rename bookmark or folder
   const renameBookmarkOrFolder = useCallback(
     async (id: string, title: string) => {
+      const trimmed = title.trim();
+      if (!trimmed) return;
+
+      const matchingSpace = spacesRef.current.find((s) => s.folderId === id);
+      if (matchingSpace) {
+        if (isReservedSpaceName(trimmed, { allowHome: matchingSpace.id === 'home' })) {
+          return;
+        }
+        const trimmedLower = trimmed.toLowerCase();
+        if (
+          spacesRef.current.some(
+            (s) => s.id !== matchingSpace.id && s.name.trim().toLowerCase() === trimmedLower
+          )
+        ) {
+          return;
+        }
+      }
+
       beginInternalMutation();
       try {
-        await chrome.bookmarks.update(id, { title });
+        await chrome.bookmarks.update(id, { title: trimmed });
         // Also sync space name if this folder is a space root
-        const matchingSpace = spacesRef.current.find((s) => s.folderId === id);
-        if (matchingSpace) {
+        if (matchingSpace && matchingSpace.name !== trimmed) {
           const prevName = matchingSpace.name;
           const updatedSpaces = spacesRef.current.map((s) =>
-            s.folderId === id ? { ...s, name: title } : s
+            s.folderId === id ? { ...s, name: trimmed } : s
           );
-          await persistSpaces(
-            updatedSpaces,
-            undefined,
-            prevName !== title ? { prevNamesById: { [matchingSpace.id]: prevName } } : undefined
-          );
+          await persistSpaces(updatedSpaces, undefined, {
+            prevNamesById: { [matchingSpace.id]: prevName }
+          });
         }
       } catch (err) {
         console.warn('[Arctic] Could not rename bookmark/folder:', err);
@@ -1969,7 +2375,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       }
       await loadBookmarks({ skipFolderListRefresh: true });
     },
-    [beginInternalMutation, enableBootstrap, endInternalMutation, loadBookmarks]
+    [beginInternalMutation, endInternalMutation, loadBookmarks]
   );
 
   // Remove one or more bookmarks or folders optimistically in a single batch
@@ -1983,12 +2389,15 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       // and avoid a full-tree folder dropdown refresh when only URL bookmarks were deleted.
       const snapshotTrees = treesSnapshotRef.current;
       const syncCollectedBookmarkIds = new Set<string>();
+      const syncCollectedFolderIds = new Set<string>();
       const missingIds: string[] = [];
       let allTargetsAreUrlBookmarks = true;
 
       const collectFromNode = (node: chrome.bookmarks.BookmarkTreeNode) => {
         if (node.url) {
           syncCollectedBookmarkIds.add(node.id);
+        } else {
+          syncCollectedFolderIds.add(node.id);
         }
         if (node.children) {
           for (const ch of node.children) {
@@ -2032,9 +2441,13 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       beginInternalMutation();
       try {
         for (const missingId of missingIds) {
-          const fallbackIds = await collectSubtreeBookmarkIds(missingId);
-          for (const fid of fallbackIds) {
+          const { bookmarkIds: fallbackBmIds, folderIds: fallbackFolderIds } =
+            await collectSubtreeIds(missingId);
+          for (const fid of fallbackBmIds) {
             syncCollectedBookmarkIds.add(fid);
+          }
+          for (const folderId of fallbackFolderIds) {
+            syncCollectedFolderIds.add(folderId);
           }
         }
 
@@ -2060,9 +2473,12 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         }
         endInternalMutation();
       }
+      if (syncCollectedFolderIds.size > 0) {
+        pruneCollapsedFolderIds(Array.from(syncCollectedFolderIds));
+      }
       await loadBookmarks({ skipFolderListRefresh: allTargetsAreUrlBookmarks });
     },
-    [beginInternalMutation, enableBootstrap, endInternalMutation, loadBookmarks]
+    [beginInternalMutation, endInternalMutation, pruneCollapsedFolderIds, loadBookmarks]
   );
 
   // Remove bookmark or folder
@@ -2105,7 +2521,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       }
       await loadBookmarks();
     },
-    [beginInternalMutation, enableBootstrap, endInternalMutation, loadBookmarks]
+    [beginInternalMutation, endInternalMutation, loadBookmarks]
   );
 
   // Optimistically insert newly created/pinned bookmark nodes before background reload completes
@@ -2203,7 +2619,11 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
               '[Arctic] Error moving individual bookmark with index, retrying without index:',
               moveErr
             );
-            await chrome.bookmarks.move(id, { parentId: targetParentId });
+            try {
+              await chrome.bookmarks.move(id, { parentId: targetParentId });
+            } catch (retryErr) {
+              console.warn('[Arctic] Skipping unmovable bookmark:', retryErr);
+            }
           }
         }
       } catch (err) {
@@ -2213,12 +2633,21 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       }
       await loadBookmarks();
     },
-    [beginInternalMutation, enableBootstrap, endInternalMutation, loadBookmarks]
+    [beginInternalMutation, endInternalMutation, loadBookmarks]
   );
 
   // Set up listeners for real-time Chrome bookmark sync
   useEffect(() => {
     loadBookmarks();
+
+    const scheduleBookmarkReload = () => {
+      if (bookmarkDebounceTimerRef.current) {
+        clearTimeout(bookmarkDebounceTimerRef.current);
+      }
+      bookmarkDebounceTimerRef.current = setTimeout(() => {
+        loadBookmarks();
+      }, 50);
+    };
 
     const handleBookmarkChange = (_id?: string, info?: unknown) => {
       if (internalMutationCountRef.current > 0) return;
@@ -2230,16 +2659,38 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
       if (isScratchpadUrl(candidateUrl) || candidateTitle === 'Scratchpad Backup') {
         return;
       }
-      if (bookmarkDebounceTimerRef.current) {
-        clearTimeout(bookmarkDebounceTimerRef.current);
+      scheduleBookmarkReload();
+    };
+
+    const handleBookmarkRemoved = (
+      id: string,
+      removeInfo?: { node?: chrome.bookmarks.BookmarkTreeNode }
+    ) => {
+      if (internalMutationCountRef.current > 0) return;
+      const removedNode = removeInfo?.node;
+      if (
+        isScratchpadUrl(removedNode?.url) ||
+        removedNode?.title === 'Scratchpad Backup'
+      ) {
+        return;
       }
-      bookmarkDebounceTimerRef.current = setTimeout(() => {
-        loadBookmarks();
-      }, 50);
+      if (removedNode) {
+        const { bookmarkIds, folderIds } = collectSubtreeIdsFromNode(removedNode);
+        if (bookmarkIds.length > 0) {
+          void removePersistedBindings(bookmarkIds);
+        }
+        if (folderIds.length > 0) {
+          pruneCollapsedFolderIds(folderIds);
+        }
+      } else if (id) {
+        void removePersistedBindings([id]);
+        pruneCollapsedFolderIds([id]);
+      }
+      scheduleBookmarkReload();
     };
 
     chrome.bookmarks.onCreated.addListener(handleBookmarkChange);
-    chrome.bookmarks.onRemoved.addListener(handleBookmarkChange);
+    chrome.bookmarks.onRemoved.addListener(handleBookmarkRemoved);
     chrome.bookmarks.onChanged.addListener(handleBookmarkChange);
     chrome.bookmarks.onMoved.addListener(handleBookmarkChange);
     chrome.bookmarks.onChildrenReordered.addListener(handleBookmarkChange);
@@ -2278,7 +2729,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         clearTimeout(storageDebounceTimerRef.current);
       }
       chrome.bookmarks.onCreated.removeListener(handleBookmarkChange);
-      chrome.bookmarks.onRemoved.removeListener(handleBookmarkChange);
+      chrome.bookmarks.onRemoved.removeListener(handleBookmarkRemoved);
       chrome.bookmarks.onChanged.removeListener(handleBookmarkChange);
       chrome.bookmarks.onMoved.removeListener(handleBookmarkChange);
       chrome.bookmarks.onChildrenReordered.removeListener(handleBookmarkChange);
@@ -2286,7 +2737,7 @@ export function useBookmarks(hookOptions?: UseBookmarksOptions) {
         chrome.storage.onChanged.removeListener(handleStorageChange);
       }
     };
-  }, [loadBookmarks]);
+  }, [loadBookmarks, pruneCollapsedFolderIds]);
 
   return {
     quickAccessNode,
