@@ -202,7 +202,7 @@ function getExtensionVersion(): string {
   } catch {
     // ignore in non-extension contexts
   }
-  return '2.8.0';
+  return '2.8.1';
 }
 
 function sendRuntimeMessageSafely(message: Record<string, unknown>): void {
