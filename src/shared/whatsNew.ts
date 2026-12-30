@@ -26,6 +26,25 @@ export interface ArcticReleaseEntry {
 
 export const ARCTIC_RELEASES: readonly ArcticReleaseEntry[] = [
   {
+    version: '2.9.0',
+    date: 'Dec 30, 2026',
+    title: "What's New Timeline & Update Indicator",
+    highlights: [
+      {
+        kind: 'new',
+        text: "Added a What's New timeline in Settings (#whats-new) covering recently shipped features, improvements, and fixes with quick links to jump straight to each setting."
+      },
+      {
+        kind: 'new',
+        text: "The sidebar Settings gear now displays a subtle accent dot when a new release lands, opening What's New directly on click and clearing automatically once viewed."
+      },
+      {
+        kind: 'new',
+        text: "Open release notes anytime from the Settings version badge, About & Support, or the New Tab Command Bar (> What's New in Arctic)."
+      }
+    ]
+  },
+  {
     version: '2.8.1',
     date: 'Dec 27, 2026',
     title: 'Multi-Window Sync & Stability Polish',
@@ -172,7 +191,7 @@ export const ARCTIC_RELEASES: readonly ArcticReleaseEntry[] = [
   }
 ];
 
-export const LATEST_WHATS_NEW_VERSION: string = ARCTIC_RELEASES[0]?.version ?? '2.8.1';
+export const LATEST_WHATS_NEW_VERSION: string = ARCTIC_RELEASES[0]?.version ?? '2.9.0';
 
 function parseVersionParts(version: string): number[] {
   const cleaned = version.trim().replace(/^v/i, '');
