@@ -220,7 +220,7 @@ const SETTING_SEARCH_INDEX: Record<SettingCardKey, string> = {
   'global-shortcut':
     'sidebar toggle shortcut global chrome extensions shortcuts keybinding alt shift s command',
   'whats-new':
-    "what's new whats new changelog release notes updates version history recently shipped v2.8.1 v2.8.0 v2.7.0 v2.6.0 v2.5.0 v2.4.0 v2.3.0",
+    "what's new whats new changelog release notes updates version history recently shipped v2.9.0 v2.8.1 v2.8.0 v2.7.0 v2.6.0 v2.5.0 v2.4.0 v2.3.0",
   support: 'about support arctic version privacy local buy me a coffee github sponsor'
 };
 
@@ -239,7 +239,7 @@ function getExtensionVersion(): string {
   } catch {
     // ignore in non-extension contexts
   }
-  return '2.8.1';
+  return '2.9.0';
 }
 
 function sendRuntimeMessageSafely(message: Record<string, unknown>): void {

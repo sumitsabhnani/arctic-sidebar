@@ -497,8 +497,8 @@ describe('Full-page SettingsApp', () => {
 
   it("renders What's New timeline, clears unread nav dot on visit, and supports version-pill, About, and release action links", async () => {
     mockChrome.__setLocalStorage({
-      lastSeenWhatsNewVersion: '2.8.0',
-      whatsNewUnreadVersion: '2.8.1'
+      lastSeenWhatsNewVersion: '2.8.1',
+      whatsNewUnreadVersion: '2.9.0'
     });
 
     render(<SettingsApp />);
@@ -508,15 +508,15 @@ describe('Full-page SettingsApp', () => {
 
     // Clicking the header version pill jumps to #whats-new and clears the unread state
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /v2\.8\.1 — View What's New/i }));
+      fireEvent.click(screen.getByRole('button', { name: /v2\.9\.0 — View What's New/i }));
     });
 
     expect(screen.getByRole('heading', { level: 1, name: "What's New" })).toBeInTheDocument();
     expect(screen.getByText('Latest Release')).toBeInTheDocument();
-    expect(screen.getByText('Multi-Window Sync & Stability Polish')).toBeInTheDocument();
+    expect(screen.getByText("What's New Timeline & Update Indicator")).toBeInTheDocument();
     expect(screen.queryByTestId('settings-nav-whats-new-dot')).not.toBeInTheDocument();
     expect(mockChrome.__getLocalStorage().whatsNewUnreadVersion).toBeNull();
-    expect(mockChrome.__getLocalStorage().lastSeenWhatsNewVersion).toBe('2.8.1');
+    expect(mockChrome.__getLocalStorage().lastSeenWhatsNewVersion).toBe('2.9.0');
 
     // Action link inside a release card navigates to the target Settings section
     await act(async () => {
