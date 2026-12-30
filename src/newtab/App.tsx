@@ -16,6 +16,7 @@ import {
   RotateCcw,
   Trash2,
   Settings,
+  Sparkles,
   Command,
   Keyboard,
   Zap,
@@ -975,6 +976,18 @@ export const App: React.FC<{ debounceMs?: number }> = ({ debounceMs }) => {
         action: async () => {
           await openArcticSettingsPage('shortcuts');
           showToast('Opened Keyboard Shortcuts');
+        }
+      },
+      {
+        id: 'cmd-whats-new',
+        type: 'command',
+        title: "What's New in Arctic",
+        description: 'See recently shipped features, improvements, and release notes',
+        commandCategory: 'Settings',
+        icon: <Sparkles className="w-4 h-4 text-cyan-400" />,
+        action: async () => {
+          await openArcticSettingsPage('whats-new');
+          showToast("Opened What's New");
         }
       },
       {

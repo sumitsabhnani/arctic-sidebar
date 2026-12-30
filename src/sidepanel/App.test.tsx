@@ -1964,4 +1964,33 @@ describe('Sidepanel App Integration', () => {
 
     expect(await screen.findByText('Set Tab Reminder')).toBeInTheDocument();
   });
+
+  it("shows subtle dot on the footer Settings gear after an update, opens settings.html#whats-new on click, and clears the dot", async () => {
+    mockChrome.__setLocalStorage({
+      lastSeenWhatsNewVersion: '2.8.0',
+      whatsNewUnreadVersion: '2.8.1'
+    });
+    mockChrome.__setSyncStorage({});
+    vi.mocked(chrome.tabs.create).mockClear();
+    vi.mocked(chrome.runtime.openOptionsPage).mockClear();
+
+    render(<App />);
+
+    expect(await screen.findByTestId('settings-whats-new-dot')).toBeInTheDocument();
+    const settingsBtn = screen.getByRole('button', {
+      name: "What's New in v2.8.1 — Settings & Appearance"
+    });
+
+    await act(async () => {
+      fireEvent.click(settingsBtn);
+    });
+
+    expect(chrome.tabs.create).toHaveBeenCalledWith({
+      url: 'chrome-extension://mock-extension-id/settings.html#whats-new'
+    });
+    expect(chrome.runtime.openOptionsPage).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('settings-whats-new-dot')).not.toBeInTheDocument();
+    expect(mockChrome.__getLocalStorage().whatsNewUnreadVersion).toBeNull();
+    expect(mockChrome.__getLocalStorage().lastSeenWhatsNewVersion).toBe('2.8.1');
+  });
 });

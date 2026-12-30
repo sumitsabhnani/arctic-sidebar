@@ -125,6 +125,8 @@ export interface LocalSettings {
   tabPageFocusEnabled?: boolean;
   hasDismissedPageFocusTip?: boolean;
   sidebarDockSide?: 'left' | 'right';
+  lastSeenWhatsNewVersion?: string;
+  whatsNewUnreadVersion?: string | null;
   collapsedSections?: {
     quickAccess?: boolean;
     workspace?: boolean;

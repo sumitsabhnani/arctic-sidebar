@@ -99,6 +99,25 @@ describe('SpacesSwitcher component', () => {
     render(<SpacesSwitcher {...defaultProps} onOpenSettings={onOpenSettings} />);
     const settingsBtn = screen.getByTitle('Settings & Appearance');
     expect(settingsBtn).toBeInTheDocument();
+    expect(screen.queryByTestId('settings-whats-new-dot')).not.toBeInTheDocument();
+    fireEvent.click(settingsBtn);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("displays subtle unread dot and updated accessible label on Settings gear when unreadWhatsNewVersion is present", () => {
+    const onOpenSettings = vi.fn();
+    render(
+      <SpacesSwitcher
+        {...defaultProps}
+        onOpenSettings={onOpenSettings}
+        unreadWhatsNewVersion="2.8.1"
+      />
+    );
+    expect(screen.getByTestId('settings-whats-new-dot')).toBeInTheDocument();
+    const settingsBtn = screen.getByRole('button', {
+      name: "What's New in v2.8.1 — Settings & Appearance"
+    });
+    expect(settingsBtn).toHaveAttribute('data-tooltip', "What's New in v2.8.1");
     fireEvent.click(settingsBtn);
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
   });

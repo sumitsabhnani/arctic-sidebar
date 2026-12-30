@@ -35,6 +35,12 @@ import {
 } from './utils/sidebarBootstrap';
 import { openArcticSettingsPage } from '../shared/openSettings';
 import {
+  WHATS_NEW_LAST_SEEN_KEY,
+  WHATS_NEW_UNREAD_VERSION_KEY,
+  markWhatsNewAsSeen,
+  normalizeUnreadWhatsNewVersion
+} from '../shared/whatsNew';
+import {
   getEffectiveTabUrl,
   isScratchpadUrl,
   normalizeNavigationInput
@@ -250,6 +256,10 @@ export const App: React.FC = () => {
   const [sidebarDockSide, setSidebarDockSide] = useState<'left' | 'right'>(
     () => initialUiBootstrap?.sidebarDockSide || 'left'
   );
+  const [unreadWhatsNewVersion, setUnreadWhatsNewVersion] = useState<string | null>(() =>
+    normalizeUnreadWhatsNewVersion(initialUiBootstrap?.whatsNewUnreadVersion)
+  );
+  const hasMarkedWhatsNewSeenRef = React.useRef<boolean>(false);
   const [showEdgeTriggerPrompt, setShowEdgeTriggerPrompt] = useState<boolean>(false);
   const sidePanelWindowIdRef = React.useRef<number | null>(null);
   const isClosingPanelRef = React.useRef<boolean>(false);
@@ -304,7 +314,9 @@ export const App: React.FC = () => {
         'tabPageFocusEnabled',
         HIGHLIGHTS_STORAGE_KEY,
         'hasDismissedPageFocusTip',
-        'sidebarDockSide'
+        'sidebarDockSide',
+        WHATS_NEW_LAST_SEEN_KEY,
+        WHATS_NEW_UNREAD_VERSION_KEY
       ],
       (res) => {
         const nextTheme = isValidThemeMode(res.theme) ? res.theme : undefined;
@@ -345,6 +357,14 @@ export const App: React.FC = () => {
         }
         if (res.sidebarDockSide === 'left' || res.sidebarDockSide === 'right') {
           setSidebarDockSide(res.sidebarDockSide);
+        }
+        if (!hasMarkedWhatsNewSeenRef.current) {
+          setUnreadWhatsNewVersion(
+            normalizeUnreadWhatsNewVersion(
+              res[WHATS_NEW_UNREAD_VERSION_KEY],
+              res[WHATS_NEW_LAST_SEEN_KEY]
+            )
+          );
         }
         if (res.collapsedSections && typeof res.collapsedSections === 'object') {
           const incoming = res.collapsedSections as Partial<{
@@ -442,6 +462,26 @@ export const App: React.FC = () => {
                 ? undefined
                 : prev.workspaceBySpaceId
           }));
+        }
+        if (
+          changes[WHATS_NEW_UNREAD_VERSION_KEY] !== undefined ||
+          changes[WHATS_NEW_LAST_SEEN_KEY] !== undefined
+        ) {
+          if (changes[WHATS_NEW_UNREAD_VERSION_KEY] !== undefined) {
+            const nextUnread = normalizeUnreadWhatsNewVersion(
+              changes[WHATS_NEW_UNREAD_VERSION_KEY].newValue,
+              changes[WHATS_NEW_LAST_SEEN_KEY]?.newValue
+            );
+            if (nextUnread) {
+              hasMarkedWhatsNewSeenRef.current = false;
+            }
+            setUnreadWhatsNewVersion(nextUnread);
+          } else if (changes[WHATS_NEW_LAST_SEEN_KEY]?.newValue) {
+            const nextLastSeen = changes[WHATS_NEW_LAST_SEEN_KEY].newValue;
+            setUnreadWhatsNewVersion((prev) =>
+              normalizeUnreadWhatsNewVersion(prev, nextLastSeen)
+            );
+          }
         }
       }
     };
@@ -647,6 +687,7 @@ export const App: React.FC = () => {
       showMemorySaverBar,
       edgeTriggerEnabled,
       sidebarDockSide,
+      whatsNewUnreadVersion: unreadWhatsNewVersion,
       collapsedSections
     });
   }, [
@@ -655,6 +696,7 @@ export const App: React.FC = () => {
     showMemorySaverBar,
     edgeTriggerEnabled,
     sidebarDockSide,
+    unreadWhatsNewVersion,
     collapsedSections
   ]);
 
@@ -3116,8 +3158,16 @@ export const App: React.FC = () => {
   );
 
   const handleOpenSettings = useCallback(() => {
+    if (unreadWhatsNewVersion) {
+      const seenVersion = unreadWhatsNewVersion;
+      hasMarkedWhatsNewSeenRef.current = true;
+      setUnreadWhatsNewVersion(null);
+      void markWhatsNewAsSeen(seenVersion);
+      void openArcticSettingsPage('whats-new');
+      return;
+    }
     void openArcticSettingsPage();
-  }, []);
+  }, [unreadWhatsNewVersion]);
 
   const discardedTabsCount = useMemo(() => {
     let count = 0;
@@ -3948,6 +3998,7 @@ export const App: React.FC = () => {
         onToggleScratchpad={handleToggleBottomScratchpad}
         hasScratchpadText={hasScratchpadText}
         onOpenSettings={handleOpenSettings}
+        unreadWhatsNewVersion={unreadWhatsNewVersion}
         showMemorySaverBar={showMemorySaverBar}
         discardedTabsCount={discardedTabsCount}
       />
