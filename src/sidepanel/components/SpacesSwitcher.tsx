@@ -38,6 +38,7 @@ interface SpacesSwitcherProps {
   onToggleScratchpad?: () => void;
   hasScratchpadText?: boolean;
   onOpenSettings?: () => void;
+  unreadWhatsNewVersion?: string | null;
   showMemorySaverBar?: boolean;
   discardedTabsCount?: number;
 }
@@ -83,6 +84,7 @@ export const SpacesSwitcher: React.FC<SpacesSwitcherProps> = React.memo(({
   onToggleScratchpad,
   hasScratchpadText,
   onOpenSettings,
+  unreadWhatsNewVersion,
   showMemorySaverBar = false,
   discardedTabsCount = 0
 }) => {
@@ -334,13 +336,33 @@ export const SpacesSwitcher: React.FC<SpacesSwitcherProps> = React.memo(({
         {onOpenSettings && (
           <button
             type="button"
-            title="Settings & Appearance"
-            data-tooltip="Settings & Appearance"
+            aria-label={
+              unreadWhatsNewVersion
+                ? `What's New in v${unreadWhatsNewVersion} — Settings & Appearance`
+                : 'Settings & Appearance'
+            }
+            title={
+              unreadWhatsNewVersion
+                ? `What's New in v${unreadWhatsNewVersion} — Settings & Appearance`
+                : 'Settings & Appearance'
+            }
+            data-tooltip={
+              unreadWhatsNewVersion
+                ? `What's New in v${unreadWhatsNewVersion}`
+                : 'Settings & Appearance'
+            }
             data-tooltip-pos="bottom-right"
             onClick={onOpenSettings}
-            className="p-1.5 rounded-xl flex-shrink-0 text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
+            className="relative p-1.5 rounded-xl flex-shrink-0 text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-black/5 dark:hover:bg-white/10 transition-colors"
           >
-            <Settings className="w-3.5 h-3.5" />
+            <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+            {unreadWhatsNewVersion && (
+              <span
+                data-testid="settings-whats-new-dot"
+                aria-hidden="true"
+                className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full theme-active-indicator"
+              />
+            )}
           </button>
         )}
       </div>

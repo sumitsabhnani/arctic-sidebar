@@ -4,6 +4,7 @@ export type SettingsSectionId =
   | 'tabs'
   | 'folders'
   | 'shortcuts'
+  | 'whats-new'
   | 'about';
 
 export const SETTINGS_PAGE_PATH = 'settings.html';
@@ -14,6 +15,7 @@ export const SETTINGS_SECTION_IDS: readonly SettingsSectionId[] = [
   'tabs',
   'folders',
   'shortcuts',
+  'whats-new',
   'about'
 ];
 

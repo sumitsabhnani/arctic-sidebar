@@ -494,6 +494,54 @@ describe('Full-page SettingsApp', () => {
       window.matchMedia = origMatchMedia;
     }
   });
+
+  it("renders What's New timeline, clears unread nav dot on visit, and supports version-pill, About, and release action links", async () => {
+    mockChrome.__setLocalStorage({
+      lastSeenWhatsNewVersion: '2.8.0',
+      whatsNewUnreadVersion: '2.8.1'
+    });
+
+    render(<SettingsApp />);
+
+    // Unread indicator dot appears next to What's New in left navigation while on Appearance
+    expect(await screen.findByTestId('settings-nav-whats-new-dot')).toBeInTheDocument();
+
+    // Clicking the header version pill jumps to #whats-new and clears the unread state
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /v2\.8\.1 — View What's New/i }));
+    });
+
+    expect(screen.getByRole('heading', { level: 1, name: "What's New" })).toBeInTheDocument();
+    expect(screen.getByText('Latest Release')).toBeInTheDocument();
+    expect(screen.getByText('Multi-Window Sync & Stability Polish')).toBeInTheDocument();
+    expect(screen.queryByTestId('settings-nav-whats-new-dot')).not.toBeInTheDocument();
+    expect(mockChrome.__getLocalStorage().whatsNewUnreadVersion).toBeNull();
+    expect(mockChrome.__getLocalStorage().lastSeenWhatsNewVersion).toBe('2.8.1');
+
+    // Action link inside a release card navigates to the target Settings section
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /View Shortcuts/i }));
+    });
+    expect(
+      screen.getByRole('heading', { level: 1, name: 'Keyboard Shortcuts' })
+    ).toBeInTheDocument();
+
+    // About & Support also links back to What's New
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'About & Support' }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: "View What's New" }));
+    });
+    expect(screen.getByRole('heading', { level: 1, name: "What's New" })).toBeInTheDocument();
+
+    // Searching "release notes" finds What's New cards
+    const searchInput = screen.getByLabelText('Search settings and shortcuts');
+    await act(async () => {
+      fireEvent.change(searchInput, { target: { value: 'release notes' } });
+    });
+    expect(screen.getByText('Multi-Window Sync & Stability Polish')).toBeInTheDocument();
+  });
 });
 
 describe('openArcticSettingsPage helper', () => {

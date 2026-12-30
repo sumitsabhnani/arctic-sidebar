@@ -2441,5 +2441,21 @@ describe('Background service worker reminder lifecycle', () => {
       );
       expect(updateSpy).not.toHaveBeenCalled();
     });
+
+    it("tracks What's New baseline on install and flags unread update dot on extension update", async () => {
+      mockChrome.__setLocalStorage({});
+
+      await handleInstalled({ reason: 'install' } as chrome.runtime.InstalledDetails);
+      expect(mockChrome.__getLocalStorage().lastSeenWhatsNewVersion).toBe('2.8.1');
+      expect(mockChrome.__getLocalStorage().whatsNewUnreadVersion).toBeNull();
+
+      mockChrome.__setLocalStorage({});
+      await handleInstalled({
+        reason: 'update',
+        previousVersion: '2.8.0'
+      } as chrome.runtime.InstalledDetails);
+      expect(mockChrome.__getLocalStorage().lastSeenWhatsNewVersion).toBe('2.8.0');
+      expect(mockChrome.__getLocalStorage().whatsNewUnreadVersion).toBe('2.8.1');
+    });
   });
 });

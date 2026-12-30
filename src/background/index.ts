@@ -57,6 +57,7 @@ import {
   upsertStoredHighlight
 } from '../sidepanel/utils/highlight';
 import { translateTextWithGoogle } from '../sidepanel/utils/translate';
+import { reconcileWhatsNewVersionState } from '../shared/whatsNew';
 import { reconcileScratchpadStorageAndBookmark } from '../sidepanel/hooks/useScratchpad';
 import { closeInactiveArcticCommandTabs } from '../sidepanel/hooks/useTabBindings';
 import {
@@ -83,10 +84,15 @@ function withSessionLock<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 // Configure side panel behavior on installation & startup
-export async function handleInstalled(): Promise<void> {
+export async function handleInstalled(
+  details?: chrome.runtime.InstalledDetails
+): Promise<void> {
   if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
     await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
   }
+
+  // Track What's New baseline on install and flag unread indicator on extension updates
+  await reconcileWhatsNewVersionState(details);
 
   // Ensure storage.session is accessible to extension contexts
   if (chrome.storage.session && 'setAccessLevel' in chrome.storage.session) {
@@ -121,6 +127,9 @@ export async function handleStartup(): Promise<void> {
   if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
     await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
   }
+
+  // Reconcile What's New unread state if a newer release landed since last seen version
+  await reconcileWhatsNewVersionState();
 
   // Ensure storage.session is accessible to extension contexts
   if (chrome.storage.session && 'setAccessLevel' in chrome.storage.session) {

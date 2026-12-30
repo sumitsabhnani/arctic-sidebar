@@ -156,6 +156,28 @@ describe('newtab url detection and formatting', () => {
       expect(screen.getByText('Opened Keyboard Shortcuts')).toBeInTheDocument();
     });
 
+    it('opens the What’s New section when searching for "What’s New" in the command bar', async () => {
+      vi.mocked(chrome.tabs.create).mockClear();
+      render(<App />);
+      const input = screen.getByPlaceholderText(/type > for commands/i);
+
+      await act(async () => {
+        fireEvent.change(input, { target: { value: "> What's New" } });
+      });
+
+      const whatsNewCmd = await screen.findByText("What's New in Arctic");
+      expect(whatsNewCmd).toBeInTheDocument();
+
+      await act(async () => {
+        fireEvent.click(whatsNewCmd);
+      });
+
+      expect(chrome.tabs.create).toHaveBeenCalledWith({
+        url: 'chrome-extension://mock-extension-id/settings.html#whats-new'
+      });
+      expect(screen.getByText("Opened What's New")).toBeInTheDocument();
+    });
+
     it('auto-applies system light/dark theme when Theme is set to "System"', async () => {
       let changeListener: ((e: MediaQueryListEvent) => void) | null = null;
       const originalMatchMedia = window.matchMedia;

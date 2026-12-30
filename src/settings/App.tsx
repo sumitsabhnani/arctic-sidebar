@@ -57,6 +57,15 @@ import {
   type SettingsSectionId
 } from '../shared/openSettings';
 import {
+  ARCTIC_RELEASES,
+  LATEST_WHATS_NEW_VERSION,
+  WHATS_NEW_LAST_SEEN_KEY,
+  WHATS_NEW_UNREAD_VERSION_KEY,
+  markWhatsNewAsSeen,
+  normalizeUnreadWhatsNewVersion,
+  type ReleaseChangeKind
+} from '../shared/whatsNew';
+import {
   ARCTIC_SHORTCUT_GROUPS,
   detectIsMacPlatform,
   formatShortcutToken,
@@ -143,12 +152,37 @@ const SETTINGS_NAV_ITEMS: readonly SettingsNavItem[] = [
     Icon: Keyboard
   },
   {
+    id: 'whats-new',
+    label: "What's New",
+    description: 'Recently shipped features, keyboard workflows & stability improvements',
+    Icon: Sparkles
+  },
+  {
     id: 'about',
     label: 'About & Support',
     description: 'Version details, privacy info & supporting Arctic',
     Icon: Info
   }
 ];
+
+const RELEASE_BADGE_STYLES: Record<
+  ReleaseChangeKind,
+  { label: string; className: string }
+> = {
+  new: {
+    label: 'New',
+    className:
+      'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+  },
+  improved: {
+    label: 'Improved',
+    className: 'border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+  },
+  fixed: {
+    label: 'Fixed',
+    className: 'border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+  }
+};
 
 type SettingCardKey =
   | 'theme-mode'
@@ -163,6 +197,7 @@ type SettingCardKey =
   | 'auto-archive'
   | 'folder-mapping'
   | 'global-shortcut'
+  | 'whats-new'
   | 'support';
 
 const SETTING_SEARCH_INDEX: Record<SettingCardKey, string> = {
@@ -184,6 +219,8 @@ const SETTING_SEARCH_INDEX: Record<SettingCardKey, string> = {
     'folder mapping quick access folder active space folder bookmarks reset defaults spaces',
   'global-shortcut':
     'sidebar toggle shortcut global chrome extensions shortcuts keybinding alt shift s command',
+  'whats-new':
+    "what's new whats new changelog release notes updates version history recently shipped v2.8.1 v2.8.0 v2.7.0 v2.6.0 v2.5.0 v2.4.0 v2.3.0",
   support: 'about support arctic version privacy local buy me a coffee github sponsor'
 };
 
@@ -342,8 +379,10 @@ export const SettingsApp: React.FC = () => {
     isError?: boolean;
   } | null>(null);
   const [folderResetNotice, setFolderResetNotice] = useState<string | null>(null);
+  const [unreadWhatsNewVersion, setUnreadWhatsNewVersion] = useState<string | null>(null);
 
   const isMountedRef = useRef<boolean>(true);
+  const hasMarkedWhatsNewSeenRef = useRef<boolean>(false);
   const dirtySettingsKeysRef = useRef<Set<keyof LocalSettings>>(new Set());
   const hibernateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const folderResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -505,7 +544,9 @@ export const SettingsApp: React.FC = () => {
           'tabPageFocusEnabled',
           'highlightPillEnabled',
           'highlightPillActions',
-          'autoArchiveInterval'
+          'autoArchiveInterval',
+          WHATS_NEW_LAST_SEEN_KEY,
+          WHATS_NEW_UNREAD_VERSION_KEY
         ])) as LocalSettings;
 
         if (cancelled || !isMountedRef.current) return;
@@ -573,6 +614,14 @@ export const SettingsApp: React.FC = () => {
             res.autoArchiveInterval === '7d')
         ) {
           setAutoArchiveIntervalState(res.autoArchiveInterval);
+        }
+        if (!hasMarkedWhatsNewSeenRef.current) {
+          setUnreadWhatsNewVersion(
+            normalizeUnreadWhatsNewVersion(
+              res.whatsNewUnreadVersion,
+              res.lastSeenWhatsNewVersion
+            )
+          );
         }
       } catch {
         // ignore storage errors
@@ -675,6 +724,23 @@ export const SettingsApp: React.FC = () => {
         dirty.add('autoArchiveInterval');
         setAutoArchiveIntervalState(changes.autoArchiveInterval.newValue);
       }
+      if (
+        changes[WHATS_NEW_UNREAD_VERSION_KEY] !== undefined ||
+        changes[WHATS_NEW_LAST_SEEN_KEY] !== undefined
+      ) {
+        if (changes[WHATS_NEW_UNREAD_VERSION_KEY] !== undefined) {
+          const nextUnread = normalizeUnreadWhatsNewVersion(
+            changes[WHATS_NEW_UNREAD_VERSION_KEY].newValue,
+            changes[WHATS_NEW_LAST_SEEN_KEY]?.newValue
+          );
+          setUnreadWhatsNewVersion(hasMarkedWhatsNewSeenRef.current ? null : nextUnread);
+        } else if (changes[WHATS_NEW_LAST_SEEN_KEY]?.newValue) {
+          const nextLastSeen = changes[WHATS_NEW_LAST_SEEN_KEY].newValue;
+          setUnreadWhatsNewVersion((prev) =>
+            normalizeUnreadWhatsNewVersion(prev, nextLastSeen)
+          );
+        }
+      }
     };
 
     chrome?.storage?.onChanged?.addListener(handleStorageChange);
@@ -742,14 +808,31 @@ export const SettingsApp: React.FC = () => {
   const handleSelectSection = useCallback((sectionId: SettingsSectionId) => {
     setActiveSection(sectionId);
     setSearchQuery('');
-    if (typeof window !== 'undefined' && window.history?.replaceState) {
-      try {
-        window.history.replaceState(null, '', `#${sectionId}`);
-      } catch {
-        // ignore history API errors in restricted environments
+    if (typeof window !== 'undefined') {
+      if (window.history?.replaceState) {
+        try {
+          window.history.replaceState(null, '', `#${sectionId}`);
+        } catch {
+          // ignore history API errors in restricted environments
+        }
+      }
+      if (typeof window.scrollTo === 'function') {
+        try {
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        } catch {
+          // ignore scrollTo errors in jsdom
+        }
       }
     }
   }, []);
+
+  useEffect(() => {
+    if (!isSearching && activeSection === 'whats-new') {
+      hasMarkedWhatsNewSeenRef.current = true;
+      setUnreadWhatsNewVersion(null);
+      void markWhatsNewAsSeen(LATEST_WHATS_NEW_VERSION);
+    }
+  }, [activeSection, isSearching]);
 
   // Handlers for all settings
   const handleSelectThemeMode = useCallback((mode: ThemeMode) => {
@@ -1095,9 +1178,15 @@ export const SettingsApp: React.FC = () => {
                     <span className="text-sm font-bold tracking-tight text-zinc-900 dark:text-white truncate">
                       Arctic Settings
                     </span>
-                    <span className="rounded-full bg-black/[0.06] dark:bg-white/10 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-300">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectSection('whats-new')}
+                      title="View What's New"
+                      aria-label={`v${extensionVersion} — View What's New`}
+                      className="rounded-full bg-black/[0.06] hover:bg-black/[0.12] dark:bg-white/10 dark:hover:bg-white/20 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-300 hover:text-zinc-900 dark:hover:text-white transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-accent)]"
+                    >
                       v{extensionVersion}
-                    </span>
+                    </button>
                   </div>
                   <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
                     Changes sync live to sidebar
@@ -1142,11 +1231,17 @@ export const SettingsApp: React.FC = () => {
               <ul className="flex gap-1 overflow-x-auto pb-1 md:flex-col md:overflow-visible md:pb-0">
                 {SETTINGS_NAV_ITEMS.map(({ id, label, Icon }) => {
                   const isActive = !isSearching && activeSection === id;
+                  const showNavDot = id === 'whats-new' && Boolean(unreadWhatsNewVersion) && !isActive;
                   return (
                     <li key={id} className="flex-shrink-0 md:flex-shrink">
                       <button
                         type="button"
                         aria-current={isActive ? 'page' : undefined}
+                        {...(showNavDot
+                          ? ({
+                              'aria-description': `New update v${unreadWhatsNewVersion} available`
+                            } as React.AriaAttributes)
+                          : {})}
                         onClick={() => handleSelectSection(id)}
                         className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition-all focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-accent)] ${
                           isActive
@@ -1161,6 +1256,13 @@ export const SettingsApp: React.FC = () => {
                           }`}
                         />
                         <span className="whitespace-nowrap">{label}</span>
+                        {showNavDot && (
+                          <span
+                            data-testid="settings-nav-whats-new-dot"
+                            aria-hidden="true"
+                            className="ml-auto h-1.5 w-1.5 flex-shrink-0 rounded-full theme-active-indicator"
+                          />
+                        )}
                       </button>
                     </li>
                   );
@@ -2130,6 +2232,82 @@ export const SettingsApp: React.FC = () => {
             )}
 
             {/* ============================================================
+                WHAT'S NEW SECTION
+               ============================================================ */}
+            {isCardVisible('whats-new', 'whats-new') && (
+              <div className="space-y-4">
+                {ARCTIC_RELEASES.map((release, idx) => {
+                  const isLatest = idx === 0;
+                  return (
+                    <article
+                      key={release.version}
+                      style={cardSurfaceStyle}
+                      className="rounded-2xl border p-5 shadow-sm space-y-4"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-black/[0.06] dark:border-white/[0.06] pb-3.5">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`inline-flex items-center rounded-md px-2 py-0.5 font-mono text-xs font-semibold ${
+                                isLatest
+                                  ? 'theme-active-card theme-accent-text'
+                                  : 'bg-black/[0.05] dark:bg-white/10 text-zinc-700 dark:text-zinc-200'
+                              }`}
+                            >
+                              v{release.version}
+                            </span>
+                            {isLatest && (
+                              <span className="rounded-full bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                Latest Release
+                              </span>
+                            )}
+                          </div>
+                          <h2 className="text-sm font-bold text-zinc-900 dark:text-white pt-0.5">
+                            {release.title}
+                          </h2>
+                        </div>
+                        <span className="text-[11px] font-medium text-zinc-400 dark:text-zinc-500 whitespace-nowrap pt-0.5">
+                          {release.date}
+                        </span>
+                      </div>
+
+                      <ul role="list" className="space-y-2.5">
+                        {release.highlights.map((item, itemIdx) => {
+                          const badge = RELEASE_BADGE_STYLES[item.kind];
+                          return (
+                            <li
+                              key={itemIdx}
+                              className="flex items-start gap-2.5 text-xs leading-relaxed text-zinc-700 dark:text-zinc-300"
+                            >
+                              <span
+                                className={`mt-0.5 inline-flex w-16 flex-shrink-0 items-center justify-center rounded-md border px-1.5 py-0.5 text-[10px] font-semibold leading-tight ${badge.className}`}
+                              >
+                                {badge.label}
+                              </span>
+                              <div className="flex-1 min-w-0">
+                                <span>{item.text}</span>
+                                {item.action && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSelectSection(item.action!.section)}
+                                    className="ml-2 inline-flex items-center gap-0.5 font-semibold theme-accent-text hover:underline cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--theme-accent)] rounded"
+                                  >
+                                    <span>{item.action.label}</span>
+                                    <span aria-hidden="true">&rarr;</span>
+                                  </button>
+                                )}
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* ============================================================
                 ABOUT & SUPPORT SECTION
                ============================================================ */}
             {isCardVisible('support', 'about') && (
@@ -2138,21 +2316,31 @@ export const SettingsApp: React.FC = () => {
                   style={cardSurfaceStyle}
                   className="rounded-2xl border p-5 shadow-sm space-y-4"
                 >
-                  <div className="flex items-center gap-3">
-                    <img
-                      src="./icons/icon48.png"
-                      alt=""
-                      aria-hidden="true"
-                      className="h-11 w-11 rounded-xl shadow-sm"
-                    />
-                    <div>
-                      <h2 className="text-sm font-bold text-zinc-900 dark:text-white">
-                        Arctic: Vertical Sidebar &amp; Tabs
-                      </h2>
-                      <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                        Version {extensionVersion}
-                      </p>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <img
+                        src="./icons/icon48.png"
+                        alt=""
+                        aria-hidden="true"
+                        className="h-11 w-11 rounded-xl shadow-sm"
+                      />
+                      <div>
+                        <h2 className="text-sm font-bold text-zinc-900 dark:text-white">
+                          Arctic: Vertical Sidebar &amp; Tabs
+                        </h2>
+                        <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                          Version {extensionVersion}
+                        </p>
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectSection('whats-new')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/15 px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-100 transition-colors flex-shrink-0"
+                    >
+                      <Sparkles className="h-3.5 w-3.5 theme-accent-text" aria-hidden="true" />
+                      <span>View What&apos;s New</span>
+                    </button>
                   </div>
 
                   <div className="flex items-start gap-2.5 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] p-3.5 text-xs text-zinc-600 dark:text-zinc-300">

@@ -33,6 +33,7 @@ export interface SidebarBootstrapSnapshot {
   edgeTriggerEnabled?: boolean;
   sidebarDockSide?: 'left' | 'right';
   hasDismissedLeftSideTip?: boolean;
+  whatsNewUnreadVersion?: string | null;
   windowId?: number | null;
   activeTabId?: number | null;
   windowTabs?: chrome.tabs.Tab[];
